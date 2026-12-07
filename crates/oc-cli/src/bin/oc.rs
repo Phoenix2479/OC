@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use oc_proto::Address;
+use oc_cli::paths::default_socket_path;
+use oc_cli::tui::run_tui;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -17,19 +18,9 @@ struct Cli {
     socket: Option<PathBuf>,
 }
 
-fn main() -> anyhow::Result<()> {
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    if let Some(ref target) = cli.target {
-        let addr = Address::parse(target)?;
-        eprintln!(
-            "oc TUI scaffold (Phase 1A): would open conversation with '{addr}' (socket={:?}). Implemented in Phase 1E.",
-            cli.socket
-        );
-    } else {
-        eprintln!(
-            "oc TUI scaffold (Phase 1A): would open interactive type-to-filter contact picker (socket={:?}). Implemented in Phase 1E.",
-            cli.socket
-        );
-    }
-    Ok(())
+    let socket = cli.socket.unwrap_or_else(default_socket_path);
+    run_tui(&socket, cli.target.as_deref()).await
 }
