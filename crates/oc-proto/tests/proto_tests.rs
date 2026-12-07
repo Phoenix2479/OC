@@ -1,0 +1,319 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use oc_proto::*;
+use url::Url;
+
+fn sample_pin() -> Sha256Hex {
+    Sha256Hex::from_bytes(&[0xab; 32])
+}
+
+fn sample_code() -> String {
+    URL_SAFE_NO_PAD.encode([0x42u8; 32])
+}
+
+#[test]
+fn profile_and_address_validation_and_roundtrip() {
+    let p = ProfileName::parse("alice_01-dev").unwrap();
+    assert_eq!(p.as_str(), "alice_01-dev");
+
+    for bad in ["", "Alice", "1bob", "-bob", "a b", "bob!", &"a".repeat(33)] {
+        assert!(ProfileName::parse(bad).is_err(), "expected error for {bad:?}");
+    }
+
+    let local = Address::parse("bob").unwrap();
+    assert_eq!(local.local_part().as_str(), "bob");
+    assert_eq!(local.host(), None);
+    assert_eq!(local.to_string(), "bob");
+
+    let fed = Address::parse("john@john-vps.example.com").unwrap();
+    assert_eq!(fed.local_part().as_str(), "john");
+    assert_eq!(fed.host(), Some("john-vps.example.com"));
+    let json = serde_json::to_string(&fed).unwrap();
+    assert_eq!(json, "\"john@john-vps.example.com\"");
+    let back: Address = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, fed);
+
+    for bad in [
+        "Bob@example.com",
+        "bob@EXAMPLE.COM",
+        "bob@a@b.com",
+        "bob@-bad.com",
+        "bob@bad..com",
+        "bob@",
+        "@example.com",
+    ] {
+        assert!(Address::parse(bad).is_err(), "expected invalid address for {bad:?}");
+    }
+}
+
+#[test]
+fn email_normalization_and_validation() {
+    let e = EmailAddress::parse("Alice.Test+oc@Example.COM").unwrap();
+    assert_eq!(e.as_str(), "alice.test+oc@example.com");
+
+    for bad in ["not-an-email", "a@localhost", "a@b.1", "a b@example.com", "@example.com"] {
+        assert!(EmailAddress::parse(bad).is_err(), "expected invalid email for {bad:?}");
+    }
+}
+
+#[test]
+fn enroll_uri_roundtrip_and_strict_pinning() {
+    let origin = Url::parse("https://dinki.tail1234.ts.net:8443").unwrap();
+    let uri = EnrollUri::new(origin.clone(), sample_pin(), sample_code()).unwrap();
+    let rendered = uri.to_uri_string();
+    assert!(rendered.starts_with("oc-enroll://v1?"));
+
+    let parsed = EnrollUri::parse(&rendered).unwrap();
+    assert_eq!(parsed, uri);
+
+    // Raw VPS IP without a domain must also work cleanly!
+    let vps_uri = EnrollUri::new(
+        Url::parse("https://203.0.113.10:8443").unwrap(),
+        sample_pin(),
+        sample_code(),
+    )
+    .unwrap();
+    assert_eq!(EnrollUri::parse(&vps_uri.to_uri_string()).unwrap(), vps_uri);
+
+    // Reject insecure http://, bad pin, short code, path on origin, unexpected param
+    let bad_http = format!(
+        "oc-enroll://v1?url=http%3A%2F%2F203.0.113.10%3A8443&pin=sha256:{}&code={}",
+        sample_pin(),
+        sample_code()
+    );
+    assert!(EnrollUri::parse(&bad_http).is_err());
+
+    let bad_pin = format!(
+        "oc-enroll://v1?url=https%3A%2F%2F203.0.113.10%3A8443&pin=sha256:deadbeef&code={}",
+        sample_code()
+    );
+    assert!(EnrollUri::parse(&bad_pin).is_err());
+
+    let bad_code = format!(
+        "oc-enroll://v1?url=https%3A%2F%2F203.0.113.10%3A8443&pin=sha256:{}&code=short",
+        sample_pin()
+    );
+    assert!(EnrollUri::parse(&bad_code).is_err());
+
+    let bad_extra = format!("{rendered}&evil=1");
+    assert!(EnrollUri::parse(&bad_extra).is_err());
+}
+
+#[test]
+fn chat_text_validation_blocks_control_and_oversize() {
+    assert!(validate_chat_text("Hello 🌍\nLine 2\tindented\r\n").is_ok());
+    assert!(validate_chat_text(&"a".repeat(MAX_TEXT_BYTES)).is_ok());
+    assert!(validate_chat_text("").is_err());
+    assert!(validate_chat_text(&"a".repeat(MAX_TEXT_BYTES + 1)).is_err());
+    assert!(validate_chat_text("hi\x00there").is_err());
+    assert!(validate_chat_text("escape\x1b[31mred").is_err());
+    assert!(validate_chat_text("del\x7fchar").is_err());
+    assert!(validate_chat_text("c1\u{0085}ctrl").is_err());
+}
+
+#[test]
+fn suite_id_rejects_unknown_versions() {
+    assert_eq!(
+        serde_json::from_str::<SuiteId>("1").unwrap(),
+        SuiteId::HybridPqxdhDoubleRatchetV1
+    );
+    assert!(serde_json::from_str::<SuiteId>("0").is_err());
+    assert!(serde_json::from_str::<SuiteId>("99").is_err());
+}
+
+#[test]
+fn device_roster_validation_and_canonical_ordering() {
+    let d1 = DeviceId::new_v4();
+    let d2 = DeviceId::new_v4();
+    let d3 = DeviceId::new_v4();
+
+    let e1 = RosterDeviceEntry {
+        device_id: d1,
+        ik_sign_pub: "sig1".into(),
+        ik_dh_pub: "dh1".into(),
+    };
+    let e2 = RosterDeviceEntry {
+        device_id: d2,
+        ik_sign_pub: "sig2".into(),
+        ik_dh_pub: "dh2".into(),
+    };
+
+    let r_a = DeviceRoster {
+        profile: ProfileName::parse("bob").unwrap(),
+        roster_seq: 2,
+        active_devices: vec![e1.clone(), e2.clone()],
+        revoked_devices: vec![d3],
+        signed_by: d1,
+        signature: "ed25519sig".into(),
+    };
+    let r_b = DeviceRoster {
+        active_devices: vec![e2, e1],
+        ..r_a.clone()
+    };
+    assert!(r_a.validate_structure().is_ok());
+    assert_eq!(r_a.canonical_signable_bytes(), r_b.canonical_signable_bytes());
+
+    // Overlapping active & revoked must fail
+    let mut bad = r_a.clone();
+    bad.revoked_devices.push(d1);
+    assert!(bad.validate_structure().is_err());
+
+    // Zero seq must fail
+    let mut bad_seq = r_a;
+    bad_seq.roster_seq = 0;
+    assert!(bad_seq.validate_structure().is_err());
+}
+
+#[test]
+fn group_roster_validation_and_canonical_ordering() {
+    let alice = ProfileName::parse("alice").unwrap();
+    let bob = ProfileName::parse("bob").unwrap();
+    let charlie = ProfileName::parse("charlie").unwrap();
+
+    let g1 = GroupRoster {
+        group_id: ConversationId::new_v4(),
+        name: "Family".into(),
+        group_epoch: 1,
+        admins: vec![alice.clone()],
+        members: vec![bob.clone(), alice.clone(), charlie.clone()],
+        signed_by_profile: alice.clone(),
+        signed_by_device: DeviceId::new_v4(),
+        signature: "sig".into(),
+    };
+    let g2 = GroupRoster {
+        members: vec![charlie, bob, alice],
+        ..g1.clone()
+    };
+    assert!(g1.validate_structure().is_ok());
+    assert_eq!(g1.canonical_signable_bytes(), g2.canonical_signable_bytes());
+
+    // Admin not in members must fail
+    let mut bad = g1.clone();
+    bad.admins.push(ProfileName::parse("outsider").unwrap());
+    assert!(bad.validate_structure().is_err());
+
+    // Exceeding MAX_GROUP_MEMBERS must fail
+    let mut huge = g1;
+    huge.members = (0..=MAX_GROUP_MEMBERS)
+        .map(|i| ProfileName::parse(format!("user{i}")).unwrap())
+        .collect();
+    huge.admins = vec![huge.members[0].clone()];
+    assert!(huge.validate_structure().is_err());
+}
+
+#[test]
+fn two_layer_aad_contexts_are_distinct_and_send_validation_works() {
+    let conv = ConversationId::new_v4();
+    let sender = Address::parse("alice").unwrap();
+    let sender_dev = DeviceId::new_v4();
+    let target_dev = DeviceId::new_v4();
+    let msg_id = MessageId::new_v4();
+    let epoch = EpochId::new_v4();
+    let hdr = RatchetHeader {
+        dh_pub: "dhpub".into(),
+        prev_chain_len: 0,
+        msg_num: 1,
+    };
+
+    let body_aad = BodyAadContext::new(
+        SuiteId::HybridPqxdhDoubleRatchetV1,
+        conv,
+        &sender,
+        sender_dev,
+        msg_id,
+        epoch,
+        MessageKind::Text,
+        None,
+    )
+    .canonical_bytes();
+
+    let wrap_aad = WrapperAadContext::new(
+        SuiteId::HybridPqxdhDoubleRatchetV1,
+        conv,
+        &sender,
+        sender_dev,
+        target_dev,
+        msg_id,
+        epoch,
+        MessageKind::Text,
+        None,
+        &hdr,
+    )
+    .canonical_bytes();
+
+    assert_ne!(body_aad, wrap_aad);
+    assert!(String::from_utf8(body_aad).unwrap().contains("OC-v1-BODY"));
+    let wrap_str = String::from_utf8(wrap_aad).unwrap();
+    assert!(wrap_str.contains("OC-v1-WRAP"));
+    assert!(wrap_str.contains(&target_dev.to_string()));
+
+    let req = SendMessageRequest {
+        id: msg_id,
+        suite_id: SuiteId::HybridPqxdhDoubleRatchetV1,
+        conversation_id: conv,
+        epoch,
+        kind: MessageKind::Text,
+        permit: None,
+        encrypted_body: STANDARD.encode(b"ciphertext-body"),
+        body_hash: sample_pin(),
+        wrapped_keys: vec![WrappedKeyEntry {
+            target_device: target_dev,
+            self_sync: false,
+            ratchet_header: hdr,
+            pqxdh_init: None,
+            ciphertext: STANDARD.encode(b"wrapped-content-key-and-hash"),
+        }],
+    };
+    assert!(req.validate().is_ok());
+
+    // Text message with permit must fail
+    let mut bad_text = req.clone();
+    bad_text.permit = Some(PermitId::new_v4());
+    assert!(bad_text.validate().is_err());
+
+    // File message without permit must fail
+    let mut bad_file = req.clone();
+    bad_file.kind = MessageKind::File;
+    assert!(bad_file.validate().is_err());
+
+    // Duplicate target device must fail
+    let mut dup = req;
+    let clone_entry = dup.wrapped_keys[0].clone();
+    dup.wrapped_keys.push(clone_entry);
+    assert!(dup.validate().is_err());
+}
+
+#[test]
+fn ipc_and_server_stream_roundtrip() {
+    let req = IpcRequest {
+        id: 7,
+        command: IpcCommand::SetContactEmail {
+            peer: ProfileName::parse("bob").unwrap(),
+            email: EmailAddress::parse("bob@example.com").unwrap(),
+        },
+    };
+    let line = serde_json::to_string(&req).unwrap();
+    assert!(line.contains("\"cmd\":\"set_contact_email\""));
+    let back: IpcRequest = serde_json::from_str(&line).unwrap();
+    assert_eq!(back, req);
+
+    let ev = IpcEvent::MessageStatus {
+        conversation_id: ConversationId::new_v4(),
+        id: MessageId::new_v4(),
+        status: DeliveryStatus::Expired,
+    };
+    let ev_line = serde_json::to_string(&ev).unwrap();
+    assert!(ev_line.contains("\"event\":\"message_status\""));
+    assert!(ev_line.contains("\"status\":\"expired\""));
+    assert_eq!(serde_json::from_str::<IpcEvent>(&ev_line).unwrap(), ev);
+
+    let srv_ev = ServerStreamEvent::Receipt {
+        id: MessageId::new_v4(),
+        status: DeliveryStatus::Delivered,
+    };
+    let srv_json = serde_json::to_string(&srv_ev).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ServerStreamEvent>(&srv_json).unwrap(),
+        srv_ev
+    );
+}

@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.db
+*.db-shm
+*.db-wal
+*.pem
+*.ticket
+.env
+.DS_Store
+md

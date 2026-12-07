@@ -1,0 +1,23 @@
+[package]
+name = "oc-cli"
+description = "Interactive terminal chat TUI (`oc`) and setup/management CLI (`ochat`) for OC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "oc"
+path = "src/bin/oc.rs"
+
+[[bin]]
+name = "ochat"
+path = "src/bin/ochat.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+oc-proto.workspace = true
