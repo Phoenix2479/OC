@@ -357,6 +357,8 @@ pub struct ConversationSummaryWire {
     pub kind: ConversationKind,
     pub epoch: EpochId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<ProfileName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_roster: Option<GroupRoster>,
 }
 

@@ -1,11 +1,23 @@
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+use oc_proto::{DeviceId, EmailAddress, EnrollUri, PrekeyBundle, ProfileName};
+use oc_server::{
+    AppState, MailTransport, MailboxStore, StreamHub, bind_tcp_listener, build_router,
+    build_server_tls_config, load_or_create_server_cert, serve_tls, spawn_expiry_worker,
+    spawn_mail_worker,
+};
+use serde_json::json;
+use tokio::sync::{Notify, oneshot};
+use url::Url;
 
 #[derive(Debug, Parser)]
 #[command(name = "oc-server", about = "OC store-and-forward encrypted mailbox server")]
 struct Cli {
-    /// Host state directory containing mailbox.db and TLS certs.
+    /// Host state directory containing mailbox.db, TLS certs, and outgoing pickup maildir.
     #[arg(long, env = "OC_SERVER_STATE")]
     state: Option<PathBuf>,
 
@@ -15,18 +27,32 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the HTTPS + WebSocket mailbox listener.
+    /// Run the TLS 1.3 HTTPS + WebSocket mailbox listener.
     Serve {
         /// Address and port to bind (e.g. 100.x.y.z:8443 or 127.0.0.1:8443).
         #[arg(long, default_value = "127.0.0.1:8443")]
-        bind: String,
+        bind: SocketAddr,
         /// Optional network interface restriction (e.g. tailscale0).
         #[arg(long)]
         interface: Option<String>,
+        /// Optional DNS name to include in the auto-generated server certificate SANs.
+        #[arg(long)]
+        dns_name: Option<String>,
+        /// Sender From address for outgoing invitation emails.
+        #[arg(long, env = "OC_MAIL_FROM", default_value = "oc-mailbox@localhost.localdomain")]
+        mail_from: String,
+        /// Use /usr/sbin/sendmail instead of the default private outgoing/ pickup maildir.
+        #[arg(long)]
+        sendmail: bool,
     },
     /// Generate a 15-minute single-use oc-enroll:// URI for a profile's new device.
-    InviteDevice { profile: String },
-    /// Explicitly enroll a device from a prekey bundle file.
+    InviteDevice {
+        profile: String,
+        /// Public or Tailscale HTTPS origin clients will connect to (e.g. https://dinki.ts.net:8443).
+        #[arg(long)]
+        url: String,
+    },
+    /// Explicitly enroll a device from a prekey bundle file and write its private ticket JSON.
     Enroll {
         bundle: PathBuf,
         ticket_out: PathBuf,
@@ -37,12 +63,134 @@ enum Command {
     SetInviteEmail { profile: String, email: String },
 }
 
-fn main() -> anyhow::Result<()> {
+fn default_state_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME") {
+        return PathBuf::from(dir).join("oc-server");
+    }
+    let home = std::env::var_os("HOME").unwrap_or_else(|| ".".into());
+    PathBuf::from(home).join(".local/state/oc-server")
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
     let cli = Cli::parse();
-    eprintln!(
-        "oc-server scaffold (Phase 1A): command {:?} will be implemented in Phase 1C (suite {:?}).",
-        cli.command,
-        oc_crypto::default_suite()
-    );
+    let state_dir = cli.state.unwrap_or_else(default_state_dir);
+    std::fs::create_dir_all(&state_dir)?;
+    let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+    let db_path = state_dir.join("mailbox.db");
+    let store = Arc::new(MailboxStore::open(&db_path)?);
+
+    match cli.command {
+        Command::Serve {
+            bind,
+            interface,
+            dns_name,
+            mail_from,
+            sendmail,
+        } => {
+            let mut dns_names = Vec::new();
+            let cn = if let Some(dns) = dns_name {
+                dns_names.push(dns.clone());
+                dns
+            } else {
+                bind.ip().to_string()
+            };
+            let mut ips: Vec<IpAddr> = vec![bind.ip()];
+            if bind.ip().is_unspecified() {
+                ips.push(IpAddr::from([127, 0, 0, 1]));
+            }
+
+            let cert = load_or_create_server_cert(&state_dir, &cn, &dns_names, &ips)?;
+            let tls_cfg = build_server_tls_config(&cert.cert_pem, &cert.key_pem)?;
+            let listener = bind_tcp_listener(bind, interface.as_deref())?;
+
+            let from_addr = EmailAddress::parse(&mail_from)?;
+            let transport = if sendmail {
+                MailTransport::Sendmail { from: from_addr }
+            } else {
+                MailTransport::PickupDir {
+                    from: from_addr,
+                    dir: state_dir.join("outgoing"),
+                }
+            };
+
+            let mail_wake = Arc::new(Notify::new());
+            let _mail_handle =
+                spawn_mail_worker(Arc::clone(&store), transport, Arc::clone(&mail_wake));
+            let _expiry_handle = spawn_expiry_worker(Arc::clone(&store));
+
+            let app_state = AppState {
+                store,
+                hub: Arc::new(StreamHub::new()),
+                mail_wake,
+                server_cert_pem: cert.cert_pem,
+            };
+            let router = build_router(app_state);
+
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = shutdown_tx.send(());
+            });
+
+            tracing::info!(
+                %bind,
+                cert_pin = %cert.fingerprint,
+                "oc-server TLS 1.3 mailbox listening"
+            );
+            serve_tls(listener, tls_cfg, router, shutdown_rx).await?;
+        }
+        Command::InviteDevice { profile, url } => {
+            let profile = ProfileName::parse(profile)?;
+            let parsed_url = Url::parse(&url)?;
+            let cert_path = state_dir.join("server-cert.pem");
+            let cert_pem = std::fs::read_to_string(&cert_path).map_err(|_| {
+                anyhow::anyhow!(
+                    "server-cert.pem not found in {}; run `oc-server serve` once first",
+                    state_dir.display()
+                )
+            })?;
+            let pin = oc_server::cert_pem_fingerprint(&cert_pem)?;
+            let code = store.create_enroll_code(&profile)?;
+            let uri = EnrollUri::new(parsed_url, pin, code)?;
+            println!("{uri}");
+        }
+        Command::Enroll { bundle, ticket_out } => {
+            let raw = std::fs::read_to_string(&bundle)?;
+            let parsed: PrekeyBundle = serde_json::from_str(&raw)?;
+            let token = store.enroll_device_direct(&parsed)?;
+            let ticket = json!({
+                "profile": parsed.profile,
+                "device_id": parsed.device_id,
+                "token": token,
+            });
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&ticket_out)?;
+            let _ = std::fs::set_permissions(&ticket_out, std::fs::Permissions::from_mode(0o600));
+            serde_json::to_writer_pretty(&mut file, &ticket)?;
+            println!("Enrolled device {} for '{}'", parsed.device_id, parsed.profile);
+        }
+        Command::Revoke { device_id } => {
+            let dev = device_id.parse::<DeviceId>()?;
+            store.revoke_device(dev)?;
+            println!("Revoked device {dev}");
+        }
+        Command::SetInviteEmail { profile, email } => {
+            let p = ProfileName::parse(profile)?;
+            let e = EmailAddress::parse(&email)?;
+            store.bind_invite_email(&p, &e)?;
+            println!("Bound invite email {e} to '{p}'");
+        }
+    }
+
     Ok(())
 }
