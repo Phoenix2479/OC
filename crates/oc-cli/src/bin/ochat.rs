@@ -1,43 +1,96 @@
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use oc_cli::invite_compose::{ComposeOutcome, handoff_invite, parse_invite_eml};
+use oc_cli::ipc_client::IpcClient;
+use oc_cli::paths::{default_client_state_dir, default_server_state_dir, default_socket_path};
+use oc_cli::systemd::{install_and_enable_unit, render_daemon_unit, render_server_unit};
+use oc_crypto::{DeviceSecrets, format_safety_blocks};
+use oc_proto::{
+    DeviceId, EmailAddress, EnrollUri, IpcCommand, IpcResponseData, MailboxId, PrekeyBundle,
+    ProfileName, RosterDeviceEntry,
+};
+use oc_server::{MailboxStore, cert_pem_fingerprint, load_or_create_server_cert};
+use ocd::{
+    AccountRow, AccountSecretBundle, DaemonConfig, DaemonEngine, KeyStore, KeyStoreMode,
+    LocalStore, generate_client_tls_cert,
+};
+use serde_json::json;
+use url::Url;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "ochat",
-    about = "Setup, pairing, contact/invite management, and mailbox host commands for OC"
+    about = "Guided setup, pairing, contact/invite management, and mailbox host commands for OC"
 )]
 struct Cli {
     /// Local client state directory.
     #[arg(long, env = "OC_STATE")]
     state: Option<PathBuf>,
 
+    /// Mailbox host state directory (for host setup & `ochat server` commands).
+    #[arg(long, env = "OC_SERVER_STATE")]
+    server_state: Option<PathBuf>,
+
     /// Override path to ocd's Unix socket.
     #[arg(long, env = "OC_SOCKET")]
     socket: Option<PathBuf>,
 
+    /// Use private 0600 file keystore instead of OS Secret Service (oo7).
+    #[arg(long)]
+    file_keystore: bool,
+
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SetupMode {
+    Host,
+    Join,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Guided setup wizard ("Host mailbox here" or "Join existing mailbox").
     Setup {
-        /// Resume an interrupted enrollment claim using saved pending state.
+        /// Non-interactive mode: `host` or `join`.
+        #[arg(long, value_enum)]
+        mode: Option<SetupMode>,
+        /// Your OC handle (lowercase [a-z][a-z0-9_-]{0,31}).
         #[arg(long)]
-        resume: bool,
+        profile: Option<String>,
+        /// Host mode: bind address for oc-server (default 127.0.0.1:8443).
+        #[arg(long, default_value = "127.0.0.1:8443")]
+        bind: SocketAddr,
+        /// Host mode: optional network interface restriction (e.g. tailscale0).
+        #[arg(long)]
+        interface: Option<String>,
+        /// Host mode: HTTPS URL clients connect to (e.g. https://dinki.tail1234.ts.net:8443).
+        #[arg(long)]
+        url: Option<String>,
+        /// Join mode: oc-enroll://v1?... pairing URI from the mailbox owner.
+        #[arg(long)]
+        enroll_uri: Option<String>,
+        /// Skip writing/enabling systemd --user units.
+        #[arg(long)]
+        no_systemd: bool,
     },
-    /// Pair this device using an oc-enroll:// URI or explicit ticket file.
+    /// Pair this device directly using an `oc-enroll://v1?...` URI.
     Pair {
-        /// Pairing URI (`oc-enroll://v1?...`) or mailbox HTTPS URL.
-        uri_or_url: String,
+        profile: String,
+        enroll_uri: String,
+        #[arg(long)]
+        no_systemd: bool,
     },
     /// Show local daemon connection, profile, and unread status.
     Status,
     /// Send a single encrypted text message without opening the TUI.
     Send { target: String, message: String },
-    /// Manage contacts, bundles, and contact email metadata.
+    /// Manage contacts, trust pinning, and contact email metadata.
     Contact {
         #[command(subcommand)]
         action: ContactAction,
@@ -47,13 +100,20 @@ enum Command {
     /// Remove a contact (cancels undelivered mail and pending invites).
     Remove { peer: String },
     /// Verify or explicitly approve a contact's device fingerprint.
-    Verify { peer: String, device_id: Option<String> },
+    Verify {
+        peer: String,
+        device_id: Option<String>,
+    },
     /// Request an email invitation to an enrolled profile's email address.
-    Invite { email: Option<String> },
-    /// Redeem an email invitation token (/accept).
+    Invite { email: String },
+    /// Redeem an email invitation token (`/accept`).
     Accept { token: String },
     /// Open a pickup invitation .eml in Overlook (if installed), xdg-open mailto:, or print it.
-    ComposeInvite,
+    ComposeInvite {
+        /// Print the ready-to-send email without launching a desktop mail client.
+        #[arg(long)]
+        print: bool,
+    },
     /// Manage small encrypted group conversations (Phase 1G).
     Group {
         #[command(subcommand)]
@@ -68,11 +128,16 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum ContactAction {
-    /// Import a peer's initial public prekey bundle.
-    Import { bundle: PathBuf },
+    /// Print this device's public RosterDeviceEntry JSON + Safety Fingerprint to share out-of-band.
+    MyCard,
+    /// Pin a peer's verified RosterDeviceEntry JSON file into local trust.
+    Pin {
+        peer: String,
+        card_json: PathBuf,
+    },
     /// Save an email address on a local contact record (accessible to user & local agents).
     SetEmail { peer: String, email: String },
-    /// List known contacts and their saved email addresses.
+    /// List known conversations, verification state, and saved contact email addresses.
     List,
 }
 
@@ -83,32 +148,489 @@ enum GroupAction {
         #[arg(required = true)]
         members: Vec<String>,
     },
-    Add { group_id: String, member: String },
-    Remove { group_id: String, member: String },
 }
 
 #[derive(Debug, Subcommand)]
 enum ServerAction {
-    Serve {
-        #[arg(long, default_value = "127.0.0.1:8443")]
-        bind: String,
+    /// Generate a 15-minute single-use `oc-enroll://v1?...` URI for a profile's new device.
+    InviteDevice {
+        profile: String,
         #[arg(long)]
-        interface: Option<String>,
+        url: String,
     },
-    InviteDevice { profile: String },
+    /// Explicitly enroll a device from a prekey bundle JSON file.
     Enroll {
         bundle: PathBuf,
         ticket_out: PathBuf,
     },
+    /// Revoke an enrolled device UUID.
     Revoke { device_id: String },
+    /// Bind an email address to an enrolled profile for contact invitations.
     SetInviteEmail { profile: String, email: String },
 }
 
-fn main() -> anyhow::Result<()> {
+fn prompt_line(prompt: &str) -> anyhow::Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut buf = String::new();
+    io::stdin().read_line(&mut buf)?;
+    Ok(buf.trim().to_owned())
+}
+
+fn sibling_binary(name: &str) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    eprintln!(
-        "ochat CLI scaffold (Phase 1A): command {:?} will be wired in Phases 1C–1E.",
-        cli.command
-    );
+    let client_state = cli.state.unwrap_or_else(default_client_state_dir);
+    let server_state = cli.server_state.unwrap_or_else(default_server_state_dir);
+    let socket_path = cli.socket.unwrap_or_else(default_socket_path);
+    let keystore_mode = if cli.file_keystore {
+        KeyStoreMode::FileOnly
+    } else {
+        KeyStoreMode::AutoKeyring
+    };
+
+    match cli.command {
+        Command::Setup {
+            mode,
+            profile,
+            bind,
+            interface,
+            url,
+            enroll_uri,
+            no_systemd,
+        } => {
+            let chosen_mode = match mode {
+                Some(m) => m,
+                None => {
+                    println!("OC Guided Setup");
+                    println!("  [1] Host a mailbox on this machine (runs oc-server + ocd)");
+                    println!("  [2] Join an existing mailbox (runs ocd only)");
+                    let ans = prompt_line("Choose [1/2]: ")?;
+                    match ans.as_str() {
+                        "1" | "host" => SetupMode::Host,
+                        "2" | "join" => SetupMode::Join,
+                        _ => anyhow::bail!("expected 1 (host) or 2 (join)"),
+                    }
+                }
+            };
+
+            let profile_str = match profile {
+                Some(p) => p,
+                None => prompt_line("Choose your OC handle (lowercase, e.g. alice): ")?,
+            };
+            let profile = ProfileName::parse(profile_str)?;
+
+            match chosen_mode {
+                SetupMode::Host => {
+                    let advertise_url = match url {
+                        Some(u) => u,
+                        None => format!("https://{bind}"),
+                    };
+                    let parsed_url = Url::parse(&advertise_url)?;
+                    oc_proto::validate_mailbox_origin(&parsed_url)?;
+
+                    let mut dns_names = Vec::new();
+                    let mut ips: Vec<IpAddr> = vec![bind.ip()];
+                    if let Some(host_str) = parsed_url.host_str() {
+                        if let Ok(ip) = host_str.parse::<IpAddr>() {
+                            if !ips.contains(&ip) {
+                                ips.push(ip);
+                            }
+                        } else {
+                            dns_names.push(host_str.to_owned());
+                        }
+                    }
+
+                    std::fs::create_dir_all(&server_state)?;
+                    let _ = std::fs::set_permissions(
+                        &server_state,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                    let cn = dns_names
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| bind.ip().to_string());
+                    let server_cert =
+                        load_or_create_server_cert(&server_state, &cn, &dns_names, &ips)?;
+                    let srv_store = MailboxStore::open(server_state.join("mailbox.db"))?;
+
+                    // Create and directly enroll this host's own client device onto its mailbox.
+                    std::fs::create_dir_all(&client_state)?;
+                    let _ = std::fs::set_permissions(
+                        &client_state,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                    let device_secrets = DeviceSecrets::generate(profile.clone(), 16)?;
+                    let (client_cert_pem, client_key_pem) =
+                        generate_client_tls_cert(device_secrets.device_id)?;
+                    let bundle = device_secrets.prekey_bundle(Some(client_cert_pem.clone()));
+                    let bearer_token = srv_store.enroll_device_direct(&bundle)?;
+
+                    let mailbox_id = MailboxId::primary();
+                    let secret_bundle = AccountSecretBundle {
+                        mailbox_id: mailbox_id.clone(),
+                        mailbox_url: advertise_url.trim_end_matches('/').to_owned(),
+                        server_cert_pin: server_cert.fingerprint.clone(),
+                        server_cert_pem: server_cert.cert_pem,
+                        device_secrets: device_secrets.clone(),
+                        client_tls_cert_pem: client_cert_pem,
+                        client_tls_key_pem: client_key_pem,
+                        bearer_token,
+                    };
+                    KeyStore::new(&client_state, keystore_mode)
+                        .save(&secret_bundle)
+                        .await?;
+                    let local_store = LocalStore::open(client_state.join("client.db"))?;
+                    local_store.upsert_account(&AccountRow {
+                        mailbox_id: mailbox_id.clone(),
+                        profile: profile.clone(),
+                        device_id: device_secrets.device_id,
+                        mailbox_url: secret_bundle.mailbox_url.clone(),
+                        server_cert_pin: secret_bundle.server_cert_pin.clone(),
+                        own_email: None,
+                    })?;
+                    local_store.pin_trusted_device(
+                        &mailbox_id,
+                        &profile,
+                        device_secrets.roster_entry(),
+                    )?;
+
+                    println!("Mailbox host initialized at {}", server_state.display());
+                    println!("Server TLS pin: sha256:{}", server_cert.fingerprint);
+                    println!(
+                        "Your device {} ({}) Safety Fingerprint:\n  {}",
+                        device_secrets.device_id,
+                        profile,
+                        format_safety_blocks(&device_secrets.safety_fingerprint())
+                    );
+
+                    if !no_systemd {
+                        let srv_unit = render_server_unit(
+                            &sibling_binary("oc-server"),
+                            &server_state,
+                            &bind.to_string(),
+                            interface.as_deref(),
+                            dns_names.first().map(String::as_str),
+                        );
+                        let (srv_path, srv_live) =
+                            install_and_enable_unit("oc-server.service", &srv_unit, true)?;
+                        let d_unit = render_daemon_unit(&sibling_binary("ocd"), &client_state);
+                        let (d_path, d_live) =
+                            install_and_enable_unit("ocd.service", &d_unit, true)?;
+                        println!(
+                            "systemd units written: {} (enabled={}), {} (enabled={})",
+                            srv_path.display(),
+                            srv_live,
+                            d_path.display(),
+                            d_live
+                        );
+                    }
+                    println!(
+                        "To invite another device or friend: ochat server invite-device <profile> --url {advertise_url}"
+                    );
+                }
+                SetupMode::Join => {
+                    let uri_str = match enroll_uri {
+                        Some(u) => u,
+                        None => prompt_line("Paste the oc-enroll://v1?... pairing URI: ")?,
+                    };
+                    let uri = EnrollUri::parse(&uri_str)?;
+                    let mut cfg = DaemonConfig::new(&client_state);
+                    cfg.keystore_mode = keystore_mode;
+                    let engine = DaemonEngine::enroll_with_uri(cfg, profile.clone(), &uri).await?;
+                    let entry = engine.own_roster_entry().await;
+                    let fp = oc_crypto::safety_fingerprint(
+                        &profile,
+                        entry.device_id,
+                        &entry.ik_sign_pub,
+                        &entry.ik_dh_pub,
+                    );
+                    println!("Paired '{}' (device {}) to {}", profile, entry.device_id, uri.url);
+                    println!("Safety Fingerprint:\n  {}", format_safety_blocks(&fp));
+
+                    if !no_systemd {
+                        let d_unit = render_daemon_unit(&sibling_binary("ocd"), &client_state);
+                        let (d_path, d_live) =
+                            install_and_enable_unit("ocd.service", &d_unit, true)?;
+                        println!("systemd unit written: {} (enabled={})", d_path.display(), d_live);
+                    }
+                }
+            }
+        }
+        Command::Pair {
+            profile,
+            enroll_uri,
+            no_systemd,
+        } => {
+            let profile = ProfileName::parse(profile)?;
+            let uri = EnrollUri::parse(&enroll_uri)?;
+            let mut cfg = DaemonConfig::new(&client_state);
+            cfg.keystore_mode = keystore_mode;
+            let engine = DaemonEngine::enroll_with_uri(cfg, profile.clone(), &uri).await?;
+            let entry = engine.own_roster_entry().await;
+            println!("Paired '{}' (device {}) to {}", profile, entry.device_id, uri.url);
+            if !no_systemd {
+                let d_unit = render_daemon_unit(&sibling_binary("ocd"), &client_state);
+                let (d_path, d_live) = install_and_enable_unit("ocd.service", &d_unit, true)?;
+                println!("systemd unit written: {} (enabled={})", d_path.display(), d_live);
+            }
+        }
+        Command::Status => {
+            let mut ipc = IpcClient::connect(&socket_path).await?;
+            if let IpcResponseData::Status(st) = ipc.request(IpcCommand::Status).await? {
+                println!(
+                    "Profile: {}  Device: {}\nMailbox: {} ({:?})\nUnread:  {}",
+                    st.profile, st.device_id, st.mailbox_url, st.connection, st.total_unread
+                );
+            }
+        }
+        Command::Send { target, message } => {
+            let mut ipc = IpcClient::connect(&socket_path).await?;
+            let IpcResponseData::Conversations { conversations } =
+                ipc.request(IpcCommand::ListConversations).await?
+            else {
+                anyhow::bail!("unexpected daemon response");
+            };
+            let conv = conversations
+                .iter()
+                .find(|c| c.title.eq_ignore_ascii_case(&target))
+                .ok_or_else(|| anyhow::anyhow!("no active conversation matching '{target}'"))?;
+            if let IpcResponseData::Queued { id } = ipc
+                .request(IpcCommand::SendText {
+                    conversation_id: conv.conversation_id,
+                    text: message,
+                    reply_to: None,
+                })
+                .await?
+            {
+                println!("Sent {id}");
+            }
+        }
+        Command::Contact { action } => match action {
+            ContactAction::MyCard => {
+                let bundle = KeyStore::new(&client_state, keystore_mode)
+                    .load(&MailboxId::primary())
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("not set up yet — run `ochat setup` first"))?;
+                let entry = bundle.device_secrets.roster_entry();
+                println!("{}", serde_json::to_string_pretty(&entry)?);
+                eprintln!(
+                    "Safety Fingerprint: {}",
+                    format_safety_blocks(&bundle.device_secrets.safety_fingerprint())
+                );
+            }
+            ContactAction::Pin { peer, card_json } => {
+                let peer = ProfileName::parse(peer)?;
+                let raw = std::fs::read_to_string(&card_json)?;
+                let entry: RosterDeviceEntry = serde_json::from_str(&raw)?;
+                let local_store = LocalStore::open(client_state.join("client.db"))?;
+                let fp = oc_crypto::safety_fingerprint(
+                    &peer,
+                    entry.device_id,
+                    &entry.ik_sign_pub,
+                    &entry.ik_dh_pub,
+                );
+                local_store.pin_trusted_device(&MailboxId::primary(), &peer, entry)?;
+                println!("Pinned trusted device for '{peer}'\nFingerprint: {}", format_safety_blocks(&fp));
+            }
+            ContactAction::SetEmail { peer, email } => {
+                let mut ipc = IpcClient::connect(&socket_path).await?;
+                ipc.request(IpcCommand::SetContactEmail {
+                    peer: ProfileName::parse(peer)?,
+                    email: EmailAddress::parse(&email)?,
+                })
+                .await?;
+                println!("Saved contact email.");
+            }
+            ContactAction::List => {
+                let mut ipc = IpcClient::connect(&socket_path).await?;
+                if let IpcResponseData::Conversations { conversations } =
+                    ipc.request(IpcCommand::ListConversations).await?
+                {
+                    for c in conversations {
+                        let email = c
+                            .email
+                            .as_ref()
+                            .map(|e| format!(" <{e}>"))
+                            .unwrap_or_default();
+                        let state = if c.active { "active" } else { "inactive" };
+                        println!(
+                            "{}{}  [{state} | unread: {} | verified: {}]",
+                            c.title, email, c.unread_count, c.verified
+                        );
+                    }
+                }
+            }
+        },
+        Command::Approve { peer } => {
+            let mut ipc = IpcClient::connect(&socket_path).await?;
+            ipc.request(IpcCommand::ApproveContact {
+                peer: ProfileName::parse(peer)?,
+            })
+            .await?;
+            println!("Approved.");
+        }
+        Command::Remove { peer } => {
+            let mut ipc = IpcClient::connect(&socket_path).await?;
+            ipc.request(IpcCommand::RemoveContact {
+                peer: ProfileName::parse(peer)?,
+            })
+            .await?;
+            println!("Removed.");
+        }
+        Command::Verify { peer, device_id } => {
+            let peer = ProfileName::parse(peer)?;
+            if let Some(dev_str) = device_id {
+                let mut ipc = IpcClient::connect(&socket_path).await?;
+                if let IpcResponseData::DeviceFingerprint {
+                    device_id,
+                    fingerprint,
+                    trusted,
+                    ..
+                } = ipc
+                    .request(IpcCommand::VerifyDevice {
+                        peer: peer.clone(),
+                        device_id: dev_str.parse()?,
+                    })
+                    .await?
+                {
+                    println!(
+                        "Device {device_id} ({peer}) trusted={trusted}\n  {}",
+                        format_safety_blocks(&fingerprint)
+                    );
+                }
+            } else {
+                let local_store = LocalStore::open(client_state.join("client.db"))?;
+                let rec = local_store.get_trusted_roster(&MailboxId::primary(), &peer)?;
+                println!("Trusted devices for '{peer}' (roster_seq={}):", rec.roster_seq);
+                for entry in rec.active_devices.values() {
+                    let fp = oc_crypto::safety_fingerprint(
+                        &peer,
+                        entry.device_id,
+                        &entry.ik_sign_pub,
+                        &entry.ik_dh_pub,
+                    );
+                    println!("  {}  {}", entry.device_id, format_safety_blocks(&fp));
+                }
+                let alerts = local_store.list_device_alerts(&MailboxId::primary())?;
+                for alert in alerts.into_iter().filter(|a| a.profile == peer) {
+                    println!(
+                        "  [UNVERIFIED: {}] {}  {}",
+                        alert.reason,
+                        alert.device_id,
+                        format_safety_blocks(&alert.fingerprint)
+                    );
+                }
+            }
+        }
+        Command::Invite { email } => {
+            let mut ipc = IpcClient::connect(&socket_path).await?;
+            ipc.request(IpcCommand::InviteEmail {
+                email: EmailAddress::parse(&email)?,
+            })
+            .await?;
+            println!("Invitation requested.");
+        }
+        Command::Accept { token } => {
+            let mut ipc = IpcClient::connect(&socket_path).await?;
+            ipc.request(IpcCommand::AcceptInvite { token }).await?;
+            println!("Invitation accepted.");
+        }
+        Command::ComposeInvite { print } => {
+            let mut raw = String::new();
+            io::stdin().read_to_string(&mut raw)?;
+            let parsed = parse_invite_eml(&raw)?;
+            match handoff_invite(&parsed, print) {
+                ComposeOutcome::OpenedOverlook => {
+                    println!(
+                        "Opened invitation in Overlook (From: {} -> To: {}). Review before sending.",
+                        parsed.from, parsed.to
+                    );
+                }
+                ComposeOutcome::OpenedXdgMailto => {
+                    println!(
+                        "Opened invitation in default mail app (To: {}). Review before sending.",
+                        parsed.to
+                    );
+                }
+                ComposeOutcome::PrintedOnly => {
+                    println!("From:    {}\nTo:      {}\nSubject: {}\n\n{}", parsed.from, parsed.to, parsed.subject, parsed.body);
+                }
+            }
+        }
+        Command::Group { action } => match action {
+            GroupAction::Create { name, members } => {
+                let mut ipc = IpcClient::connect(&socket_path).await?;
+                let parsed_members = members
+                    .into_iter()
+                    .map(ProfileName::parse)
+                    .collect::<Result<Vec<_>, _>>()?;
+                ipc.request(IpcCommand::CreateGroup {
+                    name,
+                    members: parsed_members,
+                })
+                .await?;
+                println!("Group created.");
+            }
+        },
+        Command::Server { action } => {
+            let store = MailboxStore::open(server_state.join("mailbox.db"))?;
+            match action {
+                ServerAction::InviteDevice { profile, url } => {
+                    let profile = ProfileName::parse(profile)?;
+                    let parsed_url = Url::parse(&url)?;
+                    let cert_pem = std::fs::read_to_string(server_state.join("server-cert.pem"))?;
+                    let pin = cert_pem_fingerprint(&cert_pem)?;
+                    let code = store.create_enroll_code(&profile)?;
+                    let uri = EnrollUri::new(parsed_url, pin, code)?;
+                    println!("{uri}");
+                }
+                ServerAction::Enroll { bundle, ticket_out } => {
+                    let raw = std::fs::read_to_string(&bundle)?;
+                    let parsed: PrekeyBundle = serde_json::from_str(&raw)?;
+                    let token = store.enroll_device_direct(&parsed)?;
+                    let ticket = json!({
+                        "profile": parsed.profile,
+                        "device_id": parsed.device_id,
+                        "token": token,
+                    });
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&ticket_out)?;
+                    let _ = std::fs::set_permissions(
+                        &ticket_out,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                    serde_json::to_writer_pretty(&mut file, &ticket)?;
+                    println!("Enrolled {} for '{}'", parsed.device_id, parsed.profile);
+                }
+                ServerAction::Revoke { device_id } => {
+                    let dev: DeviceId = device_id.parse()?;
+                    store.revoke_device(dev)?;
+                    println!("Revoked {dev}");
+                }
+                ServerAction::SetInviteEmail { profile, email } => {
+                    let p = ProfileName::parse(profile)?;
+                    let e = EmailAddress::parse(&email)?;
+                    store.bind_invite_email(&p, &e)?;
+                    println!("Bound {e} to '{p}'");
+                }
+            }
+        }
+    }
+
     Ok(())
 }
