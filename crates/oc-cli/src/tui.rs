@@ -9,13 +9,14 @@ use crossterm::terminal::{
 use oc_crypto::format_safety_blocks;
 use oc_proto::{
     ConnectionState, ConversationId, ConversationKind, ConversationView, DeliveryStatus,
-    EmailAddress, IpcCommand, IpcEvent, IpcResponseData, MessageView, ProfileName, StatusSnapshot,
+    EmailAddress, IpcCommand, IpcEvent, IpcResponseData, MessageView, PeerDeviceStatus,
+    ProfileName, StatusSnapshot,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
 use crate::ipc_client::LiveIpcSession;
@@ -24,6 +25,16 @@ use crate::ipc_client::LiveIpcSession;
 pub enum FocusPane {
     Picker,
     Composer,
+}
+
+/// Interactive modal opened by `/verify [peer]` so Alice can see each device's full ID and
+/// full 16-block Safety Fingerprint, select one with ↑/↓, and confirm that exact fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyOverlay {
+    pub peer: ProfileName,
+    pub roster_seq: u64,
+    pub devices: Vec<PeerDeviceStatus>,
+    pub selected_idx: usize,
 }
 
 /// Pure, testable UI state for the `oc` interactive terminal chat.
@@ -38,6 +49,7 @@ pub struct TuiState {
     pub scroll_from_bottom: u16,
     pub composer: String,
     pub focus: FocusPane,
+    pub verify_overlay: Option<VerifyOverlay>,
     pub notice: Option<String>,
     pub should_quit: bool,
 }
@@ -60,6 +72,7 @@ impl TuiState {
             scroll_from_bottom: 0,
             composer: String::new(),
             focus: FocusPane::Picker,
+            verify_overlay: None,
             notice: None,
             should_quit: false,
         }
@@ -290,21 +303,65 @@ impl TuiState {
                     }
                     (Some(peer_str), Some(dev_str)) => {
                         let peer = ProfileName::parse(peer_str).map_err(|e| e.to_string())?;
-                        let device_id = dev_str
-                            .parse()
-                            .map_err(|_| format!("Invalid device UUID '{dev_str}'"))?;
-                        Ok(ComposerAction::Ipc(IpcCommand::VerifyDevice {
-                            peer,
-                            device_id,
-                        }))
+                        if let Ok(device_id) = dev_str.parse() {
+                            Ok(ComposerAction::Ipc(IpcCommand::VerifyDevice {
+                                peer,
+                                device_id,
+                                expected_fingerprint: None,
+                            }))
+                        } else {
+                            Ok(ComposerAction::VerifyPrefix {
+                                peer,
+                                selector: dev_str.to_owned(),
+                            })
+                        }
                     }
                 }
             }
             "/help" => Ok(ComposerAction::Notice(
-                "Commands: /invite [email]  /accept <token>  /email <addr>  /approve  /remove  /verify [peer] [device_id]  /quit"
+                "Commands: /invite [email]  /accept <token>  /email <addr>  /approve  /remove  /verify [peer] [id|prefix|#n]  /quit"
                     .into(),
             )),
             other => Err(format!("Unknown command '{other}'. Type /help for commands.")),
+        }
+    }
+
+    /// Resolves a user-supplied device selector (`#1`, `1`, UUID prefix like `8188e330`, or full
+    /// UUID) against `devices`, refusing ambiguous prefixes.
+    pub fn resolve_verify_selector<'a>(
+        devices: &'a [PeerDeviceStatus],
+        selector: &str,
+    ) -> Result<&'a PeerDeviceStatus, String> {
+        let trimmed = selector.trim();
+        if let Some(num_str) = trimmed.strip_prefix('#').or_else(|| {
+            if trimmed.len() <= 3 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                Some(trimmed)
+            } else {
+                None
+            }
+        }) {
+            let idx: usize = num_str
+                .parse()
+                .map_err(|_| format!("Invalid device index '{trimmed}'"))?;
+            if idx == 0 || idx > devices.len() {
+                return Err(format!(
+                    "Device index #{idx} out of range (1..={})",
+                    devices.len()
+                ));
+            }
+            return Ok(&devices[idx - 1]);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let matches: Vec<&PeerDeviceStatus> = devices
+            .iter()
+            .filter(|d| d.device_id.to_string().to_ascii_lowercase().starts_with(&lower))
+            .collect();
+        match matches.len() {
+            0 => Err(format!("No device matching '{trimmed}'")),
+            1 => Ok(matches[0]),
+            n => Err(format!(
+                "Prefix '{trimmed}' is ambiguous ({n} devices match); enter more characters or open `/verify`"
+            )),
         }
     }
 
@@ -346,6 +403,10 @@ pub enum ComposerAction {
     Quit,
     Notice(String),
     Ipc(IpcCommand),
+    VerifyPrefix {
+        peer: ProfileName,
+        selector: String,
+    },
 }
 
 /// Runs the live interactive `oc` terminal UI connected to `ocd` over `socket_path`.
@@ -452,6 +513,69 @@ async fn run_event_loop(
                     continue;
                 }
 
+                if state.verify_overlay.is_some() {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => {
+                            state.verify_overlay = None;
+                        }
+                        KeyCode::Up => {
+                            if let Some(ref mut ov) = state.verify_overlay
+                                && ov.selected_idx > 0
+                            {
+                                ov.selected_idx -= 1;
+                            }
+                        }
+                        KeyCode::Down => {
+                            if let Some(ref mut ov) = state.verify_overlay
+                                && ov.selected_idx + 1 < ov.devices.len()
+                            {
+                                ov.selected_idx += 1;
+                            }
+                        }
+                        KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            let target = state.verify_overlay.as_ref().and_then(|ov| {
+                                ov.devices.get(ov.selected_idx).map(|d| {
+                                    (ov.peer.clone(), d.device_id, d.fingerprint.clone())
+                                })
+                            });
+                            if let Some((peer, device_id, expected_fp)) = target {
+                                match ipc
+                                    .request(IpcCommand::VerifyDevice {
+                                        peer: peer.clone(),
+                                        device_id,
+                                        expected_fingerprint: Some(expected_fp),
+                                    })
+                                    .await
+                                {
+                                    Ok(IpcResponseData::DeviceFingerprint {
+                                        peer,
+                                        device_id,
+                                        fingerprint,
+                                        trusted,
+                                    }) => {
+                                        state.verify_overlay = None;
+                                        state.notice = Some(format!(
+                                            "Verified {peer} {device_id} (trusted={trusted}): {}",
+                                            format_safety_blocks(&fingerprint)
+                                        ));
+                                        if let Some(cid) = state.active_conversation {
+                                            open_conversation(ipc, state, cid).await;
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        state.verify_overlay = None;
+                                    }
+                                    Err(err) => {
+                                        state.notice = Some(format!("Verify error: {err}"));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
                 match key.code {
                     KeyCode::PageUp => {
                         state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(5);
@@ -539,6 +663,68 @@ async fn run_event_loop(
                                 Ok(ComposerAction::Noop) => {}
                                 Ok(ComposerAction::Quit) => state.should_quit = true,
                                 Ok(ComposerAction::Notice(msg)) => state.notice = Some(msg),
+                                Ok(ComposerAction::VerifyPrefix { peer, selector }) => {
+                                    match ipc
+                                        .request(IpcCommand::ListPeerDevices { peer: peer.clone() })
+                                        .await
+                                    {
+                                        Ok(IpcResponseData::PeerDevices { devices, .. }) => {
+                                            match TuiState::resolve_verify_selector(
+                                                &devices, &selector,
+                                            ) {
+                                                Ok(dev) => {
+                                                    let device_id = dev.device_id;
+                                                    let fp = dev.fingerprint.clone();
+                                                    match ipc
+                                                        .request(IpcCommand::VerifyDevice {
+                                                            peer: peer.clone(),
+                                                            device_id,
+                                                            expected_fingerprint: Some(fp),
+                                                        })
+                                                        .await
+                                                    {
+                                                        Ok(IpcResponseData::DeviceFingerprint {
+                                                            peer,
+                                                            device_id,
+                                                            fingerprint,
+                                                            trusted,
+                                                        }) => {
+                                                            state.notice = Some(format!(
+                                                                "Verified {peer} {device_id} (trusted={trusted}): {}",
+                                                                format_safety_blocks(&fingerprint)
+                                                            ));
+                                                            if let Some(cid) =
+                                                                state.active_conversation
+                                                            {
+                                                                open_conversation(ipc, state, cid)
+                                                                    .await;
+                                                            }
+                                                        }
+                                                        Ok(_) => state.notice = None,
+                                                        Err(err) => {
+                                                            state.composer = line;
+                                                            state.notice =
+                                                                Some(format!("Error: {err}"));
+                                                        }
+                                                    }
+                                                }
+                                                Err(msg) => {
+                                                    state.composer = line;
+                                                    state.notice = Some(msg);
+                                                }
+                                            }
+                                        }
+                                        Ok(_) => {
+                                            state.composer = line;
+                                            state.notice =
+                                                Some("Unexpected response from ocd".into());
+                                        }
+                                        Err(err) => {
+                                            state.composer = line;
+                                            state.notice = Some(format!("Error: {err}"));
+                                        }
+                                    }
+                                }
                                 Ok(ComposerAction::Ipc(cmd)) => {
                                     let reload_cid = state.active_conversation;
                                     match ipc.request(cmd).await {
@@ -548,28 +734,20 @@ async fn run_event_loop(
                                             devices,
                                         }) => {
                                             if devices.is_empty() {
-                                                state.notice =
-                                                    Some(format!("No devices recorded for {peer}."));
-                                            } else {
-                                                let summary = devices
-                                                    .iter()
-                                                    .map(|d| {
-                                                        let tag = if d.trusted {
-                                                            "TRUSTED"
-                                                        } else {
-                                                            "UNVERIFIED"
-                                                        };
-                                                        format!(
-                                                            "{} [{tag}] {}",
-                                                            &d.device_id.to_string()[..8],
-                                                            format_safety_blocks(&d.fingerprint)
-                                                        )
-                                                    })
-                                                    .collect::<Vec<_>>()
-                                                    .join(" | ");
                                                 state.notice = Some(format!(
-                                                    "{peer} (roster #{roster_seq}): {summary}"
+                                                    "No devices recorded for {peer}."
                                                 ));
+                                            } else {
+                                                state.verify_overlay = Some(VerifyOverlay {
+                                                    peer,
+                                                    roster_seq,
+                                                    devices,
+                                                    selected_idx: 0,
+                                                });
+                                                state.notice = Some(
+                                                    "Compare the full Safety Fingerprint with your contact, then press Enter/y to confirm (Esc to cancel)."
+                                                        .into(),
+                                                );
                                             }
                                         }
                                         Ok(IpcResponseData::DeviceFingerprint {
@@ -579,8 +757,7 @@ async fn run_event_loop(
                                             trusted,
                                         }) => {
                                             state.notice = Some(format!(
-                                                "Verified {peer} {} (trusted={trusted}): {}",
-                                                &device_id.to_string()[..8],
+                                                "Verified {peer} {device_id} (trusted={trusted}): {}",
                                                 format_safety_blocks(&fingerprint)
                                             ));
                                         }
@@ -592,11 +769,16 @@ async fn run_event_loop(
                                             }
                                         }
                                         Err(err) => {
+                                            // Preserve the user's typed text on any send/command failure!
+                                            state.composer = line;
                                             state.notice = Some(format!("Error: {err}"));
                                         }
                                     }
                                 }
-                                Err(msg) => state.notice = Some(msg),
+                                Err(msg) => {
+                                    state.composer = line;
+                                    state.notice = Some(msg);
+                                }
                             }
                         }
                         KeyCode::Char(ch) => {
@@ -810,9 +992,98 @@ fn render_ui(f: &mut Frame<'_>, state: &TuiState) {
     let footer = state
         .notice
         .as_deref()
-        .unwrap_or("↑/↓ Pick · Type to filter · Enter to chat · Esc to switch/quit");
+        .unwrap_or("↑/↓ Pick · Type to filter · Enter to chat · /verify to check keys · Esc to switch/quit");
     f.render_widget(
         Paragraph::new(format!(" {footer}")).style(Style::default().fg(Color::Yellow)),
         root[2],
+    );
+
+    if let Some(ref ov) = state.verify_overlay {
+        render_verify_overlay(f, ov);
+    }
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
+}
+
+fn render_verify_overlay(f: &mut Frame<'_>, ov: &VerifyOverlay) {
+    let popup = centered_rect(84, 70, f.area());
+    f.render_widget(Clear, popup);
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "Compare the full 16-block Safety Fingerprint out-of-band before confirming:",
+        Style::default().fg(Color::Gray),
+    )));
+    lines.push(Line::from(""));
+
+    for (idx, dev) in ov.devices.iter().enumerate() {
+        let selected = idx == ov.selected_idx;
+        let marker = if selected { ">" } else { " " };
+        let (tag, tag_color) = if dev.trusted {
+            ("TRUSTED".to_owned(), Color::Green)
+        } else {
+            (
+                format!(
+                    "UNVERIFIED: {}",
+                    dev.alert_reason.as_deref().unwrap_or("unverified")
+                ),
+                Color::Yellow,
+            )
+        };
+        let header_style = if selected {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{marker} #{}  {}  ", idx + 1, dev.device_id), header_style),
+            Span::styled(format!("[{tag}]"), Style::default().fg(tag_color)),
+        ]));
+        let blocks = format_safety_blocks(&dev.fingerprint);
+        let parts: Vec<&str> = blocks.split(' ').collect();
+        if parts.len() == 16 {
+            lines.push(Line::from(format!("      {}", parts[..8].join(" "))));
+            lines.push(Line::from(format!("      {}", parts[8..].join(" "))));
+        } else {
+            lines.push(Line::from(format!("      {blocks}")));
+        }
+        lines.push(Line::from(""));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "↑/↓ Select device · Enter / y Confirm exact fingerprint · Esc Close",
+        Style::default().fg(Color::Cyan),
+    )));
+
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!(
+                    " Verify '{}' devices (signed roster #{}) ",
+                    ov.peer, ov.roster_seq
+                ))
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        popup,
     );
 }

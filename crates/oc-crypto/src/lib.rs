@@ -4,8 +4,8 @@
 //! - Device identity (`Ed25519` + `X25519`), signed prekeys (`X25519` + `ML-KEM-768`),
 //!   and signed one-time prekeys (`OPK_dh` + `OPK_pq`).
 //! - Cryptographically signed `DeviceRoster` and `GroupRoster` verification (zero server trust).
-//! - Exact Signal PQXDH offline hybrid post-quantum handshake (`X25519` + `ML-KEM-768` + `HKDF-SHA256`).
-//! - Exact Signal Double Ratchet (`X25519` + `ChaCha20-Poly1305`) with transactional decryption.
+//! - OC v1 Hybrid PQXDH offline post-quantum handshake profile (`X25519` + `ML-KEM-768` + `HKDF-SHA256`).
+//! - OC v1 Double Ratchet profile (`X25519` + `ChaCha20-Poly1305`) with transactional decryption.
 //! - Two-layer authenticated envelope (`BodyAAD` + `WrapperAAD` + constant-time `body_hash` binding).
 
 pub mod encoding;
@@ -27,7 +27,8 @@ pub use identity::{
 };
 pub use oc_proto::SuiteId;
 pub use pqxdh::{
-    accept_session, accept_session_and_decrypt, accept_session_and_decrypt_staged, initiate_session,
+    accept_session, accept_session_and_decrypt, accept_session_and_decrypt_staged,
+    derive_pqxdh_root_key, initiate_session, pqxdh_info_bytes,
 };
 pub use ratchet::{MAX_SKIP, MAX_SKIP_AGE_SECS, RatchetSession};
 pub use roster::{

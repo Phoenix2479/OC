@@ -62,6 +62,10 @@ pub enum IpcCommand {
     VerifyDevice {
         peer: ProfileName,
         device_id: DeviceId,
+        /// Optional expected Safety Fingerprint (SHA-256 hex) confirmed by the user; if set,
+        /// `ocd` refuses to trust the device unless the exact fingerprint matches.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_fingerprint: Option<Sha256Hex>,
     },
     ListPeerDevices {
         peer: ProfileName,
@@ -72,6 +76,9 @@ pub enum IpcCommand {
     },
     AuthorizeOwnDevice {
         entry: RosterDeviceEntry,
+    },
+    RevokeOwnDevice {
+        device_id: DeviceId,
     },
     Subscribe,
 }

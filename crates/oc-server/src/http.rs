@@ -54,6 +54,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/enroll/claim", post(enroll_claim))
         .route("/v1/keys/bundle", put(put_bundle))
         .route("/v1/roster", put(put_roster))
+        .route("/v1/devices/{device_id}/revoke", post(revoke_own_device))
         .route("/v1/keys/devices/{profile}", get(get_profile_devices))
         .route("/v1/contacts", get(get_contacts))
         .route("/v1/contacts/{peer}/approve", post(approve_contact))
@@ -107,10 +108,12 @@ pub async fn serve_tls(
 ) -> anyhow::Result<()> {
     let acceptor = TlsAcceptor::from(tls_config);
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+    let (conn_stop_tx, conn_stop_rx) = tokio::sync::watch::channel(false);
 
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => {
+                let _ = conn_stop_tx.send(true);
                 break;
             }
             accept_res = listener.accept() => {
@@ -128,6 +131,7 @@ pub async fn serve_tls(
                 };
                 let acceptor = acceptor.clone();
                 let router = router.clone();
+                let mut stop_rx = conn_stop_rx.clone();
 
                 tokio::spawn(async move {
                     let _permit = permit;
@@ -166,14 +170,19 @@ pub async fn serve_tls(
                         }
                     });
 
-                    if let Err(err) = http1::Builder::new()
+                    let conn_fut = http1::Builder::new()
                         .timer(hyper_util::rt::TokioTimer::new())
                         .header_read_timeout(Duration::from_secs(15))
                         .serve_connection(io, service)
-                        .with_upgrades()
-                        .await
-                    {
-                        tracing::debug!(error = %err, "connection closed");
+                        .with_upgrades();
+
+                    tokio::select! {
+                        res = conn_fut => {
+                            if let Err(err) = res {
+                                tracing::debug!(error = %err, "connection closed");
+                            }
+                        }
+                        _ = stop_rx.changed() => {}
                     }
                 });
             }
@@ -272,6 +281,24 @@ async fn put_roster(
             roster_seq,
         },
     );
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn revoke_own_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Path(device_raw): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    let auth = authenticate(&state, &headers, &extensions).await?;
+    let target_device: DeviceId = device_raw
+        .parse()
+        .map_err(|_| ServerError::BadRequest("invalid device UUID".into()))?;
+    let store = Arc::clone(&state.store);
+    tokio::task::spawn_blocking(move || store.revoke_own_device(&auth, target_device))
+        .await
+        .map_err(|e| ServerError::Storage(e.to_string()))??;
+    state.hub.disconnect_device(target_device);
     Ok(Json(json!({ "ok": true })))
 }
 

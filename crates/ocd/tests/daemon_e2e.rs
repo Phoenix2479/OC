@@ -72,10 +72,18 @@ impl HarnessServer {
 
     /// Simulates a full mailbox host reboot (stops server, reopens SQLite DB, binds same port).
     async fn reboot(&mut self) {
+        self.stop().await;
+        self.start_again().await;
+    }
+
+    async fn stop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    async fn start_again(&mut self) {
         self.store = Arc::new(MailboxStore::open(&self.db_path).unwrap());
         let listener = bind_tcp_listener(self.addr, None).unwrap();
         self.spawn_with_listener(listener);
@@ -231,8 +239,12 @@ async fn five_daemon_e2e_self_sync_reboot_revocation_isolation_and_ipc() {
     assert_eq!(a1_msgs[0].id, msg1_id);
     assert_eq!(a1_msgs[0].status, DeliveryStatus::Delivered);
 
-    // 2. Revoke bob2 on the server -> alice1 sends next message -> automatic 409 StaleDevices re-wrap -> bob1 receives!
-    srv.store.revoke_device(bob2.own_device_id().await).unwrap();
+    // 2. Bob1 cryptographically revokes bob2 (signs DeviceRoster seq+1 AND revokes on server) ->
+    //    alice1 sends next message -> automatic 409 StaleDevices fetches signed roster, verifies
+    //    bob1's signature, prunes bob2, and delivers cleanly to bob1!
+    bob1.revoke_own_device(bob2.own_device_id().await)
+        .await
+        .unwrap();
     alice1
         .send_text(dm_ab, "after bob2 revoked".into(), None)
         .await
@@ -537,13 +549,16 @@ async fn pre_1f_daemon_hardening_pqxdh_stale_prune_asymmetric_pin_race_groups_an
 
     let dm_ab = alice.store().list_conversation_views().unwrap()[0].conversation_id;
 
-    // Alice queues a FIRST PQXDH message to [bob1, bob2] while bob2 gets revoked before HTTP POST!
+    // Alice queues a FIRST PQXDH message to [bob1, bob2] while bob1 signs roster revoking bob2 before HTTP POST!
     let msg1_id = alice
         .queue_text(dm_ab, "first PQXDH survives 409 prune & asymmetric pin".into(), None)
         .await
         .unwrap();
-    srv.store.revoke_device(bob2.own_device_id().await).unwrap();
-    // Flush outbox -> hits 409 StaleDevices, surgically strips bob2 WITHOUT losing bob1's pqxdh_init!
+    bob1.revoke_own_device(bob2.own_device_id().await)
+        .await
+        .unwrap();
+    // Flush outbox -> hits 409 StaleDevices, verifies bob1's signed roster_seq+1, and surgically
+    // strips bob2 WITHOUT losing bob1's pqxdh_init!
     alice.flush_outbox().await.unwrap();
 
     // Bob1 syncs BEFORE pinning Alice -> must hold envelope in pending_envelopes (NOT reject/quarantine!).
@@ -692,6 +707,236 @@ async fn pre_1f_daemon_hardening_pqxdh_stale_prune_asymmetric_pin_race_groups_an
         .unwrap();
     assert_eq!(dave_engine.status_snapshot().await.unwrap().profile, p_dave);
     assert!(ks.load_pending_enrollment(&MailboxId::primary()).unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn trust_boundary_regressions_unsigned_409_removed_epoch_and_offline_draft_revoke_reconnect() {
+    let mut srv = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-e2e-trust-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let alice = enroll_daemon(&srv, &work_dir, "alice", "alice").await;
+    let bob1 = enroll_daemon(&srv, &work_dir, "bob1", "bob").await;
+    let bob2 = enroll_daemon(&srv, &work_dir, "bob2", "bob").await;
+
+    let p_alice = ProfileName::parse("alice").unwrap();
+    let p_bob = ProfileName::parse("bob").unwrap();
+
+    // Bob1 endorses [bob1, bob2]; Alice pins bob1, Bob1 pins Alice.
+    bob1.publish_own_device_roster(vec![bob2.own_roster_entry().await], vec![])
+        .await
+        .unwrap();
+    bob2.pin_trusted_device_sync(&p_bob, bob1.own_roster_entry().await)
+        .unwrap();
+    alice
+        .pin_trusted_device_sync(&p_bob, bob1.own_roster_entry().await)
+        .unwrap();
+    bob1.pin_trusted_device_sync(&p_alice, alice.own_roster_entry().await)
+        .unwrap();
+    bob2.pin_trusted_device_sync(&p_alice, alice.own_roster_entry().await)
+        .unwrap();
+
+    alice.approve_contact(&p_bob).await.unwrap();
+    bob1.approve_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+    bob1.sync_once().await.unwrap();
+    bob2.sync_once().await.unwrap();
+    alice.sync_profile_devices(&p_bob, false).await.unwrap();
+
+    let dm_epoch1_conv = alice.store().list_conversation_views().unwrap()[0].conversation_id;
+    let dm_epoch1 = alice.store().get_conversation(dm_epoch1_conv).unwrap().unwrap().epoch;
+
+    // -------------------------------------------------------------------------
+    // TEST 1 (Phase 1F scenario): Alice is OFFLINE with NO session yet, types a
+    // message, Bob revokes bob2 with a signed DeviceRoster, Alice reconnects ->
+    // Alice's offline draft survives, verifies Bob's signed roster, and bob1
+    // receives EXACTLY ONE copy!
+    // -------------------------------------------------------------------------
+    srv.stop().await;
+    let offline_id = alice
+        .queue_text(
+            dm_epoch1_conv,
+            "typed while mailbox completely offline".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    // Draft is already persisted locally as Queued even though server was down!
+    assert_eq!(
+        alice
+            .store()
+            .list_pending_drafts(alice.mailbox_id())
+            .unwrap()
+            .len(),
+        1
+    );
+
+    srv.start_again().await;
+    bob1.revoke_own_device(bob2.own_device_id().await)
+        .await
+        .unwrap();
+
+    // Alice reconnects and syncs -> promotes draft with verified signed roster [bob1]!
+    alice.sync_once().await.unwrap();
+    assert!(
+        alice
+            .store()
+            .list_pending_drafts(alice.mailbox_id())
+            .unwrap()
+            .is_empty()
+    );
+
+    bob1.sync_once().await.unwrap();
+    let b1_msgs = bob1.store().get_messages(dm_epoch1_conv, None, 20).unwrap();
+    assert_eq!(b1_msgs.len(), 1);
+    assert_eq!(b1_msgs[0].id, offline_id);
+    assert_eq!(b1_msgs[0].body, "typed while mailbox completely offline");
+
+    // -------------------------------------------------------------------------
+    // TEST 2 (Contact Removal + Re-Approval Epoch Enforcement):
+    // Alice sends a valid message in epoch_1 -> Bob captures the raw envelope
+    // before removal -> Bob removes Alice -> Bob & Alice re-approve (epoch_2) ->
+    // Delayed authentic epoch_1 envelope MUST be rejected & never saved, while
+    // a new epoch_2 message arrives cleanly!
+    // -------------------------------------------------------------------------
+    let old_msg_id = alice
+        .send_text(dm_epoch1_conv, "delayed from removed epoch 1".into(), None)
+        .await
+        .unwrap();
+
+    // Capture the raw authentic envelope from the server inbox BEFORE Bob removes Alice!
+    let delayed_inbox = srv
+        .store
+        .fetch_inbox(
+            &oc_server::AuthenticatedDevice {
+                device_id: bob1.own_device_id().await,
+                profile: p_bob.clone(),
+            },
+            0,
+            50,
+        )
+        .unwrap();
+    let delayed_old_env = delayed_inbox
+        .into_iter()
+        .find(|e| e.message_id == old_msg_id)
+        .expect("old epoch envelope must exist on server before removal");
+    assert_eq!(delayed_old_env.epoch, dm_epoch1);
+
+    // Bob removes Alice locally & on server, then both re-approve creating epoch_2!
+    bob1.remove_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+
+    alice.approve_contact(&p_bob).await.unwrap();
+    bob1.approve_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+    bob1.sync_once().await.unwrap();
+
+    let dm_epoch2_view = bob1
+        .store()
+        .list_conversation_views()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.active && c.title == "alice")
+        .unwrap();
+    let dm_epoch2 = bob1
+        .store()
+        .get_conversation(dm_epoch2_view.conversation_id)
+        .unwrap()
+        .unwrap()
+        .epoch;
+    assert_ne!(dm_epoch2, dm_epoch1);
+
+    // Replay / delayed delivery of the authentic epoch_1 envelope -> MUST stay closed!
+    bob1.process_incoming_envelope(delayed_old_env)
+        .await
+        .unwrap();
+    assert!(
+        !bob1
+            .store()
+            .has_message(bob1.mailbox_id(), dm_epoch1_conv, old_msg_id)
+            .unwrap(),
+        "delayed message from removed epoch_1 must NEVER be committed after removal/re-approval"
+    );
+
+    // New message in epoch_2 arrives cleanly!
+    alice
+        .send_text(
+            dm_epoch2_view.conversation_id,
+            "fresh message in epoch 2".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    bob1.sync_once().await.unwrap();
+    let epoch2_msgs = bob1
+        .store()
+        .get_messages(dm_epoch2_view.conversation_id, None, 20)
+        .unwrap();
+    assert_eq!(epoch2_msgs.len(), 1);
+    assert_eq!(epoch2_msgs[0].body, "fresh message in epoch 2");
+
+    // -------------------------------------------------------------------------
+    // TEST 3 (Signed-Only 409 StaleDevices):
+    // Rogue server revokes bob1 WITHOUT Bob signing a DeviceRoster update ->
+    // Alice's flush_outbox MUST NOT remove bob1 from trusted_rosters, MUST NOT
+    // strip bob1, and MUST emit a DeviceAlert("server_revoked_without_signed_roster")!
+    // -------------------------------------------------------------------------
+    let paused_id = alice
+        .queue_text(
+            dm_epoch2_view.conversation_id,
+            "must pause if server lies about revoking bob1".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    // Server unilaterally revokes bob1 with NO signed roster update from Bob!
+    srv.store.revoke_device(bob1.own_device_id().await).unwrap();
+
+    let mut ev_rx = alice.subscribe_events();
+    alice.flush_outbox().await.unwrap();
+
+    // bob1 MUST STILL be in Alice's locally trusted roster!
+    let alice_trusted_bob = alice
+        .store()
+        .get_trusted_roster(alice.mailbox_id(), &p_bob)
+        .unwrap();
+    assert!(
+        alice_trusted_bob
+            .active_devices
+            .contains_key(&bob1.own_device_id().await),
+        "unsigned 409 StaleDevices must NEVER mutate trusted_rosters"
+    );
+
+    // Outbox row stays Queued (paused, NOT silently cancelled or stripped)!
+    let queued = alice
+        .store()
+        .list_outbox_by_status(alice.mailbox_id(), DeliveryStatus::Queued)
+        .unwrap();
+    assert!(queued.iter().any(|r| r.id == paused_id));
+
+    // DeviceAlert was emitted explaining why delivery paused!
+    let ev = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(ev, IpcEvent::DeviceAlert { ref reason, .. } if reason == "server_revoked_without_signed_roster"),
+        "expected server_revoked_without_signed_roster alert, got {ev:?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // TEST 4 (verify_device exact fingerprint mismatch rejection):
+    // -------------------------------------------------------------------------
+    let wrong_fp = Sha256Hex::from_bytes(&[0x00u8; 32]);
+    assert!(
+        alice
+            .verify_device(&p_bob, bob1.own_device_id().await, Some(wrong_fp))
+            .await
+            .is_err(),
+        "verify_device must refuse mismatched expected_fingerprint"
+    );
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }

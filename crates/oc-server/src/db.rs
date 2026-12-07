@@ -510,40 +510,51 @@ impl MailboxStore {
         Ok(found.is_some())
     }
 
-    /// Revokes a device, marks its pending deliveries as `revoked=1`, and purges any
+    /// Revokes one of the caller's own other devices (called after the caller publishes a
+    /// signed `DeviceRoster` removing it), marking pending deliveries `revoked=1` and purging
     /// completed message payloads.
+    pub fn revoke_own_device(
+        &self,
+        auth: &AuthenticatedDevice,
+        target_device: DeviceId,
+    ) -> Result<(), ServerError> {
+        if target_device == auth.device_id {
+            return Err(ServerError::BadRequest(
+                "cannot revoke the currently active device via this endpoint".into(),
+            ));
+        }
+        let now = now_unix();
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner_profile: Option<String> = tx
+            .query_row(
+                "SELECT profile FROM devices WHERE id = ?1 AND active = 1",
+                params![target_device.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(owner_profile) = owner_profile else {
+            return Err(ServerError::NotFound(
+                "unknown or already-revoked device".into(),
+            ));
+        };
+        if owner_profile != auth.profile.as_str() {
+            return Err(ServerError::Forbidden(
+                "cannot revoke a device belonging to another profile".into(),
+            ));
+        }
+        revoke_device_in_tx(&tx, target_device, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Revokes a device (mailbox host owner action), marks its pending deliveries as `revoked=1`,
+    /// and purges any completed message payloads.
     pub fn revoke_device(&self, device_id: DeviceId) -> Result<(), ServerError> {
         let now = now_unix();
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let updated = tx.execute(
-            "UPDATE devices SET active = 0 WHERE id = ?1 AND active = 1",
-            params![device_id.to_string()],
-        )?;
-        if updated != 1 {
-            return Err(ServerError::NotFound("unknown or already-revoked device".into()));
-        }
-
-        let affected: Vec<(String, String)> = {
-            let mut stmt = tx.prepare(
-                "SELECT sender, id FROM deliveries
-                 WHERE device = ?1 AND received = 0 AND rejected = 0 AND revoked = 0 AND expired = 0",
-            )?;
-            let rows =
-                stmt.query_map(params![device_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-
-        tx.execute(
-            "UPDATE deliveries SET revoked = 1, wrapped_key_json = NULL
-             WHERE device = ?1 AND received = 0 AND rejected = 0 AND revoked = 0 AND expired = 0",
-            params![device_id.to_string()],
-        )?;
-
-        for (sender, mid) in affected {
-            purge_message_if_terminal(&tx, &sender, &mid, now)?;
-        }
-
+        revoke_device_in_tx(&tx, device_id, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -2243,6 +2254,44 @@ fn compute_receipt_status(
         return Ok(Some(DeliveryStatus::Expired));
     }
     Ok(Some(DeliveryStatus::Sent))
+}
+
+fn revoke_device_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    device_id: DeviceId,
+    now: i64,
+) -> Result<(), ServerError> {
+    let updated = tx.execute(
+        "UPDATE devices SET active = 0 WHERE id = ?1 AND active = 1",
+        params![device_id.to_string()],
+    )?;
+    if updated != 1 {
+        return Err(ServerError::NotFound(
+            "unknown or already-revoked device".into(),
+        ));
+    }
+
+    let affected: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT sender, id FROM deliveries
+             WHERE device = ?1 AND received = 0 AND rejected = 0 AND revoked = 0 AND expired = 0",
+        )?;
+        let rows = stmt.query_map(params![device_id.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    tx.execute(
+        "UPDATE deliveries SET revoked = 1, wrapped_key_json = NULL
+         WHERE device = ?1 AND received = 0 AND rejected = 0 AND revoked = 0 AND expired = 0",
+        params![device_id.to_string()],
+    )?;
+
+    for (sender, mid) in affected {
+        purge_message_if_terminal(tx, &sender, &mid, now)?;
+    }
+    Ok(())
 }
 
 fn kind_to_str(kind: MessageKind) -> &'static str {

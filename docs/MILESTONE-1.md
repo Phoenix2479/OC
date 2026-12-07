@@ -135,7 +135,12 @@ Each phase ends in a runnable, tested state before moving to the next.
 
 ### Phase 1F — Milestone 1.0 Release Checkpoint: Real-Machine 3-Device Pilot
 - Install `OC` on your 3 real machines (`dinki` hosting `oc-server` via `ochat setup`, plus your other two machines joining via `oc-enroll://` codes).
-- Exercise: verified device identity check (`/verify`), all 6 directions, email invitations, Alice sends & goes offline → mailbox reboots → Bob receives exactly one copy, revoke one device → next message still arrives cleanly.
+- Exercise:
+  - Verified first-device identity check directly through two live `oc` TUIs (`/verify` interactive fingerprint confirmation)
+  - All 6 directions and email invitations
+  - Alice sends & goes offline → mailbox reboots → Bob receives exactly one copy
+  - **Offline typing + signed device revocation + reconnect:** Alice types while offline, Bob revokes his second device (`ochat device revoke <id>`), Alice reconnects → Alice's text survives, her daemon verifies Bob's updated signed `DeviceRoster`, and Bob's remaining device receives exactly one copy
+  - Remove Bob → re-approve Bob → confirm any delayed old-epoch message stays closed while new-epoch messages arrive cleanly
 - **Gate:** Recorded physical run checklist (mirroring `PHYSICAL-RUN.md` from the alpha). **This is the Milestone 1.0 release checkpoint.**
 
 ### Phase 1G — Milestone 1.1: Small Group Chats (5–50 Members)

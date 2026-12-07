@@ -51,6 +51,18 @@ pub struct OutboxRow {
 }
 
 #[derive(Debug, Clone)]
+pub struct PendingDraftRow {
+    pub id: MessageId,
+    pub mailbox_id: MailboxId,
+    pub conversation_id: ConversationId,
+    pub epoch: EpochId,
+    pub kind: MessageKind,
+    pub plaintext_body: String,
+    pub reply_to: Option<MessageId>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct TrustedRosterRecord {
     pub roster_seq: u64,
     pub active_devices: BTreeMap<DeviceId, RosterDeviceEntry>,
@@ -209,6 +221,24 @@ impl LocalStore {
                 sender_profile TEXT NOT NULL,
                 envelope_json TEXT NOT NULL,
                 PRIMARY KEY(mailbox_id, sender_device, message_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS revoked_epochs (
+                mailbox_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                epoch TEXT NOT NULL,
+                PRIMARY KEY(mailbox_id, conversation_id, epoch)
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_drafts (
+                id TEXT PRIMARY KEY,
+                mailbox_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                epoch TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                plaintext_body TEXT NOT NULL,
+                reply_to TEXT,
+                created_at_ms INTEGER NOT NULL
             );
             ",
         )?;
@@ -480,6 +510,45 @@ impl LocalStore {
         }
 
         for conv in server_convs {
+            // Never allow a lagging or rogue server to resurrect an epoch the user revoked locally!
+            let epoch_revoked: bool = tx
+                .query_row(
+                    "SELECT 1 FROM revoked_epochs
+                     WHERE mailbox_id = ?1 AND conversation_id = ?2 AND epoch = ?3",
+                    params![
+                        mailbox_id.as_str(),
+                        conv.conversation_id.to_string(),
+                        conv.epoch.to_string()
+                    ],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if epoch_revoked {
+                continue;
+            }
+
+            // If this conversation rotated to a newer epoch, permanently record the old epoch as revoked.
+            if let Some(prev_epoch) = tx
+                .query_row(
+                    "SELECT epoch FROM conversations WHERE mailbox_id = ?1 AND conversation_id = ?2",
+                    params![mailbox_id.as_str(), conv.conversation_id.to_string()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                && prev_epoch != conv.epoch.to_string()
+            {
+                tx.execute(
+                    "INSERT OR IGNORE INTO revoked_epochs(mailbox_id, conversation_id, epoch)
+                     VALUES(?1, ?2, ?3)",
+                    params![
+                        mailbox_id.as_str(),
+                        conv.conversation_id.to_string(),
+                        prev_epoch
+                    ],
+                )?;
+            }
+
             let (kind_str, title, members, peer_str, group_json) = match conv.kind {
                 ConversationKind::Dm => {
                     let peer = conv
@@ -534,6 +603,164 @@ impl LocalStore {
             )?;
         }
 
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Persists the user's local contact-removal decision immediately: marks every DM with `peer`
+    /// inactive, records its `(conversation_id, epoch)` in `revoked_epochs` so delayed or replayed
+    /// messages from that relationship can NEVER be committed (even after re-approval), deletes
+    /// sessions for those revoked epochs, and cancels any queued drafts/outbox items.
+    pub fn mark_peer_removed_locally(
+        &self,
+        mailbox_id: &MailboxId,
+        peer: &ProfileName,
+    ) -> anyhow::Result<Vec<(ConversationId, MessageId)>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let dms: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT conversation_id, epoch FROM conversations
+                 WHERE mailbox_id = ?1 AND kind = 'dm' AND peer = ?2",
+            )?;
+            let rows = stmt.query_map(params![mailbox_id.as_str(), peer.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut cancelled_msgs = Vec::new();
+        for (cid, ep) in &dms {
+            tx.execute(
+                "INSERT OR IGNORE INTO revoked_epochs(mailbox_id, conversation_id, epoch)
+                 VALUES(?1, ?2, ?3)",
+                params![mailbox_id.as_str(), cid, ep],
+            )?;
+            tx.execute(
+                "UPDATE conversations SET active = 0 WHERE mailbox_id = ?1 AND conversation_id = ?2",
+                params![mailbox_id.as_str(), cid],
+            )?;
+            tx.execute(
+                "DELETE FROM sessions
+                 WHERE mailbox_id = ?1 AND conversation_id = ?2 AND epoch = ?3",
+                params![mailbox_id.as_str(), cid, ep],
+            )?;
+
+            let outbox_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM outbox
+                     WHERE mailbox_id = ?1 AND conversation_id = ?2 AND status = 'queued'",
+                )?;
+                let rows = stmt.query_map(params![mailbox_id.as_str(), cid], |r| r.get(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let draft_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM pending_drafts
+                     WHERE mailbox_id = ?1 AND conversation_id = ?2",
+                )?;
+                let rows = stmt.query_map(params![mailbox_id.as_str(), cid], |r| r.get(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            tx.execute(
+                "DELETE FROM outbox WHERE mailbox_id = ?1 AND conversation_id = ?2 AND status = 'queued'",
+                params![mailbox_id.as_str(), cid],
+            )?;
+            tx.execute(
+                "DELETE FROM pending_drafts WHERE mailbox_id = ?1 AND conversation_id = ?2",
+                params![mailbox_id.as_str(), cid],
+            )?;
+
+            if let Ok(parsed_cid) = cid.parse::<ConversationId>() {
+                for mid in outbox_ids.into_iter().chain(draft_ids) {
+                    tx.execute(
+                        "UPDATE messages SET status = 'cancelled' WHERE id = ?1 AND outgoing = 1",
+                        params![mid],
+                    )?;
+                    if let Ok(parsed_mid) = mid.parse::<MessageId>() {
+                        cancelled_msgs.push((parsed_cid, parsed_mid));
+                    }
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(cancelled_msgs)
+    }
+
+    pub fn is_epoch_revoked(
+        &self,
+        mailbox_id: &MailboxId,
+        conversation_id: ConversationId,
+        epoch: EpochId,
+    ) -> anyhow::Result<bool> {
+        let conn = self.connect()?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM revoked_epochs
+                 WHERE mailbox_id = ?1 AND conversation_id = ?2 AND epoch = ?3",
+                params![
+                    mailbox_id.as_str(),
+                    conversation_id.to_string(),
+                    epoch.to_string()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Returns `true` iff `(conversation_id, epoch)` is NOT locally revoked AND matches a
+    /// currently `active = 1` local conversation with that exact `epoch`.
+    pub fn is_epoch_active_for_inbox(
+        &self,
+        mailbox_id: &MailboxId,
+        conversation_id: ConversationId,
+        epoch: EpochId,
+    ) -> anyhow::Result<bool> {
+        let conn = self.connect()?;
+        let revoked: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM revoked_epochs
+                 WHERE mailbox_id = ?1 AND conversation_id = ?2 AND epoch = ?3",
+                params![
+                    mailbox_id.as_str(),
+                    conversation_id.to_string(),
+                    epoch.to_string()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if revoked.is_some() {
+            return Ok(false);
+        }
+        let active_match: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM conversations
+                 WHERE mailbox_id = ?1 AND conversation_id = ?2 AND active = 1 AND epoch = ?3",
+                params![
+                    mailbox_id.as_str(),
+                    conversation_id.to_string(),
+                    epoch.to_string()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(active_match.is_some())
+    }
+
+    pub fn delete_sessions_for_device(
+        &self,
+        mailbox_id: &MailboxId,
+        remote_device: DeviceId,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM sessions WHERE mailbox_id = ?1 AND remote_device = ?2",
+            params![mailbox_id.as_str(), remote_device.to_string()],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -765,6 +992,181 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Persists an offline text draft waiting for peer prekey bundles AND inserts the local
+    /// `messages` row (`status = 'queued'`) inside ONE atomic SQLite transaction so offline typing
+    /// survives crashes and restarts without advancing any ratchet prematurely.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_pending_draft(
+        &self,
+        mailbox_id: &MailboxId,
+        conversation_id: ConversationId,
+        epoch: EpochId,
+        sender_profile: &ProfileName,
+        message_id: MessageId,
+        kind: MessageKind,
+        plaintext_body: &str,
+        reply_to: Option<MessageId>,
+        timestamp_ms: i64,
+    ) -> anyhow::Result<MessageView> {
+        let kind_str = kind_to_str(kind);
+        let reply_str = reply_to.map(|r| r.to_string());
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        tx.execute(
+            "INSERT INTO pending_drafts(
+                id, mailbox_id, conversation_id, epoch, kind, plaintext_body, reply_to, created_at_ms
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                message_id.to_string(),
+                mailbox_id.as_str(),
+                conversation_id.to_string(),
+                epoch.to_string(),
+                kind_str,
+                plaintext_body,
+                reply_str,
+                timestamp_ms
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT OR IGNORE INTO messages(
+                mailbox_id, conversation_id, id, sender, outgoing, kind, body, status, timestamp_ms, reply_to
+             ) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6, 'queued', ?7, ?8)",
+            params![
+                mailbox_id.as_str(),
+                conversation_id.to_string(),
+                message_id.to_string(),
+                sender_profile.as_str(),
+                kind_str,
+                plaintext_body,
+                timestamp_ms,
+                reply_str
+            ],
+        )?;
+        let seq = tx.last_insert_rowid();
+        tx.commit()?;
+
+        Ok(MessageView {
+            seq,
+            id: message_id,
+            conversation_id,
+            sender: Address::local(sender_profile.clone()),
+            outgoing: true,
+            kind,
+            body: plaintext_body.to_owned(),
+            status: DeliveryStatus::Queued,
+            timestamp_ms,
+            reply_to,
+        })
+    }
+
+    pub fn list_pending_drafts(&self, mailbox_id: &MailboxId) -> anyhow::Result<Vec<PendingDraftRow>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, mailbox_id, conversation_id, epoch, kind, plaintext_body, reply_to, created_at_ms
+             FROM pending_drafts WHERE mailbox_id = ?1 ORDER BY created_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![mailbox_id.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, mid, cid, ep, kind, body, reply, ts) = row?;
+            out.push(PendingDraftRow {
+                id: id.parse()?,
+                mailbox_id: MailboxId::parse(mid)?,
+                conversation_id: cid.parse()?,
+                epoch: ep.parse()?,
+                kind: str_to_kind(&kind)?,
+                plaintext_body: body,
+                reply_to: reply.map(|s| s.parse()).transpose()?,
+                created_at_ms: ts,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Atomically promotes a `pending_drafts` row into `outbox` while committing all newly
+    /// initiated/advanced `RatchetSession` states in ONE SQLite transaction.
+    pub fn promote_draft_to_outbox(
+        &self,
+        mailbox_id: &MailboxId,
+        draft: &PendingDraftRow,
+        send_req: &SendMessageRequest,
+        updated_sessions: &[(DeviceId, RatchetSession)],
+    ) -> anyhow::Result<()> {
+        let req_json = serde_json::to_string(send_req)?;
+        let kind_str = kind_to_str(draft.kind);
+        let reply_str = draft.reply_to.map(|r| r.to_string());
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (dev_id, sess) in updated_sessions {
+            let sess_json = serde_json::to_string(sess)?;
+            tx.execute(
+                "INSERT INTO sessions(mailbox_id, remote_device, conversation_id, epoch, session_json)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(mailbox_id, remote_device, conversation_id, epoch) DO UPDATE SET
+                   session_json = excluded.session_json",
+                params![
+                    mailbox_id.as_str(),
+                    dev_id.to_string(),
+                    draft.conversation_id.to_string(),
+                    draft.epoch.to_string(),
+                    sess_json
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO outbox(
+                id, mailbox_id, conversation_id, epoch, kind, plaintext_body, reply_to,
+                send_request_json, status, created_at_ms
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9)",
+            params![
+                draft.id.to_string(),
+                mailbox_id.as_str(),
+                draft.conversation_id.to_string(),
+                draft.epoch.to_string(),
+                kind_str,
+                &draft.plaintext_body,
+                reply_str,
+                req_json,
+                draft.created_at_ms
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_drafts WHERE id = ?1",
+            params![draft.id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn cancel_pending_draft(&self, id: MessageId) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM pending_drafts WHERE id = ?1",
+            params![id.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE messages SET status = 'cancelled' WHERE id = ?1 AND outgoing = 1",
+            params![id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Atomically removes revoked devices' sessions and updates `outbox.send_request_json`
     /// with only the surviving `wrapped_keys` (WITHOUT advancing surviving devices' ratchets
     /// or stripping `pqxdh_init`!).
@@ -984,6 +1386,39 @@ impl LocalStore {
 
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Enforce local contact removal & active-epoch matching INSIDE the atomic commit
+        // transaction so no delayed/replayed envelope from a removed relationship can ever land.
+        let epoch_revoked: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM revoked_epochs
+                 WHERE mailbox_id = ?1 AND conversation_id = ?2 AND epoch = ?3",
+                params![
+                    mailbox_id.as_str(),
+                    conversation_id.to_string(),
+                    epoch.to_string()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if epoch_revoked.is_some() {
+            anyhow::bail!("refused inbox commit for locally revoked conversation epoch");
+        }
+        let active_match: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM conversations
+                 WHERE mailbox_id = ?1 AND conversation_id = ?2 AND active = 1 AND epoch = ?3",
+                params![
+                    mailbox_id.as_str(),
+                    conversation_id.to_string(),
+                    epoch.to_string()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active_match.is_none() {
+            anyhow::bail!("refused inbox commit for inactive conversation or mismatched epoch");
+        }
 
         tx.execute(
             "INSERT INTO sessions(mailbox_id, remote_device, conversation_id, epoch, session_json)
