@@ -97,6 +97,18 @@ fn enroll_uri_roundtrip_and_strict_pinning() {
 
     let bad_extra = format!("{rendered}&evil=1");
     assert!(EnrollUri::parse(&bad_extra).is_err());
+
+    // Reject duplicate query parameters and unexpected URI components (port, userinfo, path, fragment).
+    let dup_pin = format!("{rendered}&pin=sha256:{}", sample_pin());
+    assert!(EnrollUri::parse(&dup_pin).is_err());
+    let dup_code = format!("{rendered}&code={}", sample_code());
+    assert!(EnrollUri::parse(&dup_code).is_err());
+    let with_fragment = format!("{rendered}#frag");
+    assert!(EnrollUri::parse(&with_fragment).is_err());
+    let with_path = rendered.replace("oc-enroll://v1?", "oc-enroll://v1/extra?");
+    assert!(EnrollUri::parse(&with_path).is_err());
+    let with_port = rendered.replace("oc-enroll://v1?", "oc-enroll://v1:8443?");
+    assert!(EnrollUri::parse(&with_port).is_err());
 }
 
 #[test]
@@ -210,7 +222,7 @@ fn two_layer_aad_contexts_are_distinct_and_send_validation_works() {
     let msg_id = MessageId::new_v4();
     let epoch = EpochId::new_v4();
     let hdr = RatchetHeader {
-        dh_pub: "dhpub".into(),
+        dh_pub: URL_SAFE_NO_PAD.encode([0x11u8; 32]),
         prev_chain_len: 0,
         msg_num: 1,
     };
@@ -261,10 +273,54 @@ fn two_layer_aad_contexts_are_distinct_and_send_validation_works() {
             self_sync: false,
             ratchet_header: hdr,
             pqxdh_init: None,
-            ciphertext: STANDARD.encode(b"wrapped-content-key-and-hash"),
+            ciphertext: STANDARD.encode([0x22u8; WRAPPED_KEY_CT_BYTES]),
         }],
     };
     assert!(req.validate().is_ok());
+
+    // Invalid dh_pub byte length must fail
+    let mut bad_dh = req.clone();
+    bad_dh.wrapped_keys[0].ratchet_header.dh_pub = URL_SAFE_NO_PAD.encode([0x11u8; 16]);
+    assert!(bad_dh.validate().is_err());
+
+    // Invalid wrapped_key ciphertext length must fail
+    let mut bad_wrap = req.clone();
+    bad_wrap.wrapped_keys[0].ciphertext = STANDARD.encode([0x22u8; 40]);
+    assert!(bad_wrap.validate().is_err());
+
+    // Invalid pq_ciphertext length in pqxdh_init must fail
+    let mut bad_pq = req.clone();
+    bad_pq.wrapped_keys[0].pqxdh_init = Some(PqxdhInitHeader {
+        sender_ik_sign_pub: URL_SAFE_NO_PAD.encode([0x11u8; 32]),
+        sender_ik_dh_pub: URL_SAFE_NO_PAD.encode([0x22u8; 32]),
+        sender_ek_dh_pub: URL_SAFE_NO_PAD.encode([0x33u8; 32]),
+        pq_ciphertext: URL_SAFE_NO_PAD.encode([0x44u8; 64]),
+        spk_id: 1,
+        opk_id: None,
+    });
+    assert!(bad_pq.validate().is_err());
+
+    // Exact valid ML-KEM-768 pq_ciphertext (1088 bytes) passes
+    let mut ok_pq = req.clone();
+    ok_pq.wrapped_keys[0].pqxdh_init = Some(PqxdhInitHeader {
+        sender_ik_sign_pub: URL_SAFE_NO_PAD.encode([0x11u8; 32]),
+        sender_ik_dh_pub: URL_SAFE_NO_PAD.encode([0x22u8; 32]),
+        sender_ek_dh_pub: URL_SAFE_NO_PAD.encode([0x33u8; 32]),
+        pq_ciphertext: URL_SAFE_NO_PAD.encode([0x44u8; ML_KEM_768_CT_BYTES]),
+        spk_id: 1,
+        opk_id: Some(7),
+    });
+    assert!(ok_pq.validate().is_ok());
+
+    // PlaintextFrame::validate rejects control characters even on non-Text frames
+    let bad_frame = PlaintextFrame {
+        v: 1,
+        sent_at_ms: 1_796_574_000_000,
+        kind: MessageKind::File,
+        body: "evil\x1b[31m".into(),
+        reply_to: None,
+    };
+    assert!(bad_frame.validate().is_err());
 
     // Text message with permit must fail
     let mut bad_text = req.clone();

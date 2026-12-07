@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oc_crypto::RatchetSession;
 use oc_proto::{
     Address, ConversationId, ConversationKind, ConversationSummaryWire, ConversationView,
-    DeliveryStatus, DeviceId, EmailAddress, EpochId, GroupRoster, MailboxId, MessageId, MessageKind,
-    MessageView, ProfileName, RosterDeviceEntry, SendMessageRequest, Sha256Hex,
+    DeliveryStatus, DeviceId, EmailAddress, EpochId, GroupRoster, InboxEnvelope, MailboxId,
+    MessageId, MessageKind, MessageView, ProfileName, RosterDeviceEntry, SendMessageRequest,
+    Sha256Hex,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -89,16 +91,20 @@ impl LocalStore {
         let conn = Connection::open(&self.db_path)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         Ok(conn)
     }
 
     fn initialize(&self) -> anyhow::Result<()> {
         if let Some(parent) = self.db_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         }
         let conn = self.connect()?;
+        if self.db_path.is_file() {
+            let _ = std::fs::set_permissions(&self.db_path, std::fs::Permissions::from_mode(0o600));
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS accounts (
@@ -193,6 +199,15 @@ impl LocalStore {
                 sender_device TEXT NOT NULL,
                 message_id TEXT NOT NULL,
                 reason TEXT NOT NULL,
+                PRIMARY KEY(mailbox_id, sender_device, message_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_envelopes (
+                mailbox_id TEXT NOT NULL,
+                sender_device TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                sender_profile TEXT NOT NULL,
+                envelope_json TEXT NOT NULL,
                 PRIMARY KEY(mailbox_id, sender_device, message_id)
             );
             ",
@@ -573,7 +588,7 @@ impl LocalStore {
                     (SELECT m.body FROM messages m WHERE m.conversation_id = c.conversation_id ORDER BY m.seq DESC LIMIT 1),
                     (SELECT m.timestamp_ms FROM messages m WHERE m.conversation_id = c.conversation_id ORDER BY m.seq DESC LIMIT 1)
              FROM conversations c
-             ORDER BY COALESCE((SELECT m.timestamp_ms FROM messages m WHERE m.conversation_id = c.conversation_id ORDER BY m.seq DESC LIMIT 1), 0) DESC, c.title ASC",
+             ORDER BY c.active DESC, COALESCE((SELECT m.timestamp_ms FROM messages m WHERE m.conversation_id = c.conversation_id ORDER BY m.seq DESC LIMIT 1), 0) DESC, c.title ASC",
         )?;
 
         let rows = stmt.query_map([], |r| {
@@ -750,48 +765,28 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Atomically removes revoked devices' sessions, updates sessions for remaining targets,
-    /// and replaces `outbox.send_request_json` after a `409 StaleDevices` response.
-    pub fn commit_rewrapped_outbox(
+    /// Atomically removes revoked devices' sessions and updates `outbox.send_request_json`
+    /// with only the surviving `wrapped_keys` (WITHOUT advancing surviving devices' ratchets
+    /// or stripping `pqxdh_init`!).
+    pub fn prune_stale_outbox_targets(
         &self,
         mailbox_id: &MailboxId,
-        conversation_id: ConversationId,
-        epoch: EpochId,
         revoked_devices: &[DeviceId],
-        updated_sessions: &[(DeviceId, RatchetSession)],
-        new_send_req: &SendMessageRequest,
+        updated_send_req: &SendMessageRequest,
     ) -> anyhow::Result<()> {
-        let req_json = serde_json::to_string(new_send_req)?;
+        let req_json = serde_json::to_string(updated_send_req)?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
         for dev in revoked_devices {
             tx.execute(
                 "DELETE FROM sessions WHERE mailbox_id = ?1 AND remote_device = ?2",
                 params![mailbox_id.as_str(), dev.to_string()],
             )?;
         }
-        for (remote_dev, sess) in updated_sessions {
-            let sess_json = serde_json::to_string(sess)?;
-            tx.execute(
-                "INSERT INTO sessions(mailbox_id, remote_device, conversation_id, epoch, session_json)
-                 VALUES(?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(mailbox_id, remote_device, conversation_id, epoch) DO UPDATE SET
-                   session_json = excluded.session_json",
-                params![
-                    mailbox_id.as_str(),
-                    remote_dev.to_string(),
-                    conversation_id.to_string(),
-                    epoch.to_string(),
-                    sess_json
-                ],
-            )?;
-        }
         tx.execute(
             "UPDATE outbox SET send_request_json = ?1 WHERE id = ?2",
-            params![req_json, new_send_req.id.to_string()],
+            params![req_json, updated_send_req.id.to_string()],
         )?;
-
         tx.commit()?;
         Ok(())
     }
@@ -856,16 +851,107 @@ impl LocalStore {
             )
             .optional()?;
         let st = status_to_str(status);
-        tx.execute(
-            "UPDATE outbox SET status = ?1 WHERE id = ?2",
-            params![st, message_id.to_string()],
-        )?;
+        let is_terminal = matches!(
+            status,
+            DeliveryStatus::Delivered
+                | DeliveryStatus::Rejected
+                | DeliveryStatus::Cancelled
+                | DeliveryStatus::Expired
+        );
+        if is_terminal {
+            // Prune settled outbox payload once terminal while preserving timeline `messages` row.
+            tx.execute(
+                "DELETE FROM outbox WHERE id = ?1",
+                params![message_id.to_string()],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE outbox SET status = ?1 WHERE id = ?2",
+                params![st, message_id.to_string()],
+            )?;
+        }
         tx.execute(
             "UPDATE messages SET status = ?1 WHERE id = ?2 AND outgoing = 1",
             params![st, message_id.to_string()],
         )?;
         tx.commit()?;
         conv_str.map(|s| s.parse().map_err(Into::into)).transpose()
+    }
+
+    pub fn has_message(
+        &self,
+        mailbox_id: &MailboxId,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) -> anyhow::Result<bool> {
+        let conn = self.connect()?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM messages
+                 WHERE mailbox_id = ?1 AND conversation_id = ?2 AND id = ?3",
+                params![
+                    mailbox_id.as_str(),
+                    conversation_id.to_string(),
+                    message_id.to_string()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn save_pending_envelope(
+        &self,
+        mailbox_id: &MailboxId,
+        env: &InboxEnvelope,
+    ) -> anyhow::Result<()> {
+        let json = serde_json::to_string(env)?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO pending_envelopes(mailbox_id, sender_device, message_id, sender_profile, envelope_json)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![
+                mailbox_id.as_str(),
+                env.sender_device.to_string(),
+                env.message_id.to_string(),
+                env.sender_address.local_part().as_str(),
+                json
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn take_pending_envelopes_for_device(
+        &self,
+        mailbox_id: &MailboxId,
+        sender_device: DeviceId,
+    ) -> anyhow::Result<Vec<InboxEnvelope>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw_list: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT envelope_json FROM pending_envelopes
+                 WHERE mailbox_id = ?1 AND sender_device = ?2 ORDER BY rowid ASC",
+            )?;
+            let rows = stmt.query_map(
+                params![mailbox_id.as_str(), sender_device.to_string()],
+                |r| r.get(0),
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.execute(
+            "DELETE FROM pending_envelopes WHERE mailbox_id = ?1 AND sender_device = ?2",
+            params![mailbox_id.as_str(), sender_device.to_string()],
+        )?;
+        tx.commit()?;
+
+        let mut out = Vec::with_capacity(raw_list.len());
+        for s in raw_list {
+            out.push(serde_json::from_str(&s)?);
+        }
+        Ok(out)
     }
 
     /// **Atomic crash-safe receive commit**: persists the updated `RatchetSession` and inserts

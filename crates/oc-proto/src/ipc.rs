@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::id::{
     Address, ConversationId, DeviceId, EmailAddress, MailboxId, MessageId, ProfileName, Sha256Hex,
 };
+use crate::roster::RosterDeviceEntry;
 use crate::validate::{ConversationKind, DeliveryStatus, MessageKind};
 
 /// Maximum single NDJSON line accepted over `$XDG_RUNTIME_DIR/oc/daemon.sock` (1 MiB).
@@ -61,6 +62,16 @@ pub enum IpcCommand {
     VerifyDevice {
         peer: ProfileName,
         device_id: DeviceId,
+    },
+    ListPeerDevices {
+        peer: ProfileName,
+    },
+    PinDevice {
+        peer: ProfileName,
+        entry: RosterDeviceEntry,
+    },
+    AuthorizeOwnDevice {
+        entry: RosterDeviceEntry,
     },
     Subscribe,
 }
@@ -132,6 +143,15 @@ pub struct IpcResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerDeviceStatus {
+    pub device_id: DeviceId,
+    pub fingerprint: Sha256Hex,
+    pub trusted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponseData {
     Status(StatusSnapshot),
@@ -150,6 +170,11 @@ pub enum IpcResponseData {
         device_id: DeviceId,
         fingerprint: Sha256Hex,
         trusted: bool,
+    },
+    PeerDevices {
+        peer: ProfileName,
+        roster_seq: u64,
+        devices: Vec<PeerDeviceStatus>,
     },
 }
 

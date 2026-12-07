@@ -409,9 +409,16 @@ impl EnrollUri {
     pub fn parse(input: &str) -> Result<Self, ProtoError> {
         let parsed = Url::parse(input)
             .map_err(|e| ProtoError::InvalidEnrollUri(format!("malformed URI: {e}")))?;
-        if parsed.scheme() != "oc-enroll" || parsed.host_str() != Some("v1") {
+        if parsed.scheme() != "oc-enroll"
+            || parsed.host_str() != Some("v1")
+            || parsed.port().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || !parsed.path().is_empty()
+            || parsed.fragment().is_some()
+        {
             return Err(ProtoError::InvalidEnrollUri(
-                "expected scheme 'oc-enroll://v1'".into(),
+                "expected exact base 'oc-enroll://v1?...'".into(),
             ));
         }
 
@@ -420,9 +427,30 @@ impl EnrollUri {
         let mut raw_code: Option<String> = None;
         for (k, v) in parsed.query_pairs() {
             match k.as_ref() {
-                "url" => raw_url = Some(v.into_owned()),
-                "pin" => raw_pin = Some(v.into_owned()),
-                "code" => raw_code = Some(v.into_owned()),
+                "url" => {
+                    if raw_url.is_some() {
+                        return Err(ProtoError::InvalidEnrollUri(
+                            "duplicate 'url' parameter".into(),
+                        ));
+                    }
+                    raw_url = Some(v.into_owned());
+                }
+                "pin" => {
+                    if raw_pin.is_some() {
+                        return Err(ProtoError::InvalidEnrollUri(
+                            "duplicate 'pin' parameter".into(),
+                        ));
+                    }
+                    raw_pin = Some(v.into_owned());
+                }
+                "code" => {
+                    if raw_code.is_some() {
+                        return Err(ProtoError::InvalidEnrollUri(
+                            "duplicate 'code' parameter".into(),
+                        ));
+                    }
+                    raw_code = Some(v.into_owned());
+                }
                 other => {
                     return Err(ProtoError::InvalidEnrollUri(format!(
                         "unexpected query parameter '{other}'"

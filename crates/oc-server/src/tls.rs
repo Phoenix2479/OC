@@ -1,7 +1,9 @@
+use std::io::Write;
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use oc_proto::{DeviceId, Sha256Hex};
 use rcgen::{
@@ -9,7 +11,7 @@ use rcgen::{
     KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::crypto::{CryptoProvider, verify_tls13_signature};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName as RustlsDn, ServerConfig, SignatureScheme};
 use rustls_pki_types::pem::PemObject;
@@ -33,8 +35,18 @@ pub fn cert_pem_fingerprint(pem: &str) -> Result<Sha256Hex, ServerError> {
     Ok(oc_crypto::sha256_digest_hex(der.as_ref()))
 }
 
-/// Generates a self-signed ECDSA P-256 TLS 1.3 server certificate covering the supplied
-/// DNS names and/or IP addresses (supports both Tailscale MagicDNS and raw VPS IPs).
+fn configure_validity_365d(params: &mut CertificateParams) {
+    let now = SystemTime::now();
+    let not_before = now
+        .checked_sub(Duration::from_secs(300))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let not_after = now + Duration::from_secs(365 * 24 * 60 * 60);
+    params.not_before = not_before.into();
+    params.not_after = not_after.into();
+}
+
+/// Generates a self-signed ECDSA P-256 TLS 1.3 server certificate (365-day validity) covering
+/// the supplied DNS names and/or IP addresses.
 pub fn generate_server_cert(
     common_name: &str,
     dns_names: &[String],
@@ -42,6 +54,7 @@ pub fn generate_server_cert(
 ) -> anyhow::Result<GeneratedCert> {
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let mut params = CertificateParams::default();
+    configure_validity_365d(&mut params);
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, common_name);
     params.distinguished_name = dn;
@@ -55,7 +68,9 @@ pub fn generate_server_cert(
             .push(SanType::DnsName(dns.clone().try_into()?));
     }
     for &ip in ips {
-        params.subject_alt_names.push(SanType::IpAddress(ip));
+        if !ip.is_unspecified() {
+            params.subject_alt_names.push(SanType::IpAddress(ip));
+        }
     }
 
     let cert = params.self_signed(&key_pair)?;
@@ -69,10 +84,12 @@ pub fn generate_server_cert(
     })
 }
 
-/// Generates a self-signed ECDSA P-256 client authentication certificate for `device_id`.
+/// Generates a self-signed ECDSA P-256 client authentication certificate (365-day validity)
+/// for `device_id`.
 pub fn generate_client_cert(device_id: DeviceId) -> anyhow::Result<GeneratedCert> {
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let mut params = CertificateParams::default();
+    configure_validity_365d(&mut params);
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, device_id.to_string());
     params.distinguished_name = dn;
@@ -92,7 +109,7 @@ pub fn generate_client_cert(device_id: DeviceId) -> anyhow::Result<GeneratedCert
 }
 
 /// Loads existing `server-cert.pem` / `server-key.pem` from `state_dir`, or generates and
-/// persists a fresh EC P-256 server certificate with `0600` key permissions.
+/// persists a fresh EC P-256 server certificate creating `server-key.pem` atomically with mode `0600`.
 pub fn load_or_create_server_cert(
     state_dir: &Path,
     common_name: &str,
@@ -114,11 +131,19 @@ pub fn load_or_create_server_cert(
     }
 
     std::fs::create_dir_all(state_dir)?;
-    let _ = std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700));
+    std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))?;
     let generated = generate_server_cert(common_name, dns_names, ips)?;
+
+    let mut key_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&key_path)?;
+    key_file.write_all(generated.key_pem.as_bytes())?;
+    key_file.sync_all()?;
+    drop(key_file);
+
     std::fs::write(&cert_path, &generated.cert_pem)?;
-    std::fs::write(&key_path, &generated.key_pem)?;
-    let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
     Ok(generated)
 }
 
@@ -132,8 +157,8 @@ pub fn ring_provider() -> Arc<CryptoProvider> {
 /// Builds a TLS 1.3-only `rustls::ServerConfig` that:
 /// - Requests an optional client certificate during the TLS 1.3 handshake,
 /// - Cryptographically verifies TLS 1.3 CertificateVerify proof-of-possession via `ring`,
-/// - Leaves per-route device-enrollment enforcement to HTTP middleware (enabling zero-device
-///   startup, live cert reload without restarts, and `/v1/enroll/claim` on the same port).
+/// - Rejects TLS 1.2 outright,
+/// - Leaves per-route device-enrollment enforcement to HTTP middleware.
 pub fn build_server_tls_config(cert_pem: &str, key_pem: &str) -> anyhow::Result<Arc<ServerConfig>> {
     let provider = ring_provider();
     let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes())
@@ -184,16 +209,13 @@ impl ClientCertVerifier for OptionalProofOfPossessionVerifier {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOffered,
+        ))
     }
 
     fn verify_tls13_signature(
@@ -217,8 +239,8 @@ impl ClientCertVerifier for OptionalProofOfPossessionVerifier {
     }
 }
 
-/// Reusable TLS 1.3 client verifier that strictly pins a server certificate's SHA-256
-/// fingerprint (used by `ocd`, `ochat`, and integration tests for zero-domain cert pinning).
+/// Reusable TLS 1.3-only client verifier that strictly pins a server certificate's SHA-256
+/// fingerprint (rejecting TLS 1.2 downgrades).
 #[derive(Debug)]
 pub struct PinnedServerCertVerifier {
     expected_pin: Sha256Hex,
@@ -260,16 +282,13 @@ impl ServerCertVerifier for PinnedServerCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOffered,
+        ))
     }
 
     fn verify_tls13_signature(

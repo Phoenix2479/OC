@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use oc_proto::{DeviceId, Sha256Hex};
 use rcgen::{
@@ -6,7 +7,7 @@ use rcgen::{
     KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::crypto::{CryptoProvider, verify_tls13_signature};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
@@ -17,10 +18,17 @@ pub fn ring_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Generates a fresh ECDSA P-256 client authentication certificate + private key PEM pair.
+/// Generates a fresh 365-day ECDSA P-256 client authentication certificate + private key PEM pair.
 pub fn generate_client_tls_cert(device_id: DeviceId) -> anyhow::Result<(String, String)> {
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let mut params = CertificateParams::default();
+    let now = SystemTime::now();
+    params.not_before = now
+        .checked_sub(Duration::from_secs(300))
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+        .into();
+    params.not_after = (now + Duration::from_secs(365 * 24 * 60 * 60)).into();
+
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, device_id.to_string());
     params.distinguished_name = dn;
@@ -31,8 +39,8 @@ pub fn generate_client_tls_cert(device_id: DeviceId) -> anyhow::Result<(String, 
     Ok((cert.pem(), key_pair.serialize_pem()))
 }
 
-/// Builds a TLS 1.3-only `rustls::ClientConfig` pinned strictly to `expected_server_pin`,
-/// optionally presenting an enrolled client mTLS certificate.
+/// Builds a TLS 1.3-only `rustls::ClientConfig` pinned strictly to `expected_server_pin`
+/// (rejecting TLS 1.2 downgrades), optionally presenting an enrolled client mTLS certificate.
 pub fn build_client_tls_config(
     expected_server_pin: Sha256Hex,
     client_auth: Option<(&str, &str)>,
@@ -90,16 +98,13 @@ impl ServerCertVerifier for PinnedServerVerifier {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOffered,
+        ))
     }
 
     fn verify_tls13_signature(

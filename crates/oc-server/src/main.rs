@@ -1,5 +1,5 @@
-use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -32,7 +32,7 @@ enum Command {
         /// Address and port to bind (e.g. 100.x.y.z:8443 or 127.0.0.1:8443).
         #[arg(long, default_value = "127.0.0.1:8443")]
         bind: SocketAddr,
-        /// Optional network interface restriction (e.g. tailscale0).
+        /// Optional network interface restriction (NOTE: avoid with local host ocd on Linux).
         #[arg(long)]
         interface: Option<String>,
         /// Optional DNS name to include in the auto-generated server certificate SANs.
@@ -71,6 +71,28 @@ fn default_state_dir() -> PathBuf {
     PathBuf::from(home).join(".local/state/oc-server")
 }
 
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -83,7 +105,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let state_dir = cli.state.unwrap_or_else(default_state_dir);
     std::fs::create_dir_all(&state_dir)?;
-    let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
     let db_path = state_dir.join("mailbox.db");
     let store = Arc::new(MailboxStore::open(&db_path)?);
 
@@ -99,12 +121,21 @@ async fn main() -> anyhow::Result<()> {
             let cn = if let Some(dns) = dns_name {
                 dns_names.push(dns.clone());
                 dns
-            } else {
+            } else if !bind.ip().is_unspecified() {
                 bind.ip().to_string()
+            } else {
+                "localhost".to_owned()
             };
-            let mut ips: Vec<IpAddr> = vec![bind.ip()];
+
+            let mut ips: Vec<IpAddr> = Vec::new();
             if bind.ip().is_unspecified() {
-                ips.push(IpAddr::from([127, 0, 0, 1]));
+                if bind.is_ipv4() {
+                    ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                } else {
+                    ips.push(IpAddr::V6(Ipv6Addr::LOCALHOST));
+                }
+            } else {
+                ips.push(bind.ip());
             }
 
             let cert = load_or_create_server_cert(&state_dir, &cn, &dns_names, &ips)?;
@@ -136,7 +167,7 @@ async fn main() -> anyhow::Result<()> {
 
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
             tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
+                wait_for_shutdown_signal().await;
                 let _ = shutdown_tx.send(());
             });
 
@@ -174,9 +205,10 @@ async fn main() -> anyhow::Result<()> {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .mode(0o600)
                 .open(&ticket_out)?;
-            let _ = std::fs::set_permissions(&ticket_out, std::fs::Permissions::from_mode(0o600));
             serde_json::to_writer_pretty(&mut file, &ticket)?;
+            file.sync_all()?;
             println!("Enrolled device {} for '{}'", parsed.device_id, parsed.profile);
         }
         Command::Revoke { device_id } => {

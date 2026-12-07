@@ -507,12 +507,12 @@ async fn atomic_409_stale_devices_on_revoked_target_and_clean_rewrap() {
         target_device: target,
         self_sync: false,
         ratchet_header: RatchetHeader {
-            dh_pub: "dh".into(),
+            dh_pub: oc_crypto::encoding::b64url_encode(&[0x11u8; 32]),
             prev_chain_len: 0,
             msg_num: 0,
         },
         pqxdh_init: None,
-        ciphertext: oc_crypto::encoding::b64std_encode(b"wrapped"),
+        ciphertext: oc_crypto::encoding::b64std_encode(&[0x22u8; WRAPPED_KEY_CT_BYTES]),
     };
 
     // Sending to [bob1, bob2] must atomically return 409 StaleDevices (nothing stored!).
@@ -729,12 +729,12 @@ async fn email_invites_anti_enumeration_removal_cancellation_and_30_day_expiry()
             target_device: bob.secrets.device_id,
             self_sync: false,
             ratchet_header: RatchetHeader {
-                dh_pub: "dh".into(),
+                dh_pub: oc_crypto::encoding::b64url_encode(&[0x33u8; 32]),
                 prev_chain_len: 0,
                 msg_num: 0,
             },
             pqxdh_init: None,
-            ciphertext: oc_crypto::encoding::b64std_encode(b"wrap"),
+            ciphertext: oc_crypto::encoding::b64std_encode(&[0x44u8; WRAPPED_KEY_CT_BYTES]),
         }],
     };
     assert_eq!(
@@ -836,4 +836,335 @@ async fn email_invites_anti_enumeration_removal_cancellation_and_30_day_expiry()
         .await
         .unwrap();
     assert_eq!(cancel_receipts.receipts[0].status, DeliveryStatus::Cancelled);
+    // Removed contact's cancelled payload is immediately purged on disk!
+    assert_eq!(
+        srv.store
+            .is_message_purged(alice.secrets.device_id, cancel_mid)
+            .unwrap(),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn pre_1f_server_hardening_regressions() {
+    let srv = start_test_server().await;
+    let alice = enroll_via_claim(&srv, "alice").await;
+    let bob1 = enroll_via_claim(&srv, "bob").await;
+    let bob2 = enroll_via_claim(&srv, "bob").await;
+    let charlie = enroll_via_claim(&srv, "charlie").await;
+
+    // 1. ContactUpdated WebSocket push delivers peer's handle ("bob") to Alice, not "alice"!
+    let connect_ws = |url: &str, pin: &Sha256Hex, peer: &EnrolledPeer| {
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_str(&format!("Bearer {}", peer.token)).unwrap(),
+        );
+        let connector = Connector::Rustls(Arc::new(tls_client_config(pin, Some(&peer.tls))));
+        async move { connect_async_tls_with_config(req, None, false, Some(connector)).await.unwrap().0 }
+    };
+    let mut alice_ws = connect_ws(&srv.ws_url, &srv.pin, &alice).await;
+
+    assert_eq!(
+        alice
+            .http
+            .post(format!("{}/v1/contacts/bob/approve", srv.base_url))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        bob1.http
+            .post(format!("{}/v1/contacts/alice/approve", srv.base_url))
+            .bearer_auth(&bob1.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let ws_ev = tokio::time::timeout(Duration::from_secs(3), alice_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let parsed_ev: ServerStreamEvent = serde_json::from_str(ws_ev.to_text().unwrap()).unwrap();
+    assert!(
+        matches!(parsed_ev, ServerStreamEvent::ContactUpdated { ref peer, .. } if peer.as_str() == "bob"),
+        "expected ContactUpdated {{ peer: bob }}, got {parsed_ev:?}"
+    );
+
+    // 2. OPK resurrection blocked AND ?pop_opk=0 does not pop OPKs!
+    let dev_no_pop: DeviceBundlesResponse = alice
+        .http
+        .get(format!("{}/v1/keys/devices/bob?pop_opk=0", srv.base_url))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(dev_no_pop.bundles.iter().all(|b| b.one_time_prekeys.is_empty()));
+
+    let dev_pop1: DeviceBundlesResponse = alice
+        .http
+        .get(format!("{}/v1/keys/devices/bob?pop_opk=1", srv.base_url))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob1_bundle_pop1 = dev_pop1
+        .bundles
+        .iter()
+        .find(|b| b.device_id == bob1.secrets.device_id)
+        .unwrap();
+    assert_eq!(bob1_bundle_pop1.one_time_prekeys.len(), 1);
+    let popped_opk_id = bob1_bundle_pop1.one_time_prekeys[0].opk_id;
+
+    // Bob1 re-uploads his original bundle containing the already-consumed OPK -> server MUST ignore it!
+    assert_eq!(
+        bob1.http
+            .put(format!("{}/v1/keys/bundle", srv.base_url))
+            .bearer_auth(&bob1.token)
+            .json(&bob1.secrets.prekey_bundle(Some(bob1.tls.cert_pem.clone())))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let dev_pop2: DeviceBundlesResponse = alice
+        .http
+        .get(format!("{}/v1/keys/devices/bob?pop_opk=1", srv.base_url))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob1_bundle_pop2 = dev_pop2
+        .bundles
+        .iter()
+        .find(|b| b.device_id == bob1.secrets.device_id)
+        .unwrap();
+    assert_eq!(bob1_bundle_pop2.one_time_prekeys.len(), 1);
+    assert_ne!(
+        bob1_bundle_pop2.one_time_prekeys[0].opk_id, popped_opk_id,
+        "consumed OPK must never be resurrected"
+    );
+
+    // 3. PUT /v1/roster rejects forged signature (400) and u64::MAX roster_seq (400).
+    let mut forged_roster = oc_crypto::sign_device_roster(
+        &bob1.secrets,
+        1,
+        vec![bob1.secrets.roster_entry()],
+        vec![],
+    )
+    .unwrap();
+    forged_roster.signature = oc_crypto::encoding::b64url_encode(&[0u8; 64]);
+    assert_eq!(
+        bob1.http
+            .put(format!("{}/v1/roster", srv.base_url))
+            .bearer_auth(&bob1.token)
+            .json(&forged_roster)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
+    let max_seq_roster = oc_crypto::sign_device_roster(
+        &bob1.secrets,
+        u64::MAX,
+        vec![bob1.secrets.roster_entry()],
+        vec![],
+    )
+    .unwrap();
+    assert_eq!(
+        bob1.http
+            .put(format!("{}/v1/roster", srv.base_url))
+            .bearer_auth(&bob1.token)
+            .json(&max_seq_roster)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
+    // 4. POST /v1/conversations cannot hijack an existing DM UUID or add non-contact Charlie!
+    let dm = &srv
+        .store
+        .list_conversations(&alice.secrets.profile)
+        .unwrap()[0];
+    let hijack_roster = oc_crypto::sign_group_roster(
+        &alice.secrets,
+        dm.conversation_id,
+        "Hijacked".into(),
+        1,
+        vec![alice.secrets.profile.clone()],
+        vec![alice.secrets.profile.clone(), bob1.secrets.profile.clone()],
+    )
+    .unwrap();
+    assert_eq!(
+        alice
+            .http
+            .post(format!("{}/v1/conversations", srv.base_url))
+            .bearer_auth(&alice.token)
+            .json(&hijack_roster)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+
+    let non_contact_group = oc_crypto::sign_group_roster(
+        &alice.secrets,
+        ConversationId::new_v4(),
+        "Outsider".into(),
+        1,
+        vec![alice.secrets.profile.clone()],
+        vec![alice.secrets.profile.clone(), charlie.secrets.profile.clone()],
+    )
+    .unwrap();
+    assert_eq!(
+        alice
+            .http
+            .post(format!("{}/v1/conversations", srv.base_url))
+            .bearer_auth(&alice.token)
+            .json(&non_contact_group)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // 5. POST /v1/messages rejects mismatched self_sync flag (400) and M1 File kind (400).
+    let raw = b"check-validation";
+    let bad_self_sync = SendMessageRequest {
+        id: MessageId::new_v4(),
+        suite_id: SuiteId::HybridPqxdhDoubleRatchetV1,
+        conversation_id: dm.conversation_id,
+        epoch: dm.epoch,
+        kind: MessageKind::Text,
+        permit: None,
+        encrypted_body: oc_crypto::encoding::b64std_encode(raw),
+        body_hash: oc_crypto::sha256_digest_hex(raw),
+        wrapped_keys: vec![WrappedKeyEntry {
+            target_device: bob1.secrets.device_id,
+            self_sync: true, // LIE: bob1 belongs to bob, not alice!
+            ratchet_header: RatchetHeader {
+                dh_pub: oc_crypto::encoding::b64url_encode(&[0x55u8; 32]),
+                prev_chain_len: 0,
+                msg_num: 0,
+            },
+            pqxdh_init: None,
+            ciphertext: oc_crypto::encoding::b64std_encode(&[0x66u8; WRAPPED_KEY_CT_BYTES]),
+        }],
+    };
+    assert_eq!(
+        alice
+            .http
+            .post(format!("{}/v1/messages", srv.base_url))
+            .bearer_auth(&alice.token)
+            .json(&bad_self_sync)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
+    let mut bad_file = bad_self_sync.clone();
+    bad_file.kind = MessageKind::File;
+    bad_file.permit = Some(PermitId::new_v4());
+    bad_file.wrapped_keys[0].self_sync = false;
+    assert_eq!(
+        alice
+            .http
+            .post(format!("{}/v1/messages", srv.base_url))
+            .bearer_auth(&alice.token)
+            .json(&bad_file)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
+    // 6. Receipt status when one sibling device is revoked and the remaining device expires -> Expired!
+    let mix_mid = MessageId::new_v4();
+    let mix_req = SendMessageRequest {
+        id: mix_mid,
+        suite_id: SuiteId::HybridPqxdhDoubleRatchetV1,
+        conversation_id: dm.conversation_id,
+        epoch: dm.epoch,
+        kind: MessageKind::Text,
+        permit: None,
+        encrypted_body: oc_crypto::encoding::b64std_encode(raw),
+        body_hash: oc_crypto::sha256_digest_hex(raw),
+        wrapped_keys: vec![
+            WrappedKeyEntry {
+                target_device: bob1.secrets.device_id,
+                self_sync: false,
+                ratchet_header: RatchetHeader {
+                    dh_pub: oc_crypto::encoding::b64url_encode(&[0x77u8; 32]),
+                    prev_chain_len: 0,
+                    msg_num: 0,
+                },
+                pqxdh_init: None,
+                ciphertext: oc_crypto::encoding::b64std_encode(&[0x88u8; WRAPPED_KEY_CT_BYTES]),
+            },
+            WrappedKeyEntry {
+                target_device: bob2.secrets.device_id,
+                self_sync: false,
+                ratchet_header: RatchetHeader {
+                    dh_pub: oc_crypto::encoding::b64url_encode(&[0x77u8; 32]),
+                    prev_chain_len: 0,
+                    msg_num: 0,
+                },
+                pqxdh_init: None,
+                ciphertext: oc_crypto::encoding::b64std_encode(&[0x88u8; WRAPPED_KEY_CT_BYTES]),
+            },
+        ],
+    };
+    assert_eq!(
+        alice
+            .http
+            .post(format!("{}/v1/messages", srv.base_url))
+            .bearer_auth(&alice.token)
+            .json(&mix_req)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    srv.store.revoke_device(bob2.secrets.device_id).unwrap();
+    srv.store
+        .run_expiry_sweep(now_unix() + MESSAGE_TTL_SECS + 5)
+        .unwrap();
+    let receipts: ReceiptsResponse = alice
+        .http
+        .post(format!("{}/v1/receipts", srv.base_url))
+        .bearer_auth(&alice.token)
+        .json(&ReceiptsRequest { ids: vec![mix_mid] })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(receipts.receipts[0].status, DeliveryStatus::Expired);
 }

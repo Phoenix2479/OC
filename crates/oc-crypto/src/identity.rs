@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use ml_kem::{KeyExport, TryKeyInit, ml_kem_768};
 use oc_proto::{DeviceId, OneTimePrekey, PrekeyBundle, ProfileName, RosterDeviceEntry, Sha256Hex};
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,10 @@ pub struct DeviceSecrets {
     pub previous_spks: BTreeMap<u32, SignedPrekeySecret>,
     #[zeroize(skip)]
     pub next_opk_id: u32,
+    /// Highest `opk_id` already exported to the mailbox server (prevents OPK resurrection).
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub uploaded_up_to_opk_id: u32,
     #[zeroize(skip)]
     pub one_time_prekeys: BTreeMap<u32, OneTimePrekeySecret>,
 }
@@ -123,6 +127,7 @@ impl DeviceSecrets {
             spk_pq_seed: random_bytes::<64>()?,
             previous_spks: BTreeMap::new(),
             next_opk_id: 1,
+            uploaded_up_to_opk_id: 0,
             one_time_prekeys: BTreeMap::new(),
         };
         secrets.replenish_opks(initial_opk_count)?;
@@ -237,8 +242,9 @@ impl DeviceSecrets {
         b64url_encode(&sig.to_bytes())
     }
 
-    /// Builds a fresh public `PrekeyBundle` signed by `IK_sign` (including signed one-time prekeys).
-    pub fn prekey_bundle(&self, tls_cert_pem: Option<String>) -> PrekeyBundle {
+    /// Builds a fresh public `PrekeyBundle` signed by `IK_sign`, exporting only OPKs whose
+    /// `opk_id > min_opk_id` (0 exports all currently held OPKs).
+    pub fn prekey_bundle_since(&self, tls_cert_pem: Option<String>, min_opk_id: u32) -> PrekeyBundle {
         let ik_sign_pub = self.ik_sign_pub_b64();
         let ik_dh_pub = self.ik_dh_pub_b64();
         let spk_dh_pub = b64url_encode(&self.spk_dh_pub_bytes());
@@ -258,6 +264,7 @@ impl DeviceSecrets {
         let one_time_prekeys = self
             .one_time_prekeys
             .values()
+            .filter(|opk| opk.opk_id > min_opk_id)
             .map(|opk| {
                 let opk_dh_pub = b64url_encode(&opk.dh_public());
                 let opk_pq_pub = b64url_encode(&opk.pq_public_bytes());
@@ -288,6 +295,24 @@ impl DeviceSecrets {
             one_time_prekeys,
             tls_cert_pem,
         }
+    }
+
+    /// Builds a fresh public `PrekeyBundle` containing all currently held OPKs.
+    pub fn prekey_bundle(&self, tls_cert_pem: Option<String>) -> PrekeyBundle {
+        self.prekey_bundle_since(tls_cert_pem, 0)
+    }
+
+    /// Builds a `PrekeyBundle` carrying ONLY newly generated OPKs (`opk_id > uploaded_up_to_opk_id`)
+    /// and returns `(bundle, new_watermark)` so callers advance `uploaded_up_to_opk_id` after upload.
+    pub fn prekey_bundle_new_opks(&self, tls_cert_pem: Option<String>) -> (PrekeyBundle, u32) {
+        let bundle = self.prekey_bundle_since(tls_cert_pem, self.uploaded_up_to_opk_id);
+        let max_id = bundle
+            .one_time_prekeys
+            .iter()
+            .map(|o| o.opk_id)
+            .max()
+            .unwrap_or(self.uploaded_up_to_opk_id);
+        (bundle, max_id)
     }
 
     /// Removes and returns a single-use prekey by ID (ensuring one-time prekeys are never reused).
@@ -399,8 +424,8 @@ pub fn verify_ed25519(
 ) -> Result<(), CryptoError> {
     let sig_bytes = b64url_decode_fixed::<64>(sig_b64)?;
     let sig = Signature::from_bytes(&sig_bytes);
-    key.verify(payload, &sig)
-        .map_err(|_| CryptoError::InvalidSignature("Ed25519 verification failed".into()))
+    key.verify_strict(payload, &sig)
+        .map_err(|_| CryptoError::InvalidSignature("Ed25519 strict verification failed".into()))
 }
 
 /// Computes the canonical Safety Fingerprint for out-of-band `/verify` checks.

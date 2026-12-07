@@ -6,7 +6,7 @@ use oc_proto::{
     WrapperAadContext,
 };
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::encoding::{b64std_decode, b64std_encode, random_bytes, sha256_bytes, sha256_hex};
 use crate::error::CryptoError;
@@ -44,8 +44,7 @@ pub fn encrypt_shared_body(
     body_aad: &BodyAadContext<'_>,
 ) -> Result<EncryptedBody, CryptoError> {
     frame.validate()?;
-    let plaintext = serde_json::to_vec(frame)
-        .map_err(|_| CryptoError::EncryptFailed)?;
+    let plaintext = Zeroizing::new(serde_json::to_vec(frame).map_err(|_| CryptoError::EncryptFailed)?);
     let content_key = random_bytes::<32>()?;
     let cipher = ChaCha20Poly1305::new(&Key::from(content_key));
     let nonce = Nonce::from([0u8; 12]);
@@ -55,7 +54,7 @@ pub fn encrypt_shared_body(
         .encrypt(
             &nonce,
             Payload {
-                msg: &plaintext,
+                msg: plaintext.as_slice(),
                 aad: &aad,
             },
         )
@@ -90,18 +89,20 @@ pub fn decrypt_shared_body(
     let nonce = Nonce::from([0u8; 12]);
     let aad = body_aad.canonical_bytes();
 
-    let plaintext = cipher
-        .decrypt(
-            &nonce,
-            Payload {
-                msg: &ciphertext,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| CryptoError::DecryptFailed)?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| CryptoError::DecryptFailed)?,
+    );
 
     let frame: PlaintextFrame =
-        serde_json::from_slice(&plaintext).map_err(|_| CryptoError::DecryptFailed)?;
+        serde_json::from_slice(plaintext.as_slice()).map_err(|_| CryptoError::DecryptFailed)?;
     frame.validate()?;
     Ok(frame)
 }

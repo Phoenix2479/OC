@@ -160,14 +160,129 @@ fn systemd_unit_rendering_includes_security_hardening() {
         Some("tailscale0"),
         Some("dinki.tail1234.ts.net"),
     );
-    assert!(srv.contains("ExecStart=/usr/local/bin/oc-server --state /home/alice/.local/state/oc-server serve --bind 100.64.0.1:8443 --interface tailscale0 --dns-name dinki.tail1234.ts.net"));
+    assert!(srv.contains(
+        "ExecStart=\"/usr/local/bin/oc-server\" --state \"/home/alice/.local/state/oc-server\" serve --bind \"100.64.0.1:8443\" --interface \"tailscale0\" --dns-name \"dinki.tail1234.ts.net\""
+    ));
     assert!(srv.contains("UMask=0077"));
     assert!(srv.contains("NoNewPrivileges=yes"));
+    assert!(!srv.contains("network-online.target"));
+    assert!(!srv.contains("ProtectSystem="));
 
     let daemon = render_daemon_unit(
         Path::new("/usr/local/bin/ocd"),
         Path::new("/home/alice/.local/state/oc"),
+        true,
     );
-    assert!(daemon.contains("ExecStart=/usr/local/bin/ocd --state /home/alice/.local/state/oc"));
-    assert!(daemon.contains("ProtectSystem=full"));
+    assert!(daemon.contains(
+        "ExecStart=\"/usr/local/bin/ocd\" --state \"/home/alice/.local/state/oc\" --file-keystore"
+    ));
+    assert!(daemon.contains("UMask=0077"));
+    assert!(!daemon.contains("PrivateTmp="));
+}
+
+#[test]
+fn pre_1f_tui_empty_composer_verify_group_guard_and_active_dm_preference() {
+    // 1. Fresh account with 0 conversations can enter Composer and run /accept or /help!
+    let mut empty = TuiState::new();
+    assert!(empty.conversations.is_empty());
+    empty.enter_composer();
+    assert_eq!(empty.focus, FocusPane::Composer);
+    assert_eq!(
+        empty.parse_composer_action("/accept fresh_token").unwrap(),
+        ComposerAction::Ipc(IpcCommand::AcceptInvite {
+            token: "fresh_token".into(),
+        })
+    );
+
+    // 2. Active conversation preference & lowercase group guard on /email + /verify!
+    let mut state = TuiState::new();
+    let old_dm = ConversationId::new_v4();
+    let active_dm = ConversationId::new_v4();
+    let grp_id = ConversationId::new_v4();
+
+    state.conversations = vec![
+        ConversationView {
+            mailbox_id: MailboxId::primary(),
+            conversation_id: old_dm,
+            kind: ConversationKind::Dm,
+            title: "bob".into(),
+            members: vec![Address::parse("alice").unwrap(), Address::parse("bob").unwrap()],
+            email: None,
+            active: false,
+            verified: true,
+            unread_count: 0,
+            last_message_preview: None,
+            last_event_at_ms: None,
+        },
+        ConversationView {
+            mailbox_id: MailboxId::primary(),
+            conversation_id: active_dm,
+            kind: ConversationKind::Dm,
+            title: "bob".into(),
+            members: vec![Address::parse("alice").unwrap(), Address::parse("bob").unwrap()],
+            email: None,
+            active: true,
+            verified: true,
+            unread_count: 0,
+            last_message_preview: None,
+            last_event_at_ms: None,
+        },
+        ConversationView {
+            mailbox_id: MailboxId::primary(),
+            conversation_id: grp_id,
+            kind: ConversationKind::Group,
+            title: "family".into(), // lowercase, looks like a valid ProfileName!
+            members: vec![Address::parse("alice").unwrap(), Address::parse("bob").unwrap()],
+            email: None,
+            active: true,
+            verified: true,
+            unread_count: 0,
+            last_message_preview: None,
+            last_event_at_ms: None,
+        },
+    ];
+
+    // select_by_target("bob") must pick the ACTIVE DM, not the inactive old one!
+    assert_eq!(state.select_by_target("bob"), Some(active_dm));
+
+    // `/verify` with no arg lists devices for active DM peer `bob`
+    assert_eq!(
+        state.parse_composer_action("/verify").unwrap(),
+        ComposerAction::Ipc(IpcCommand::ListPeerDevices {
+            peer: ProfileName::parse("bob").unwrap(),
+        })
+    );
+    let dev = DeviceId::new_v4();
+    assert_eq!(
+        state
+            .parse_composer_action(&format!("/verify bob {dev}"))
+            .unwrap(),
+        ComposerAction::Ipc(IpcCommand::VerifyDevice {
+            peer: ProfileName::parse("bob").unwrap(),
+            device_id: dev,
+        })
+    );
+
+    // Incoming message while viewing active_dm in Composer returns Some(active_dm) for MarkRead!
+    let mark = state.apply_event(IpcEvent::MessageReceived {
+        conversation_id: active_dm,
+        message: MessageView {
+            seq: 2,
+            id: MessageId::new_v4(),
+            conversation_id: active_dm,
+            sender: Address::parse("bob").unwrap(),
+            outgoing: false,
+            kind: MessageKind::Text,
+            body: "live ping".into(),
+            status: DeliveryStatus::Delivered,
+            timestamp_ms: 1_796_574_999_000,
+            reply_to: None,
+        },
+    });
+    assert_eq!(mark, Some(active_dm));
+
+    // Switching to lowercase group "family": `/email` and `/approve` (without arg) must reject group!
+    assert_eq!(state.select_by_target("family"), Some(grp_id));
+    assert!(state.parse_composer_action("/email fam@example.com").is_err());
+    assert!(state.parse_composer_action("/verify").is_err());
 }

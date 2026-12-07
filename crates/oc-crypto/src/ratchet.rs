@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -8,7 +9,7 @@ use oc_proto::RatchetHeader;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::encoding::{b64url_decode_fixed, b64url_encode, random_bytes};
 use crate::error::CryptoError;
@@ -17,6 +18,16 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Maximum number of skipped message keys cached per pairwise session (prevents memory DoS).
 pub const MAX_SKIP: usize = 1000;
+
+/// Maximum age of cached skipped message keys (7 days per `docs/PROTOCOL.md` Section 2.1).
+pub const MAX_SKIP_AGE_SECS: i64 = 7 * 24 * 60 * 60;
+
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct SkippedKeyEntry {
+    key: [u8; 32],
+    #[zeroize(skip)]
+    stored_at_unix: i64,
+}
 
 /// Exact Signal Double Ratchet session state for one pairwise `(local_device <-> remote_device)` link.
 ///
@@ -40,7 +51,7 @@ pub struct RatchetSession {
     /// Length of the previous sending chain (`PN`).
     pn: u32,
     /// Out-of-order skipped message keys keyed by `"{dh_pub_b64}:{msg_num}"` (JSON-safe key).
-    skipped_keys: BTreeMap<String, [u8; 32]>,
+    skipped_keys: BTreeMap<String, SkippedKeyEntry>,
 }
 
 impl Drop for RatchetSession {
@@ -53,9 +64,7 @@ impl Drop for RatchetSession {
         if let Some(ref mut k) = self.ckr {
             k.zeroize();
         }
-        for key in self.skipped_keys.values_mut() {
-            key.zeroize();
-        }
+        self.skipped_keys.clear();
     }
 }
 
@@ -64,7 +73,7 @@ impl RatchetSession {
     /// and the responder's signed prekey public key (`SPK_dh_b`).
     pub fn init_initiator(root_key: [u8; 32], remote_dh_pub: [u8; 32]) -> Result<Self, CryptoError> {
         let dhs_secret = random_bytes::<32>()?;
-        let dh_out = dh_checked(&dhs_secret, &remote_dh_pub)?;
+        let dh_out = Zeroizing::new(dh_checked(&dhs_secret, &remote_dh_pub)?);
         let (rk, cks) = kdf_rk(&root_key, &dh_out);
         Ok(Self {
             dhs_secret,
@@ -98,6 +107,20 @@ impl RatchetSession {
     /// Returns the number of currently cached skipped message keys (useful for diagnostics/tests).
     pub fn skipped_key_count(&self) -> usize {
         self.skipped_keys.len()
+    }
+
+    /// Evicts skipped message keys older than `MAX_SKIP_AGE_SECS` (7 days) to preserve
+    /// forward secrecy and prevent long-lived sessions from exhausting `MAX_SKIP`.
+    pub fn prune_skipped_keys(&mut self, now_unix: i64) -> usize {
+        let cutoff = now_unix - MAX_SKIP_AGE_SECS;
+        let before = self.skipped_keys.len();
+        self.skipped_keys.retain(|_, entry| entry.stored_at_unix > cutoff);
+        before - self.skipped_keys.len()
+    }
+
+    /// Returns `true` if this session has successfully decrypted at least one incoming message.
+    pub fn has_received_message(&self) -> bool {
+        self.nr > 0 || self.ckr.is_some()
     }
 
     /// Encrypts `plaintext` with the next sending message key and advances the sending chain.
@@ -150,12 +173,12 @@ impl RatchetSession {
         ciphertext: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
-        // 1. Check whether this message matches a previously skipped message key.
+        // 1. Prune aged skipped keys (> 7 days) and check whether this message matches one.
+        let now = now_unix();
+        self.prune_skipped_keys(now);
         let lookup = skipped_key_id(&header.dh_pub, header.msg_num);
-        if let Some(mut mk) = self.skipped_keys.remove(&lookup) {
-            let result = aead_decrypt(&mk, ciphertext, aad);
-            mk.zeroize();
-            return result;
+        if let Some(entry) = self.skipped_keys.remove(&lookup) {
+            return aead_decrypt(&entry.key, ciphertext, aad);
         }
 
         let remote_dh_pub = b64url_decode_fixed::<32>(&header.dh_pub)?;
@@ -186,9 +209,12 @@ impl RatchetSession {
         if self.nr > until {
             return Ok(());
         }
-        let Some(mut ckr) = self.ckr else {
+        let Some(ckr_init) = self.ckr else {
             return Ok(());
         };
+        let now = now_unix();
+        self.prune_skipped_keys(now);
+
         let to_skip = (until - self.nr) as usize;
         if to_skip > MAX_SKIP || self.skipped_keys.len() + to_skip > MAX_SKIP {
             return Err(CryptoError::TooManySkippedMessages(MAX_SKIP));
@@ -198,14 +224,20 @@ impl RatchetSession {
                 .dhr_pub
                 .ok_or(CryptoError::DecryptFailed)?,
         );
+        let mut ckr = Zeroizing::new(ckr_init);
         while self.nr < until {
             let (next_ckr, mk) = kdf_ck(&ckr);
-            ckr = next_ckr;
-            self.skipped_keys
-                .insert(skipped_key_id(&dh_pub_b64, self.nr), mk);
+            *ckr = next_ckr;
+            self.skipped_keys.insert(
+                skipped_key_id(&dh_pub_b64, self.nr),
+                SkippedKeyEntry {
+                    key: mk,
+                    stored_at_unix: now,
+                },
+            );
             self.nr += 1;
         }
-        self.ckr = Some(ckr);
+        self.ckr = Some(*ckr);
         Ok(())
     }
 
@@ -215,20 +247,27 @@ impl RatchetSession {
         self.nr = 0;
         self.dhr_pub = Some(remote_dh_pub);
 
-        let dh_recv = dh_checked(&self.dhs_secret, &remote_dh_pub)?;
+        let dh_recv = Zeroizing::new(dh_checked(&self.dhs_secret, &remote_dh_pub)?);
         let (rk1, ckr) = kdf_rk(&self.rk, &dh_recv);
         self.rk = rk1;
         self.ckr = Some(ckr);
 
-        let new_dhs = random_bytes::<32>()?;
-        let dh_send = dh_checked(&new_dhs, &remote_dh_pub)?;
+        let new_dhs = Zeroizing::new(random_bytes::<32>()?);
+        let dh_send = Zeroizing::new(dh_checked(&new_dhs, &remote_dh_pub)?);
         let (rk2, cks) = kdf_rk(&self.rk, &dh_send);
         self.dhs_secret.zeroize();
-        self.dhs_secret = new_dhs;
+        self.dhs_secret = *new_dhs;
         self.rk = rk2;
         self.cks = Some(cks);
         Ok(())
     }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn skipped_key_id(dh_pub_b64: &str, msg_num: u32) -> String {

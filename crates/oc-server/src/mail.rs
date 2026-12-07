@@ -9,7 +9,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Notify;
 
-use crate::db::{MailJob, MailboxStore};
+use crate::db::{MailJob, MailboxStore, now_unix};
 
 /// Mail delivery transport for invitation jobs (always runs outside SQLite locks).
 #[derive(Debug, Clone)]
@@ -54,39 +54,53 @@ pub fn spawn_mail_worker(
     })
 }
 
-/// Drains all currently pending `mail_jobs` once (also called directly in deterministic tests).
+/// Drains all currently eligible pending `mail_jobs` (looping across batches).
 pub async fn drain_pending_jobs(store: &Arc<MailboxStore>, transport: &MailTransport) {
-    let store_clone = Arc::clone(store);
-    let jobs = match tokio::task::spawn_blocking(move || store_clone.list_pending_mail_jobs(20)).await
-    {
-        Ok(Ok(jobs)) => jobs,
-        Ok(Err(err)) => {
-            tracing::error!(error = %err, "failed to load pending mail jobs");
-            return;
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "mail worker task join error");
-            return;
-        }
-    };
-
-    for job in jobs {
-        let res = deliver_one(&job, transport).await;
-        let store_update = Arc::clone(store);
-        let job_id = job.id;
-        match res {
-            Ok(()) => {
-                let _ = tokio::task::spawn_blocking(move || store_update.mark_mail_job_sent(job_id))
-                    .await;
+    const BATCH_LIMIT: i64 = 20;
+    loop {
+        let store_clone = Arc::clone(store);
+        let now = now_unix();
+        let jobs = match tokio::task::spawn_blocking(move || {
+            store_clone.list_pending_mail_jobs(now, BATCH_LIMIT)
+        })
+        .await
+        {
+            Ok(Ok(jobs)) => jobs,
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "failed to load pending mail jobs");
+                return;
             }
             Err(err) => {
-                tracing::warn!(job_id, error = %err, "mail delivery attempt failed");
-                let err_msg = err.to_string();
-                let _ = tokio::task::spawn_blocking(move || {
-                    store_update.mark_mail_job_failed(job_id, &err_msg)
-                })
-                .await;
+                tracing::error!(error = %err, "mail worker task join error");
+                return;
             }
+        };
+
+        let batch_len = jobs.len() as i64;
+        for job in jobs {
+            let res = deliver_one(&job, transport).await;
+            let store_update = Arc::clone(store);
+            let job_id = job.id;
+            match res {
+                Ok(()) => {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        store_update.mark_mail_job_sent(job_id)
+                    })
+                    .await;
+                }
+                Err(err) => {
+                    tracing::warn!(job_id, error = %err, "mail delivery attempt failed");
+                    let err_msg = err.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        store_update.mark_mail_job_failed(job_id, &err_msg)
+                    })
+                    .await;
+                }
+            }
+        }
+
+        if batch_len < BATCH_LIMIT {
+            break;
         }
     }
 }
@@ -96,7 +110,7 @@ async fn deliver_one(job: &MailJob, transport: &MailTransport) -> anyhow::Result
     match transport {
         MailTransport::PickupDir { dir, .. } => {
             tokio::fs::create_dir_all(dir).await?;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
             let suffix = oc_crypto::sha256_digest_hex(&random_bytes::<16>()?);
             let final_path = dir.join(format!("{}.eml", &suffix.as_str()[..24]));
             let tmp_path = dir.join(format!(".tmp-{}.eml", &suffix.as_str()[..24]));
@@ -104,11 +118,11 @@ async fn deliver_one(job: &MailJob, transport: &MailTransport) -> anyhow::Result
             let mut file = tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .mode(0o600)
                 .open(&tmp_path)
                 .await?;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
             file.write_all(raw.as_bytes()).await?;
-            file.flush().await?;
+            file.sync_all().await?;
             drop(file);
             tokio::fs::rename(&tmp_path, &final_path).await?;
             Ok(())
@@ -116,17 +130,22 @@ async fn deliver_one(job: &MailJob, transport: &MailTransport) -> anyhow::Result
         MailTransport::Sendmail { .. } => {
             let mut child = Command::new("/usr/sbin/sendmail")
                 .args(["-i", "-t"])
+                .kill_on_drop(true)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
                 .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(raw.as_bytes()).await?;
-                stdin.shutdown().await?;
-            }
-            let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
-                .await
-                .map_err(|_| anyhow::anyhow!("sendmail timed out after 10s"))??;
+
+            let output = tokio::time::timeout(Duration::from_secs(10), async move {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(raw.as_bytes()).await?;
+                    stdin.shutdown().await?;
+                }
+                child.wait_with_output().await
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("sendmail timed out after 10s"))??;
+
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 anyhow::bail!("sendmail exited {}: {}", output.status, stderr.trim());

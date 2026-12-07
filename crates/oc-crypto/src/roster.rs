@@ -2,8 +2,16 @@ use std::collections::BTreeMap;
 
 use oc_proto::{ConversationId, DeviceId, DeviceRoster, GroupRoster, ProfileName, RosterDeviceEntry};
 
+use crate::encoding::b64url_decode_fixed;
 use crate::error::CryptoError;
 use crate::identity::{DeviceSecrets, decode_verifying_key, verify_ed25519};
+
+/// Validates that a `RosterDeviceEntry` carries syntactically valid 32-byte Ed25519 + X25519 keys.
+pub fn validate_roster_entry_keys(entry: &RosterDeviceEntry) -> Result<(), CryptoError> {
+    let _ = decode_verifying_key(&entry.ik_sign_pub)?;
+    let _ = b64url_decode_fixed::<32>(&entry.ik_dh_pub)?;
+    Ok(())
+}
 
 /// Signs a new `DeviceRoster` (`roster_seq`) using an existing device's `IK_sign`.
 pub fn sign_device_roster(
@@ -44,6 +52,9 @@ pub fn verify_device_roster_update(
     candidate: &DeviceRoster,
 ) -> Result<(), CryptoError> {
     candidate.validate_structure()?;
+    for entry in &candidate.active_devices {
+        validate_roster_entry_keys(entry)?;
+    }
 
     if &candidate.profile != expected_profile {
         return Err(CryptoError::UntrustedRoster(format!(
