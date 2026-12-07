@@ -217,8 +217,42 @@ fn derive_responder_session_readonly(
     Ok(RatchetSession::init_responder(*rk0, spk.dh_secret))
 }
 
+/// Produces the exact compact-JSON HKDF `info` bytes used by the OC v1 Hybrid PQXDH profile.
+pub fn pqxdh_info_bytes(
+    sender_device: DeviceId,
+    recipient_device: DeviceId,
+    sender_ik_dh_b64: &str,
+    recipient_ik_dh_b64: &str,
+    conversation_id: ConversationId,
+    epoch: EpochId,
+) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct PqxdhInfo<'a> {
+        domain: &'static str,
+        sender_device: DeviceId,
+        recipient_device: DeviceId,
+        sender_ik_dh: &'a str,
+        recipient_ik_dh: &'a str,
+        conversation_id: ConversationId,
+        epoch: EpochId,
+    }
+
+    serde_json::to_vec(&PqxdhInfo {
+        domain: "OC_v1_PQXDH",
+        sender_device,
+        recipient_device,
+        sender_ik_dh: sender_ik_dh_b64,
+        recipient_ik_dh: recipient_ik_dh_b64,
+        conversation_id,
+        epoch,
+    })
+    .expect("canonical PQXDH info serialization is infallible")
+}
+
+/// Derives the 32-byte initial root key `RK_0` for the OC v1 Hybrid PQXDH profile:
+/// `HKDF-SHA256(salt = 0x00*32, ikm = 0xFF*32 || DH1 || DH2 || DH3 [|| DH4] || PQ_ss, info = pqxdh_info_bytes(...))`.
 #[allow(clippy::too_many_arguments)]
-fn derive_pqxdh_root_key(
+pub fn derive_pqxdh_root_key(
     dh1: &[u8; 32],
     dh2: &[u8; 32],
     dh3: &[u8; 32],
@@ -231,7 +265,7 @@ fn derive_pqxdh_root_key(
     conversation_id: ConversationId,
     epoch: EpochId,
 ) -> [u8; 32] {
-    // Signal PQXDH canonical 32-byte 0xFF prefix + DH outputs + ML-KEM-768 shared secret.
+    // OC v1 PQXDH profile: 32-byte 0xFF prefix + DH outputs + ML-KEM-768 shared secret.
     let mut ikm = Vec::with_capacity(32 * 6);
     ikm.extend_from_slice(&[0xFFu8; 32]);
     ikm.extend_from_slice(dh1);
@@ -242,27 +276,14 @@ fn derive_pqxdh_root_key(
     }
     ikm.extend_from_slice(pq_ss);
 
-    #[derive(Serialize)]
-    struct PqxdhInfo<'a> {
-        domain: &'static str,
-        sender_device: DeviceId,
-        recipient_device: DeviceId,
-        sender_ik_dh: &'a str,
-        recipient_ik_dh: &'a str,
-        conversation_id: ConversationId,
-        epoch: EpochId,
-    }
-
-    let info = serde_json::to_vec(&PqxdhInfo {
-        domain: "OC_v1_PQXDH",
+    let info = pqxdh_info_bytes(
         sender_device,
         recipient_device,
-        sender_ik_dh: sender_ik_dh_b64,
-        recipient_ik_dh: recipient_ik_dh_b64,
+        sender_ik_dh_b64,
+        recipient_ik_dh_b64,
         conversation_id,
         epoch,
-    })
-    .expect("canonical PQXDH info serialization is infallible");
+    );
 
     let salt = [0u8; 32];
     let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);

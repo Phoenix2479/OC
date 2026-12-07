@@ -110,10 +110,13 @@ enum Command {
     Approve { peer: String },
     /// Remove a contact (cancels undelivered mail and pending invites).
     Remove { peer: String },
-    /// Verify or explicitly approve a contact's device fingerprint.
+    /// Verify or explicitly approve a contact's device fingerprint (accepts full UUID, unique prefix, or #index).
     Verify {
         peer: String,
         device_id: Option<String>,
+        /// Optional expected Safety Fingerprint (64-char hex or spaced blocks) to assert before trusting.
+        #[arg(long)]
+        fingerprint: Option<String>,
     },
     /// Request an email invitation to an enrolled profile's email address.
     Invite { email: String },
@@ -163,6 +166,8 @@ enum ContactAction {
 enum DeviceAction {
     /// Sign and publish a new own device into your signed DeviceRoster from its `my-card` JSON file.
     Authorize { card_json: PathBuf },
+    /// Cryptographically revoke another own device (signs roster_seq + 1 and revokes it on the mailbox).
+    Revoke { device_id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -687,10 +692,38 @@ async fn main() -> anyhow::Result<()> {
             .await?;
             println!("Removed.");
         }
-        Command::Verify { peer, device_id } => {
+        Command::Verify {
+            peer,
+            device_id,
+            fingerprint,
+        } => {
             let peer = ProfileName::parse(peer)?;
-            if let Some(dev_str) = device_id {
+            let expected_fp = fingerprint
+                .map(|raw| {
+                    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+                    oc_proto::Sha256Hex::parse(&compact)
+                })
+                .transpose()?;
+
+            if let Some(selector) = device_id {
                 let mut ipc = IpcClient::connect(&socket_path).await?;
+                let (resolved_id, resolved_expected) = if let Ok(full_id) = selector.parse::<DeviceId>() {
+                    (full_id, expected_fp)
+                } else {
+                    let IpcResponseData::PeerDevices { devices, .. } = ipc
+                        .request(IpcCommand::ListPeerDevices { peer: peer.clone() })
+                        .await?
+                    else {
+                        anyhow::bail!("unexpected daemon response");
+                    };
+                    let matched = oc_cli::tui::TuiState::resolve_verify_selector(&devices, &selector)
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    (
+                        matched.device_id,
+                        expected_fp.or_else(|| Some(matched.fingerprint.clone())),
+                    )
+                };
+
                 if let IpcResponseData::DeviceFingerprint {
                     device_id,
                     fingerprint,
@@ -699,7 +732,8 @@ async fn main() -> anyhow::Result<()> {
                 } = ipc
                     .request(IpcCommand::VerifyDevice {
                         peer: peer.clone(),
-                        device_id: dev_str.parse()?,
+                        device_id: resolved_id,
+                        expected_fingerprint: resolved_expected,
                     })
                     .await?
                 {
@@ -709,12 +743,16 @@ async fn main() -> anyhow::Result<()> {
                     );
                 }
             } else if let Ok(mut ipc) = IpcClient::connect(&socket_path).await {
-                if let IpcResponseData::PeerDevices { devices, .. } = ipc
+                if let IpcResponseData::PeerDevices {
+                    roster_seq,
+                    devices,
+                    ..
+                } = ipc
                     .request(IpcCommand::ListPeerDevices { peer: peer.clone() })
                     .await?
                 {
-                    println!("Devices for '{peer}':");
-                    for d in devices {
+                    println!("Devices for '{peer}' (roster_seq={roster_seq}):");
+                    for (idx, d) in devices.iter().enumerate() {
                         let tag = if d.trusted {
                             "TRUSTED".to_owned()
                         } else {
@@ -724,7 +762,8 @@ async fn main() -> anyhow::Result<()> {
                             )
                         };
                         println!(
-                            "  [{tag}] {}  {}",
+                            "  #{} [{tag}] {}  {}",
+                            idx + 1,
                             d.device_id,
                             format_safety_blocks(&d.fingerprint)
                         );
@@ -813,6 +852,15 @@ async fn main() -> anyhow::Result<()> {
                 println!(
                     "Authorized own device {} and published updated signed DeviceRoster.",
                     entry.device_id
+                );
+            }
+            DeviceAction::Revoke { device_id } => {
+                let dev: DeviceId = device_id.parse()?;
+                let mut ipc = IpcClient::connect(&socket_path).await?;
+                ipc.request(IpcCommand::RevokeOwnDevice { device_id: dev })
+                    .await?;
+                println!(
+                    "Revoked own device {dev} (signed DeviceRoster published and server credentials disabled)."
                 );
             }
         },

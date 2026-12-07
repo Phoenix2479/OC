@@ -137,6 +137,17 @@ impl MailboxClient {
         Ok(())
     }
 
+    pub async fn revoke_own_device(&self, device_id: DeviceId) -> anyhow::Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/devices/{device_id}/revoke", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .send()
+            .await?;
+        ensure_ok(resp, "POST /v1/devices/revoke").await?;
+        Ok(())
+    }
+
     pub async fn fetch_profile_devices(
         &self,
         profile: &ProfileName,

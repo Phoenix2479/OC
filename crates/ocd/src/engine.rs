@@ -299,6 +299,22 @@ impl DaemonEngine {
         Ok(())
     }
 
+    /// Cryptographically revokes one of our own other devices: first publishes a newly signed
+    /// `DeviceRoster` (`roster_seq + 1`) moving `target_device` into `revoked_devices`, then asks
+    /// `oc-server` to disable its credentials & drop its WebSocket, and clears local sessions.
+    pub async fn revoke_own_device(&self, target_device: DeviceId) -> anyhow::Result<()> {
+        let own_device = self.own_device_id().await;
+        if target_device == own_device {
+            anyhow::bail!("cannot revoke the currently active device from itself");
+        }
+        self.publish_own_device_roster(vec![], vec![target_device])
+            .await?;
+        self.client.revoke_own_device(target_device).await?;
+        self.store
+            .delete_sessions_for_device(&self.cfg.mailbox_id, target_device)?;
+        Ok(())
+    }
+
     /// Fetches `profile`'s server device roster & prekey bundles, strictly verifying any roster
     /// update against locally trusted devices (NEVER silently trusting server-injected devices!).
     /// Pass `pop_opk = false` for roster-only refreshes so OPKs are not burned unnecessarily.
@@ -423,6 +439,20 @@ impl DaemonEngine {
     }
 
     pub async fn remove_contact(&self, peer: &ProfileName) -> anyhow::Result<()> {
+        // Persist the user's removal decision locally FIRST so no delayed/replayed envelope from
+        // the old epoch can ever slip into local history — even before the HTTP call returns.
+        let cancelled = self
+            .store
+            .mark_peer_removed_locally(&self.cfg.mailbox_id, peer)?;
+        for (conversation_id, id) in cancelled {
+            let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                conversation_id,
+                id,
+                status: DeliveryStatus::Cancelled,
+            });
+        }
+        self.broadcast_conversation_views();
+
         self.client.remove_contact(peer).await?;
         self.sync_conversations().await?;
         Ok(())
@@ -482,11 +512,13 @@ impl DaemonEngine {
     }
 
     /// Verifies and promotes a pending unverified device alert (or confirms an already-trusted
-    /// device), emitting `ContactUpdated` and immediately draining any held pending envelopes!
+    /// device), optionally asserting an exact `expected_fingerprint` confirmed by the user,
+    /// emitting `ContactUpdated` and immediately draining any held pending envelopes!
     pub async fn verify_device(
         &self,
         peer: &ProfileName,
         device_id: DeviceId,
+        expected_fingerprint: Option<Sha256Hex>,
     ) -> anyhow::Result<(Sha256Hex, bool)> {
         let _ = self.sync_profile_devices(peer, false).await;
         let alerts = self.store.list_device_alerts(&self.cfg.mailbox_id)?;
@@ -494,6 +526,15 @@ impl DaemonEngine {
             .into_iter()
             .find(|a| &a.profile == peer && a.device_id == device_id)
         {
+            if let Some(ref exp) = expected_fingerprint
+                && exp != &alert.fingerprint
+            {
+                anyhow::bail!(
+                    "fingerprint mismatch for {peer} {device_id}: expected {}, got {}",
+                    exp,
+                    alert.fingerprint
+                );
+            }
             let entry = RosterDeviceEntry {
                 device_id: alert.device_id,
                 ik_sign_pub: alert.ik_sign_pub,
@@ -505,6 +546,15 @@ impl DaemonEngine {
         let rec = self.store.get_trusted_roster(&self.cfg.mailbox_id, peer)?;
         if let Some(entry) = rec.active_devices.get(&device_id) {
             let fp = safety_fingerprint(peer, entry.device_id, &entry.ik_sign_pub, &entry.ik_dh_pub);
+            if let Some(ref exp) = expected_fingerprint
+                && exp != &fp
+            {
+                anyhow::bail!(
+                    "fingerprint mismatch for {peer} {device_id}: expected {}, got {}",
+                    exp,
+                    fp
+                );
+            }
             return Ok((fp, true));
         }
         anyhow::bail!("no known device {device_id} for '{peer}'")
@@ -655,10 +705,33 @@ impl DaemonEngine {
         let own_profile = self.own_profile().await;
         let own_device = self.own_device_id().await;
 
+        // Ensure at least one locally trusted recipient device exists before accepting the message.
+        let mut has_trusted_recipient = false;
+        for member in &conv.members {
+            if member == &own_profile {
+                continue;
+            }
+            let rec = self
+                .store
+                .get_trusted_roster(&self.cfg.mailbox_id, member)?;
+            if !rec.active_devices.is_empty() {
+                has_trusted_recipient = true;
+                break;
+            }
+        }
+        if !has_trusted_recipient {
+            anyhow::bail!(
+                "no locally trusted recipient devices for this conversation (verify peer first)"
+            );
+        }
+
         // Pre-fetch bundles (pop_opk = true) BEFORE acquiring sync_lock so HTTP I/O never
-        // blocks other daemon operations.
+        // blocks other daemon operations. If the mailbox is offline (or missing a bundle for a
+        // trusted device), persist the message durably in `pending_drafts` instead of failing so
+        // Alice never loses offline typing!
         let mut prefetched: BTreeMap<ProfileName, BTreeMap<DeviceId, PrekeyBundle>> =
             BTreeMap::new();
+        let mut defer_as_draft = false;
         for member in &conv.members {
             let rec = self
                 .store
@@ -673,37 +746,84 @@ impl DaemonEngine {
                         .is_none()
             });
             if needs_bundle {
-                let map = self.sync_profile_devices(member, true).await?;
-                prefetched.insert(member.clone(), map);
+                match self.sync_profile_devices(member, true).await {
+                    Ok(map) => {
+                        prefetched.insert(member.clone(), map);
+                    }
+                    Err(err) => {
+                        tracing::info!(
+                            member = %member,
+                            error = %err,
+                            "mailbox unreachable while fetching prekey bundles; persisting offline draft"
+                        );
+                        defer_as_draft = true;
+                        break;
+                    }
+                }
             }
         }
 
         let _guard = self.sync_lock.lock().await;
-        let (send_req, updated_sessions) = self
-            .build_encrypted_request(
-                &conv.members,
-                conversation_id,
-                conv.epoch,
-                msg_id,
-                &frame,
-                &own_profile,
-                own_device,
-                &prefetched,
-            )
-            .await?;
+        if !defer_as_draft {
+            match self
+                .build_encrypted_request(
+                    &conv.members,
+                    conversation_id,
+                    conv.epoch,
+                    msg_id,
+                    &frame,
+                    &own_profile,
+                    own_device,
+                    &prefetched,
+                )
+                .await
+            {
+                Ok((send_req, updated_sessions)) => {
+                    self.store.commit_queued_send(
+                        &self.cfg.mailbox_id,
+                        conversation_id,
+                        conv.epoch,
+                        &own_profile,
+                        &text,
+                        reply_to,
+                        &send_req,
+                        &updated_sessions,
+                        timestamp_ms,
+                    )?;
+                    let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                        conversation_id,
+                        id: msg_id,
+                        status: DeliveryStatus::Queued,
+                    });
+                    return Ok(msg_id);
+                }
+                Err(err) => {
+                    // Trusted device had no active bundle on server (e.g., unverified server
+                    // omission or pending signed roster update) — keep message safe as a draft.
+                    tracing::warn!(
+                        message_id = %msg_id,
+                        error = %err,
+                        "holding message as pending draft waiting for verified device keys"
+                    );
+                }
+            }
+        }
 
-        self.store.commit_queued_send(
+        let view = self.store.commit_pending_draft(
             &self.cfg.mailbox_id,
             conversation_id,
             conv.epoch,
             &own_profile,
+            msg_id,
+            frame.kind,
             &text,
             reply_to,
-            &send_req,
-            &updated_sessions,
             timestamp_ms,
         )?;
-
+        let _ = self.events_tx.send(IpcEvent::MessageReceived {
+            conversation_id,
+            message: view,
+        });
         let _ = self.events_tx.send(IpcEvent::MessageStatus {
             conversation_id,
             id: msg_id,
@@ -739,10 +859,19 @@ impl DaemonEngine {
         Ok(id)
     }
 
-    /// Flushes all `Queued` outbox rows to `oc-server` without holding `sync_lock` across HTTP,
-    /// isolating per-row errors, and handling `409 StaleDevices` by surgically pruning revoked
-    /// targets from `wrapped_keys` **without re-encrypting or advancing surviving ratchets**.
+    /// Promotes any offline `pending_drafts` waiting for verified device keys into encrypted
+    /// `outbox` rows, then flushes all `Queued` outbox rows to `oc-server` without holding
+    /// `sync_lock` across HTTP.
+    ///
+    /// **Signed-only device revocation rule on `409 StaleDevices`:**
+    /// `ocd` NEVER mutates `trusted_rosters` based on an unsigned `409 StaleDevices` response from
+    /// the mailbox. Instead it fetches each member's latest signed `DeviceRoster`, verifies its
+    /// Ed25519 signature, and prunes a device from `wrapped_keys` ONLY if the verified signed
+    /// roster actually revoked it. If the server claims a still-trusted device is revoked without
+    /// a valid owner signature, delivery pauses and a `DeviceAlert` is emitted.
     pub async fn flush_outbox(&self) -> anyhow::Result<()> {
+        self.promote_pending_drafts().await?;
+
         let queued = self
             .store
             .list_outbox_by_status(&self.cfg.mailbox_id, DeliveryStatus::Queued)?;
@@ -775,35 +904,55 @@ impl DaemonEngine {
                         tracing::info!(
                             message_id = %row.id,
                             revoked = ?stale.revoked,
-                            "409 StaleDevices: pruning revoked wrappers (preserving surviving ratchets & pqxdh_init)"
+                            "409 StaleDevices: fetching signed DeviceRosters to verify revocations"
                         );
+                        let Some(conv) = self.store.get_conversation(row.conversation_id)? else {
+                            break;
+                        };
+                        // 1. Refresh signed DeviceRosters for every member (pop_opk = false).
+                        for member in &conv.members {
+                            let _ = self.sync_profile_devices(member, false).await;
+                        }
+
+                        // 2. Check whether EVERY device the server claims revoked is actually
+                        //    absent from the cryptographically verified `trusted_rosters`.
+                        let mut unverified_claims: Vec<(ProfileName, RosterDeviceEntry)> =
+                            Vec::new();
                         {
                             let _guard = self.sync_lock.lock().await;
-                            if let Some(conv) = self.store.get_conversation(row.conversation_id)? {
-                                for member in &conv.members {
-                                    let mut rec = self
-                                        .store
-                                        .get_trusted_roster(&self.cfg.mailbox_id, member)?;
-                                    let mut changed = false;
-                                    for rev in &stale.revoked {
-                                        if rec.active_devices.remove(rev).is_some() {
-                                            changed = true;
-                                        }
-                                    }
-                                    if changed {
-                                        self.store.save_trusted_roster(
-                                            &self.cfg.mailbox_id,
-                                            member,
-                                            rec.roster_seq,
-                                            &rec.active_devices,
-                                        )?;
+                            for member in &conv.members {
+                                let rec = self
+                                    .store
+                                    .get_trusted_roster(&self.cfg.mailbox_id, member)?;
+                                for rev in &stale.revoked {
+                                    if let Some(entry) = rec.active_devices.get(rev) {
+                                        unverified_claims.push((member.clone(), entry.clone()));
                                     }
                                 }
                             }
 
-                            // Surgical prune: BodyAAD has no target_device and each WrapperAAD
-                            // binds only its own target_device, so surviving wrappers & pqxdh_init
-                            // remain 100% valid with ZERO ratchet advance!
+                            if !unverified_claims.is_empty() {
+                                tracing::warn!(
+                                    message_id = %row.id,
+                                    count = unverified_claims.len(),
+                                    "pausing delivery: server reported 409 StaleDevices without a signed DeviceRoster revocation"
+                                );
+                                for (member, entry) in unverified_claims {
+                                    let _ = self.emit_unverified_device_alert(
+                                        &member,
+                                        entry.device_id,
+                                        &entry.ik_sign_pub,
+                                        &entry.ik_dh_pub,
+                                        "server_revoked_without_signed_roster",
+                                    );
+                                }
+                                // Keep trusted_rosters untouched and pause this outbox row!
+                                break;
+                            }
+
+                            // 3. Every device in `stale.revoked` was cryptographically confirmed
+                            //    revoked by its owner's signed DeviceRoster: surgically prune its
+                            //    wrapper while preserving surviving ratchets and `pqxdh_init`.
                             row.send_request
                                 .wrapped_keys
                                 .retain(|w| !stale.revoked.contains(&w.target_device));
@@ -833,6 +982,94 @@ impl DaemonEngine {
                         tracing::warn!(message_id = %row.id, error = %err, "outbox send failed; isolating row");
                         break;
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn promote_pending_drafts(&self) -> anyhow::Result<()> {
+        let drafts = self.store.list_pending_drafts(&self.cfg.mailbox_id)?;
+        if drafts.is_empty() {
+            return Ok(());
+        }
+        let own_profile = self.own_profile().await;
+        let own_device = self.own_device_id().await;
+
+        for draft in drafts {
+            let Some(conv) = self.store.get_conversation(draft.conversation_id)? else {
+                self.store.cancel_pending_draft(draft.id)?;
+                continue;
+            };
+            if !conv.active || conv.epoch != draft.epoch {
+                self.store.cancel_pending_draft(draft.id)?;
+                let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                    conversation_id: draft.conversation_id,
+                    id: draft.id,
+                    status: DeliveryStatus::Cancelled,
+                });
+                continue;
+            }
+
+            let mut prefetched: BTreeMap<ProfileName, BTreeMap<DeviceId, PrekeyBundle>> =
+                BTreeMap::new();
+            let mut network_unavailable = false;
+            for member in &conv.members {
+                // Always refresh signed roster & bundles when promoting an offline draft so any
+                // signed device revocations that occurred while offline are verified BEFORE wrap!
+                match self.sync_profile_devices(member, true).await {
+                    Ok(map) => {
+                        prefetched.insert(member.clone(), map);
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            draft_id = %draft.id,
+                            member = %member,
+                            error = %err,
+                            "still unable to fetch prekey bundles for pending draft"
+                        );
+                        network_unavailable = true;
+                        break;
+                    }
+                }
+            }
+            if network_unavailable {
+                break;
+            }
+
+            let frame = PlaintextFrame::text(
+                draft.created_at_ms,
+                draft.plaintext_body.clone(),
+                draft.reply_to,
+            )?;
+            let _guard = self.sync_lock.lock().await;
+            match self
+                .build_encrypted_request(
+                    &conv.members,
+                    draft.conversation_id,
+                    draft.epoch,
+                    draft.id,
+                    &frame,
+                    &own_profile,
+                    own_device,
+                    &prefetched,
+                )
+                .await
+            {
+                Ok((send_req, updated_sessions)) => {
+                    self.store.promote_draft_to_outbox(
+                        &self.cfg.mailbox_id,
+                        &draft,
+                        &send_req,
+                        &updated_sessions,
+                    )?;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        draft_id = %draft.id,
+                        error = %err,
+                        "could not promote pending draft yet (waiting for verified device keys)"
+                    );
                 }
             }
         }
@@ -910,15 +1147,20 @@ impl DaemonEngine {
                 )?;
                 (sess, Some(init))
             } else {
-                // Device is in local trusted roster but currently absent from server's active
-                // bundle set (e.g., host revoked it before peer published roster_seq + 1).
-                // Skip it here; we verify at least one non-self-sync recipient remains below.
-                tracing::debug!(
-                    peer = %target_profile,
-                    device = %entry.device_id,
-                    "skipping trusted device with no active prekey bundle on server"
+                // Never silently drop a locally trusted device when the server omits its bundle
+                // without a verified signed DeviceRoster revoking it!
+                let _ = self.emit_unverified_device_alert(
+                    &target_profile,
+                    entry.device_id,
+                    &entry.ik_sign_pub,
+                    &entry.ik_dh_pub,
+                    "missing_bundle_for_trusted_device",
                 );
-                continue;
+                anyhow::bail!(
+                    "no verified prekey bundle available on server for trusted device {} of '{}'",
+                    entry.device_id,
+                    target_profile
+                );
             };
 
             let wrap_ctx = WrapContext {
@@ -994,8 +1236,46 @@ impl DaemonEngine {
             return Ok(());
         }
 
-        if self.store.get_conversation(env.conversation_id)?.is_none() {
+        // 2. Enforce local contact removal & active-epoch match BEFORE touching any ratchet!
+        if self
+            .store
+            .is_epoch_revoked(&self.cfg.mailbox_id, env.conversation_id, env.epoch)?
+        {
+            tracing::info!(
+                conversation_id = %env.conversation_id,
+                epoch = %env.epoch,
+                message_id = %env.message_id,
+                "rejecting envelope for locally revoked contact/conversation epoch"
+            );
+            let _ = self
+                .client
+                .reject_delivery(env.sender_device, env.message_id)
+                .await;
+            return Ok(());
+        }
+        if !self.store.is_epoch_active_for_inbox(
+            &self.cfg.mailbox_id,
+            env.conversation_id,
+            env.epoch,
+        )? {
             let _ = self.sync_conversations().await;
+            if !self.store.is_epoch_active_for_inbox(
+                &self.cfg.mailbox_id,
+                env.conversation_id,
+                env.epoch,
+            )? {
+                tracing::info!(
+                    conversation_id = %env.conversation_id,
+                    epoch = %env.epoch,
+                    message_id = %env.message_id,
+                    "rejecting envelope for inactive conversation or mismatched epoch"
+                );
+                let _ = self
+                    .client
+                    .reject_delivery(env.sender_device, env.message_id)
+                    .await;
+                return Ok(());
+            }
         }
 
         let sender_profile = env.sender_address.local_part().clone();
@@ -1046,6 +1326,21 @@ impl DaemonEngine {
                 let _ = self
                     .client
                     .ack_delivery(env.sender_device, env.message_id)
+                    .await;
+                return Ok(());
+            }
+
+            // Re-check active epoch under sync_lock right before decrypting (and again inside
+            // commit_decrypted_message's SQLite transaction) so concurrent remove_contact wins!
+            if !self.store.is_epoch_active_for_inbox(
+                &self.cfg.mailbox_id,
+                env.conversation_id,
+                env.epoch,
+            )? {
+                drop(_guard);
+                let _ = self
+                    .client
+                    .reject_delivery(env.sender_device, env.message_id)
                     .await;
                 return Ok(());
             }

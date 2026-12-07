@@ -59,13 +59,25 @@ A device's self-signed `PrekeyBundle` proves possession of its own key, **not** 
 
 Every wire envelope carries an explicit `suite_id` so future reviewed ciphersuites (e.g., `suite_id = 2` adding SPQR / PQ-MLS for continuous post-quantum PCS) can be introduced without breaking the mailbox server.
 
-### 2.1 Exact Cryptographic Construction for `suite_id = 1`
-Instead of inventing custom ratchet mechanics, `suite_id = 1` composes two standard, formally analyzed specifications:
+### 2.1 OC v1 Hybrid PQXDH + Double Ratchet Profile (`suite_id = 1`)
+`suite_id = 1` is an **OC v1 protocol profile** modeled on the Signal PQXDH and Double Ratchet specifications (not claiming byte-for-byte Signal wire conformance until independently audited):
 
-1. **Session Establishment — Signal PQXDH (exact spec):**
-   - Uses `X25519` (DH1–DH4) + `ML-KEM-768` (`PQ_ct`, `PQ_ss`) + `Ed25519` (`IK_sign` verifying `SPK_dh`, `SPK_pq`, `OPK_pq`) + `HKDF-SHA256` with canonical 32-byte `0xFF` domain padding and info `"OC_v1_PQXDH" || canonical(A1_id, B1_id, A1_ik_dh, B1_ik_dh, conversation_id, epoch)`.
+1. **Session Establishment — OC v1 Hybrid PQXDH Profile (`X25519 + ML-KEM-768 + Ed25519 + HKDF-SHA256`):**
+   - Uses `X25519` (`DH1–DH3`, plus `DH4` when an OPK is available) + `ML-KEM-768` (`PQ_ct`, `PQ_ss`) + `Ed25519` (`IK_sign` verifying `SPK_dh`, `SPK_pq`, `OPK_dh`, `OPK_pq`).
+   - Exact HKDF-SHA256 derivation for the 32-byte initial root key `RK_0`:
+     - `salt` = 32 zero bytes (`0x00 * 32`)
+     - `IKM` = `0xFF * 32 || DH1 || DH2 || DH3 [|| DH4] || PQ_ss` (160 bytes without OPK, 192 bytes with OPK)
+     - `info` = UTF-8 bytes of the compact JSON object (no whitespace, fixed field order):
+       ```json
+       {"domain":"OC_v1_PQXDH","sender_device":"<uuid>","recipient_device":"<uuid>","sender_ik_dh":"<b64url>","recipient_ik_dh":"<b64url>","conversation_id":"<uuid>","epoch":"<uuid>"}
+       ```
    - Produces initial `RK_0` offline even if `B1` is asleep.
-2. **Ongoing Pairwise Channel (`A1 <-> B1`) — Signal Double Ratchet (exact spec):**
+   - **Fixed `OC_v1_PQXDH` Test Vector** (independently verified against RFC 5869 HKDF-SHA256 and enforced by `oc_v1_pqxdh_hkdf_fixed_test_vector_matches_spec`):
+     - Inputs: `DH1 = 0x11*32`, `DH2 = 0x22*32`, `DH3 = 0x33*32`, `DH4 = 0x44*32`, `PQ_ss = 0x55*32`, `sender_device = 11111111-1111-4111-8111-111111111111`, `recipient_device = 22222222-2222-4222-8222-222222222222`, `sender_ik_dh = b64url(0xaa*32)`, `recipient_ik_dh = b64url(0xbb*32)`, `conversation_id = 33333333-3333-4333-8333-333333333333`, `epoch = 44444444-4444-4444-8444-444444444444`.
+     - `SHA-256(info)`: `27d85af11ce807ed8e8903baec9336f795b0ce20e69af73fa363f9515e947626`
+     - `RK_0` (with `DH4`): `ee7e3a47a83b1fba0f72c3a4f618214aee818fb753727991c69c609d8bdb409e`
+     - `RK_0` (without `DH4`): `14f32fb9e367ce46e8f1c3c1ca6e25191fa9b60d50acc92c5670406e18a313a4`
+2. **Ongoing Pairwise Channel (`A1 <-> B1`) — OC v1 Double Ratchet Profile:**
    - Standard `X25519` DH ratchet + `HKDF-SHA256` symmetric chain/message-key ratchet + `ChaCha20-Poly1305` AEAD, with bounded skipped-message-key storage (`MAX_SKIP = 1000` per session, `MAX_SKIP_AGE = 7 days`).
    - All ephemeral secrets implement `zeroize::ZeroizeOnDrop`.
 
@@ -165,6 +177,7 @@ All routes except `/v1/health` and `/v1/enroll/claim` require **both** `Authoriz
 | `/v1/enroll/claim` | `POST` | Enrollment code | First-time device enrollment (idempotent via `claim_id` for 5 min) |
 | `/v1/keys/bundle` | `PUT` | Device | Upload/rotate signed `PrekeyBundle` and replenish one-time prekeys |
 | `/v1/roster` | `PUT` | Device | Publish a new signed `DeviceRoster` (`roster_seq + 1`) for own profile |
+| `/v1/devices/{device_id}/revoke` | `POST` | Device | Revoke another device belonging to own profile (after publishing signed `DeviceRoster` removing it) |
 | `/v1/keys/devices/{profile}` | `GET` | Device | Fetch latest signed `DeviceRoster` + active device `PrekeyBundle`s (`?pop_opk=1` default pops 1 OPK/device; `?pop_opk=0` for read-only roster sync) |
 | `/v1/contacts` | `GET` | Device | Return active mutual relationships `{ peer -> epoch }` and pending requests |
 | `/v1/contacts/{peer}/approve` | `POST` | Device | Approve a contact; when both approve, creates shared `epoch` UUID |
@@ -193,7 +206,9 @@ We do **not** allow silent partial acceptance on `/v1/messages`:
   ```json
   { "error": "stale_devices", "revoked": ["B2"], "active_devices": ["B1", "A2"] }
   ```
-- Nothing is stored partially. `ocd` verifies the updated roster/active set, drops revoked device `B2`, re-wraps the message's `content_key` for `[B1, A2]` under the same `message_id`, and retries automatically.
+- Nothing is stored partially. `ocd` **never** mutates its local `trusted_rosters` from an unsigned `409 StaleDevices` response. Instead, `ocd` fetches each member's latest signed `DeviceRoster` (`?pop_opk=0`) and verifies its Ed25519 signature:
+  - If the verified signed roster confirms `B2` was revoked by its owner, `ocd` surgically drops `B2`'s wrapper from `wrapped_keys[]` (preserving surviving ratchets and `pqxdh_init`) under the same `message_id` and retries automatically.
+  - If the server claims a still-trusted device is revoked *without* a signed roster update from its owner, `ocd` refuses to drop the device from `trusted_rosters`, pauses delivery of that outbox row, and surfaces a `device_alert` (`server_revoked_without_signed_roster`).
 - If a device (`B2`) is revoked **after** `POST /v1/messages` was already accepted (`200 OK`), `oc-server` marks `B2`'s pending `deliveries` row `revoked=1` so it never blocks receipt resolution or payload GC.
 
 ### 5.2 Exact Receipt & Retention States (What the Sender Sees)
@@ -252,7 +267,8 @@ Messages are **NDJSON** (one JSON object per line, max 1 MiB per line).
 - `{"id": 13, "cmd": "list_peer_devices", "peer": "bob"}` → list trusted & unverified devices + Safety Fingerprints for a peer
 - `{"id": 14, "cmd": "pin_device", "peer": "bob", "entry": {...}}` → pin a peer's verified `RosterDeviceEntry` live inside `ocd` and drain any held envelopes
 - `{"id": 15, "cmd": "authorize_own_device", "entry": {...}}` → sign and publish an updated `DeviceRoster` endorsing a new own device
-- `{"id": 16, "cmd": "subscribe"}` → subscribes this client connection to live push events
+- `{"id": 16, "cmd": "revoke_own_device", "device_id": "..."}` → sign and publish an updated `DeviceRoster` revoking another own device, then revoke it on `oc-server`
+- `{"id": 17, "cmd": "subscribe"}` → subscribes this client connection to live push events
 
 ### Events (`ocd` → Subscribed Clients)
 - `{"event": "message_received", "conversation_id": "...", "message": {...}}`

@@ -224,8 +224,12 @@ async fn dispatch_command(engine: &Arc<DaemonEngine>, req: IpcRequest) -> IpcRes
         IpcCommand::SetContactEmail { peer, email } => engine
             .set_contact_email(&peer, &email)
             .map(|()| IpcResponseData::Ok),
-        IpcCommand::VerifyDevice { peer, device_id } => engine
-            .verify_device(&peer, device_id)
+        IpcCommand::VerifyDevice {
+            peer,
+            device_id,
+            expected_fingerprint,
+        } => engine
+            .verify_device(&peer, device_id, expected_fingerprint)
             .await
             .map(|(fingerprint, trusted)| IpcResponseData::DeviceFingerprint {
                 peer,
@@ -241,12 +245,30 @@ async fn dispatch_command(engine: &Arc<DaemonEngine>, req: IpcRequest) -> IpcRes
                 roster_seq,
                 devices,
             }),
-        IpcCommand::PinDevice { peer, entry } => engine
-            .pin_trusted_device(&peer, entry)
-            .await
-            .map(|()| IpcResponseData::Ok),
+        IpcCommand::PinDevice { peer, entry } => {
+            let device_id = entry.device_id;
+            let fingerprint = oc_crypto::safety_fingerprint(
+                &peer,
+                entry.device_id,
+                &entry.ik_sign_pub,
+                &entry.ik_dh_pub,
+            );
+            engine
+                .pin_trusted_device(&peer, entry)
+                .await
+                .map(|()| IpcResponseData::DeviceFingerprint {
+                    peer,
+                    device_id,
+                    fingerprint,
+                    trusted: true,
+                })
+        }
         IpcCommand::AuthorizeOwnDevice { entry } => engine
             .publish_own_device_roster(vec![entry], vec![])
+            .await
+            .map(|()| IpcResponseData::Ok),
+        IpcCommand::RevokeOwnDevice { device_id } => engine
+            .revoke_own_device(device_id)
             .await
             .map(|()| IpcResponseData::Ok),
         IpcCommand::Subscribe => Ok(IpcResponseData::Ok),

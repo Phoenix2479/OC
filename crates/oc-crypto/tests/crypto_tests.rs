@@ -653,3 +653,80 @@ fn staged_pqxdh_accept_incremental_opk_export_and_skipped_key_ttl() {
     assert_eq!(bob_sess.prune_skipped_keys(future_unix), 1);
     assert_eq!(bob_sess.skipped_key_count(), 0);
 }
+
+#[test]
+fn oc_v1_pqxdh_hkdf_fixed_test_vector_matches_spec() {
+    let dh1 = [0x11u8; 32];
+    let dh2 = [0x22u8; 32];
+    let dh3 = [0x33u8; 32];
+    let dh4 = [0x44u8; 32];
+    let pq_ss = [0x55u8; 32];
+    let sender_device: DeviceId = "11111111-1111-4111-8111-111111111111".parse().unwrap();
+    let recipient_device: DeviceId = "22222222-2222-4222-8222-222222222222".parse().unwrap();
+    let sender_ik_dh = encoding::b64url_encode(&[0xaau8; 32]);
+    let recipient_ik_dh = encoding::b64url_encode(&[0xbbu8; 32]);
+    let conversation_id: ConversationId = "33333333-3333-4333-8333-333333333333".parse().unwrap();
+    let epoch: EpochId = "44444444-4444-4444-8444-444444444444".parse().unwrap();
+
+    let info = pqxdh_info_bytes(
+        sender_device,
+        recipient_device,
+        &sender_ik_dh,
+        &recipient_ik_dh,
+        conversation_id,
+        epoch,
+    );
+    let expected_info = concat!(
+        r#"{"domain":"OC_v1_PQXDH","#,
+        r#""sender_device":"11111111-1111-4111-8111-111111111111","#,
+        r#""recipient_device":"22222222-2222-4222-8222-222222222222","#,
+        r#""sender_ik_dh":"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo","#,
+        r#""recipient_ik_dh":"u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7s","#,
+        r#""conversation_id":"33333333-3333-4333-8333-333333333333","#,
+        r#""epoch":"44444444-4444-4444-8444-444444444444"}"#,
+    );
+    assert_eq!(std::str::from_utf8(&info).unwrap(), expected_info);
+    assert_eq!(
+        sha256_digest_hex(&info).as_str(),
+        "27d85af11ce807ed8e8903baec9336f795b0ce20e69af73fa363f9515e947626"
+    );
+
+    // Independently verified against Python RFC 5869 HKDF-SHA256 implementation:
+    let rk0_with_opk = derive_pqxdh_root_key(
+        &dh1,
+        &dh2,
+        &dh3,
+        Some(&dh4),
+        &pq_ss,
+        sender_device,
+        recipient_device,
+        &sender_ik_dh,
+        &recipient_ik_dh,
+        conversation_id,
+        epoch,
+    );
+    let rk0_with_opk_hex: String = rk0_with_opk.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        rk0_with_opk_hex,
+        "ee7e3a47a83b1fba0f72c3a4f618214aee818fb753727991c69c609d8bdb409e"
+    );
+
+    let rk0_no_opk = derive_pqxdh_root_key(
+        &dh1,
+        &dh2,
+        &dh3,
+        None,
+        &pq_ss,
+        sender_device,
+        recipient_device,
+        &sender_ik_dh,
+        &recipient_ik_dh,
+        conversation_id,
+        epoch,
+    );
+    let rk0_no_opk_hex: String = rk0_no_opk.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        rk0_no_opk_hex,
+        "14f32fb9e367ce46e8f1c3c1ca6e25191fa9b60d50acc92c5670406e18a313a4"
+    );
+}

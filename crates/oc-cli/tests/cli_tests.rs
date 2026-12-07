@@ -260,8 +260,45 @@ fn pre_1f_tui_empty_composer_verify_group_guard_and_active_dm_preference() {
         ComposerAction::Ipc(IpcCommand::VerifyDevice {
             peer: ProfileName::parse("bob").unwrap(),
             device_id: dev,
+            expected_fingerprint: None,
         })
     );
+    // Prefix & #index selectors parse into VerifyPrefix and resolve unambiguously!
+    assert_eq!(
+        state.parse_composer_action("/verify bob #1").unwrap(),
+        ComposerAction::VerifyPrefix {
+            peer: ProfileName::parse("bob").unwrap(),
+            selector: "#1".into(),
+        }
+    );
+    let dev_a: DeviceId = "aaaa1111-1111-4111-8111-111111111111".parse().unwrap();
+    let dev_b: DeviceId = "aaaa2222-2222-4222-8222-222222222222".parse().unwrap();
+    let peer_devs = vec![
+        PeerDeviceStatus {
+            device_id: dev_a,
+            fingerprint: Sha256Hex::from_bytes(&[0x11; 32]),
+            trusted: true,
+            alert_reason: None,
+        },
+        PeerDeviceStatus {
+            device_id: dev_b,
+            fingerprint: Sha256Hex::from_bytes(&[0x22; 32]),
+            trusted: false,
+            alert_reason: Some("unverified_new_device".into()),
+        },
+    ];
+    assert_eq!(
+        TuiState::resolve_verify_selector(&peer_devs, "#2").unwrap().device_id,
+        dev_b
+    );
+    assert_eq!(
+        TuiState::resolve_verify_selector(&peer_devs, "aaaa1111").unwrap().device_id,
+        dev_a
+    );
+    // Ambiguous prefix "aaaa" must be rejected!
+    assert!(TuiState::resolve_verify_selector(&peer_devs, "aaaa").is_err());
+    // Out-of-range index must be rejected!
+    assert!(TuiState::resolve_verify_selector(&peer_devs, "#3").is_err());
 
     // Incoming message while viewing active_dm in Composer returns Some(active_dm) for MarkRead!
     let mark = state.apply_event(IpcEvent::MessageReceived {
