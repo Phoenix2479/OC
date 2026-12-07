@@ -199,15 +199,23 @@ impl KeyStore {
     }
 }
 
+const OO7_B64U_PREFIX: &str = "oc-b64u:";
+
 async fn save_oo7(mailbox_id: &MailboxId, secret: &[u8]) -> anyhow::Result<()> {
     let attrs = KeyStore::keyring_attrs(mailbox_id);
     let label = format!("OC device secrets ({})", mailbox_id.as_str());
+    // Encode as pure ASCII base64url text so plaintext-INI Secret Service backends (e.g.,
+    // GNOME Keyring's Default_keyring.keyring) never unescape JSON `\n` sequences inside PEMs.
+    let encoded = format!(
+        "{OO7_B64U_PREFIX}{}",
+        oc_crypto::encoding::b64url_encode(secret)
+    );
     tokio::time::timeout(Duration::from_secs(2), async move {
         let keyring = oo7::Keyring::new().await?;
         let _ = keyring.unlock().await;
         let attr_refs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
         keyring
-            .create_item(&label, &attr_refs, secret, true)
+            .create_item(&label, &attr_refs, oo7::Secret::text(encoded), true)
             .await?;
         Ok::<(), anyhow::Error>(())
     })
@@ -225,7 +233,15 @@ async fn load_oo7(mailbox_id: &MailboxId) -> anyhow::Result<Option<Vec<u8>>> {
         let items = keyring.search_items(&attr_refs).await?;
         if let Some(item) = items.first() {
             let secret = item.secret().await?;
-            return Ok(Some(secret.as_bytes().to_vec()));
+            let raw = secret.as_bytes();
+            if let Some(rest) = raw.strip_prefix(OO7_B64U_PREFIX.as_bytes()) {
+                let s = std::str::from_utf8(rest)
+                    .context("non-UTF8 base64url payload in OS keyring")?;
+                let decoded = oc_crypto::encoding::b64url_decode(s)
+                    .context("invalid base64url payload in OS keyring")?;
+                return Ok(Some(decoded));
+            }
+            return Ok(Some(raw.to_vec()));
         }
         Ok::<Option<Vec<u8>>, anyhow::Error>(None)
     })

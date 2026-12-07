@@ -322,4 +322,36 @@ fn pre_1f_tui_empty_composer_verify_group_guard_and_active_dm_preference() {
     assert_eq!(state.select_by_target("family"), Some(grp_id));
     assert!(state.parse_composer_action("/email fam@example.com").is_err());
     assert!(state.parse_composer_action("/verify").is_err());
+
+    // Phase 1G group slash commands: `/group create`, `/group add`, `/group remove`, `/group info`!
+    assert_eq!(
+        state
+            .parse_composer_action("/group create Squad bob charlie")
+            .unwrap(),
+        ComposerAction::Ipc(IpcCommand::CreateGroup {
+            name: "Squad".into(),
+            members: vec![
+                ProfileName::parse("bob").unwrap(),
+                ProfileName::parse("charlie").unwrap(),
+            ],
+        })
+    );
+    assert_eq!(
+        state.parse_composer_action("/group add dave").unwrap(),
+        ComposerAction::Ipc(IpcCommand::AddGroupMember {
+            group_id: grp_id,
+            member: ProfileName::parse("dave").unwrap(),
+        })
+    );
+    assert_eq!(
+        state.parse_composer_action("/group remove bob").unwrap(),
+        ComposerAction::Ipc(IpcCommand::RemoveGroupMember {
+            group_id: grp_id,
+            member: ProfileName::parse("bob").unwrap(),
+        })
+    );
+    assert!(matches!(
+        state.parse_composer_action("/group info").unwrap(),
+        ComposerAction::Notice(ref s) if s.contains("family") && s.contains("2 members")
+    ));
 }

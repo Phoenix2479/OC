@@ -318,8 +318,74 @@ impl TuiState {
                     }
                 }
             }
+            "/group" => {
+                let mut tokens = arg.split_whitespace();
+                match tokens.next() {
+                    Some("create") => {
+                        let Some(name) = tokens.next() else {
+                            return Err("Usage: /group create <name> <member1> [member2...]".into());
+                        };
+                        let rest: Vec<&str> = tokens.collect();
+                        if rest.is_empty() {
+                            return Err("Usage: /group create <name> <member1> [member2...]".into());
+                        }
+                        let mut members = Vec::with_capacity(rest.len());
+                        for m in rest {
+                            members.push(ProfileName::parse(m).map_err(|e| e.to_string())?);
+                        }
+                        Ok(ComposerAction::Ipc(IpcCommand::CreateGroup {
+                            name: name.to_owned(),
+                            members,
+                        }))
+                    }
+                    Some("add") => {
+                        let group_id = self.active_group_id()?;
+                        let Some(m) = tokens.next() else {
+                            return Err("Usage: /group add <member>".into());
+                        };
+                        let member = ProfileName::parse(m).map_err(|e| e.to_string())?;
+                        Ok(ComposerAction::Ipc(IpcCommand::AddGroupMember {
+                            group_id,
+                            member,
+                        }))
+                    }
+                    Some("remove") => {
+                        let group_id = self.active_group_id()?;
+                        let Some(m) = tokens.next() else {
+                            return Err("Usage: /group remove <member>".into());
+                        };
+                        let member = ProfileName::parse(m).map_err(|e| e.to_string())?;
+                        Ok(ComposerAction::Ipc(IpcCommand::RemoveGroupMember {
+                            group_id,
+                            member,
+                        }))
+                    }
+                    Some("info") | None => {
+                        let conv = self
+                            .active_conversation
+                            .and_then(|cid| {
+                                self.conversations.iter().find(|c| c.conversation_id == cid)
+                            })
+                            .ok_or_else(|| "Select a group conversation first".to_owned())?;
+                        if conv.kind != ConversationKind::Group {
+                            return Err("Active conversation is not a group".to_owned());
+                        }
+                        let members: Vec<String> =
+                            conv.members.iter().map(ToString::to_string).collect();
+                        Ok(ComposerAction::Notice(format!(
+                            "Group '{}' ({} members): {}",
+                            conv.title,
+                            members.len(),
+                            members.join(", ")
+                        )))
+                    }
+                    Some(other) => Err(format!(
+                        "Unknown /group subcommand '{other}'. Try: create, add, remove, info"
+                    )),
+                }
+            }
             "/help" => Ok(ComposerAction::Notice(
-                "Commands: /invite [email]  /accept <token>  /email <addr>  /approve  /remove  /verify [peer] [id|prefix|#n]  /quit"
+                "Commands: /invite [email]  /accept <token>  /email <addr>  /approve  /remove  /verify [peer] [id|prefix|#n]  /group <create|add|remove|info>  /quit"
                     .into(),
             )),
             other => Err(format!("Unknown command '{other}'. Type /help for commands.")),
@@ -380,6 +446,17 @@ impl TuiState {
             return Err("Active conversation is a group, not a DM".to_owned());
         }
         ProfileName::parse(&conv.title).map_err(|_| "Active conversation is not a DM".to_owned())
+    }
+
+    fn active_group_id(&self) -> Result<ConversationId, String> {
+        let conv = self
+            .active_conversation
+            .and_then(|cid| self.conversations.iter().find(|c| c.conversation_id == cid))
+            .ok_or_else(|| "Select a group conversation first".to_owned())?;
+        if conv.kind != ConversationKind::Group {
+            return Err("Active conversation is a DM, not a group".to_owned());
+        }
+        Ok(conv.conversation_id)
     }
 }
 
@@ -878,8 +955,16 @@ fn render_ui(f: &mut Frame<'_>, state: &TuiState) {
             } else {
                 Style::default()
             };
+            let prefix = if conv.kind == ConversationKind::Group {
+                "# "
+            } else {
+                ""
+            };
             ListItem::new(vec![
-                Line::from(Span::styled(format!("{marker} {dot} {}{badge}", conv.title), style)),
+                Line::from(Span::styled(
+                    format!("{marker} {dot} {prefix}{}{badge}", conv.title),
+                    style,
+                )),
                 Line::from(Span::styled(preview, Style::default().fg(Color::DarkGray))),
             ])
         })
@@ -904,13 +989,17 @@ fn render_ui(f: &mut Frame<'_>, state: &TuiState) {
         .active_conversation
         .and_then(|cid| state.conversations.iter().find(|c| c.conversation_id == cid))
         .map(|c| {
-            let email = c
-                .email
-                .as_ref()
-                .map(|e| format!(" <{e}>"))
-                .unwrap_or_default();
-            let trust = if c.verified { "Verified" } else { "Unverified" };
-            format!("{}{}  [{trust}]", c.title, email)
+            if c.kind == ConversationKind::Group {
+                format!("# {}  [Group · {} members]", c.title, c.members.len())
+            } else {
+                let email = c
+                    .email
+                    .as_ref()
+                    .map(|e| format!(" <{e}>"))
+                    .unwrap_or_default();
+                let trust = if c.verified { "Verified" } else { "Unverified" };
+                format!("{}{}  [{trust}]", c.title, email)
+            }
         })
         .unwrap_or_else(|| "No conversation selected".into());
 

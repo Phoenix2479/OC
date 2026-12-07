@@ -260,6 +260,8 @@ Messages are **NDJSON** (one JSON object per line, max 1 MiB per line).
 - `{"id": 4, "cmd": "send_text", "conversation_id": "...", "text": "hello"}` → atomic ratchet + outbox commit, dispatches via `ocd`
 - `{"id": 5, "cmd": "mark_read", "conversation_id": "..."}` → clears local unread count
 - `{"id": 6, "cmd": "create_group", "name": "Family", "members": ["bob", "sister", "mom", "dad"]}` → creates signed `GroupRoster` (Phase 1G)
+- `{"id": 6a, "cmd": "add_group_member", "group_id": "...", "member": "frank"}` → admin-signed `group_epoch + 1` adding a mutually approved contact (Phase 1G)
+- `{"id": 6b, "cmd": "remove_group_member", "group_id": "...", "member": "eve"}` → admin-signed `group_epoch + 1` rotating `EpochId` so removed member cannot read or send new messages (Phase 1G)
 - `{"id": 7, "cmd": "approve_contact", "peer": "bob"}` / `{"id": 8, "cmd": "remove_contact", "peer": "bob"}`
 - `{"id": 9, "cmd": "invite_email", "email": "bob@example.com"}` / `{"id": 10, "cmd": "accept_invite", "token": "..."}`
 - `{"id": 11, "cmd": "set_contact_email", "peer": "bob", "email": "bob@example.com"}`

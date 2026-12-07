@@ -587,6 +587,104 @@ impl DaemonEngine {
         Ok(group_id)
     }
 
+    /// Adds a mutually approved contact to an existing group (admin-signed `group_epoch + 1`).
+    pub async fn add_group_member(
+        &self,
+        group_id: ConversationId,
+        member: ProfileName,
+    ) -> anyhow::Result<()> {
+        let conv = self
+            .store
+            .get_conversation(group_id)?
+            .ok_or_else(|| anyhow::anyhow!("unknown group {group_id}"))?;
+        if conv.kind != ConversationKind::Group || !conv.active {
+            anyhow::bail!("conversation {group_id} is not an active group");
+        }
+        let prev = conv
+            .group_roster
+            .ok_or_else(|| anyhow::anyhow!("group {group_id} missing stored GroupRoster"))?;
+
+        let roster = {
+            let bundle = self.secrets.lock().await;
+            let own = &bundle.device_secrets.profile;
+            if !prev.admins.contains(own) {
+                anyhow::bail!("only a group admin can add members");
+            }
+            if prev.members.contains(&member) {
+                anyhow::bail!("'{member}' is already a member of '{}'", prev.name);
+            }
+            let mut members = prev.members.clone();
+            members.push(member);
+            sign_group_roster(
+                &bundle.device_secrets,
+                group_id,
+                prev.name,
+                prev.group_epoch + 1,
+                prev.admins,
+                members,
+            )?
+        };
+
+        self.client.update_group_roster(group_id, &roster).await?;
+        self.sync_conversations().await?;
+        Ok(())
+    }
+
+    /// Removes a member from an existing group (admin-signed `group_epoch + 1`, rotating the
+    /// group's `EpochId` so the removed member cannot decrypt or send any future messages).
+    pub async fn remove_group_member(
+        &self,
+        group_id: ConversationId,
+        member: ProfileName,
+    ) -> anyhow::Result<()> {
+        let conv = self
+            .store
+            .get_conversation(group_id)?
+            .ok_or_else(|| anyhow::anyhow!("unknown group {group_id}"))?;
+        if conv.kind != ConversationKind::Group || !conv.active {
+            anyhow::bail!("conversation {group_id} is not an active group");
+        }
+        let prev = conv
+            .group_roster
+            .ok_or_else(|| anyhow::anyhow!("group {group_id} missing stored GroupRoster"))?;
+
+        let roster = {
+            let bundle = self.secrets.lock().await;
+            let own = &bundle.device_secrets.profile;
+            if !prev.admins.contains(own) {
+                anyhow::bail!("only a group admin can remove members");
+            }
+            if !prev.members.contains(&member) {
+                anyhow::bail!("'{member}' is not a member of '{}'", prev.name);
+            }
+            let members: Vec<ProfileName> = prev
+                .members
+                .into_iter()
+                .filter(|m| m != &member)
+                .collect();
+            let admins: Vec<ProfileName> = prev
+                .admins
+                .into_iter()
+                .filter(|a| a != &member)
+                .collect();
+            if admins.is_empty() {
+                anyhow::bail!("cannot remove the last remaining group admin");
+            }
+            sign_group_roster(
+                &bundle.device_secrets,
+                group_id,
+                prev.name,
+                prev.group_epoch + 1,
+                admins,
+                members,
+            )?
+        };
+
+        self.client.update_group_roster(group_id, &roster).await?;
+        self.sync_conversations().await?;
+        Ok(())
+    }
+
     /// Syncs active conversations from `oc-server`, validating any *changed* `GroupRoster`
     /// signatures against locally trusted admin device keys while preserving unchanged groups
     /// (and never letting a forged update deactivate a previously trusted group!).
@@ -601,8 +699,10 @@ impl DaemonEngine {
                 let prev_group = prev_conv.as_ref().and_then(|c| c.group_roster.clone());
 
                 if let Some(ref candidate) = conv.group_roster {
-                    if prev_group.as_ref() == Some(candidate) {
-                        // Unchanged group roster: keep active without failing monotonic epoch check!
+                    if prev_group.as_ref() == Some(candidate)
+                        && prev_conv.as_ref().map(|c| c.epoch) == Some(conv.epoch)
+                    {
+                        // Unchanged group roster and epoch: keep active cleanly!
                         accepted_convs.push(conv);
                         continue;
                     }

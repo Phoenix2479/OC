@@ -172,11 +172,26 @@ enum DeviceAction {
 
 #[derive(Debug, Subcommand)]
 enum GroupAction {
+    /// Create a new encrypted group (admin-signed GroupRoster).
     Create {
         name: String,
         #[arg(required = true)]
         members: Vec<String>,
     },
+    /// Add a mutually approved contact to an active group (signs group_epoch + 1).
+    Add {
+        /// Group name or UUID.
+        group: String,
+        member: String,
+    },
+    /// Remove a member from an active group (rotates group_epoch and EpochId).
+    Remove {
+        /// Group name or UUID.
+        group: String,
+        member: String,
+    },
+    /// List active group conversations and their members.
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -271,6 +286,35 @@ fn newest_outgoing_eml(server_state: &Path) -> anyhow::Result<PathBuf> {
             dir.display()
         )
     })
+}
+
+async fn resolve_active_group_id(
+    ipc: &mut IpcClient,
+    selector: &str,
+) -> anyhow::Result<oc_proto::ConversationId> {
+    if let Ok(cid) = selector.parse::<oc_proto::ConversationId>() {
+        return Ok(cid);
+    }
+    let IpcResponseData::Conversations { conversations } =
+        ipc.request(IpcCommand::ListConversations).await?
+    else {
+        anyhow::bail!("unexpected daemon response");
+    };
+    let matches: Vec<_> = conversations
+        .into_iter()
+        .filter(|c| {
+            c.kind == oc_proto::ConversationKind::Group
+                && c.active
+                && c.title.eq_ignore_ascii_case(selector)
+        })
+        .collect();
+    match matches.len() {
+        0 => anyhow::bail!("no active group matching '{selector}'"),
+        1 => Ok(matches[0].conversation_id),
+        n => anyhow::bail!(
+            "multiple ({n}) active groups match '{selector}' — pass the group UUID from `ochat group list`"
+        ),
+    }
 }
 
 #[tokio::main]
@@ -812,7 +856,13 @@ async fn main() -> anyhow::Result<()> {
                 None if !io::stdin().is_terminal() => {
                     let mut buf = String::new();
                     io::stdin().read_to_string(&mut buf)?;
-                    buf
+                    if buf.trim().is_empty() {
+                        let latest = newest_outgoing_eml(&server_state)?;
+                        eprintln!("Using newest outgoing invite: {}", latest.display());
+                        std::fs::read_to_string(&latest)?
+                    } else {
+                        buf
+                    }
                 }
                 None => {
                     let latest = newest_outgoing_eml(&server_state)?;
@@ -877,6 +927,57 @@ async fn main() -> anyhow::Result<()> {
                 })
                 .await?;
                 println!("Group created.");
+            }
+            GroupAction::Add { group, member } => {
+                let mut ipc = IpcClient::connect(&socket_path).await?;
+                let group_id = resolve_active_group_id(&mut ipc, &group).await?;
+                let member = ProfileName::parse(member)?;
+                ipc.request(IpcCommand::AddGroupMember {
+                    group_id,
+                    member: member.clone(),
+                })
+                .await?;
+                println!("Added '{member}' to group {group_id} (new signed group_epoch published).");
+            }
+            GroupAction::Remove { group, member } => {
+                let mut ipc = IpcClient::connect(&socket_path).await?;
+                let group_id = resolve_active_group_id(&mut ipc, &group).await?;
+                let member = ProfileName::parse(member)?;
+                ipc.request(IpcCommand::RemoveGroupMember {
+                    group_id,
+                    member: member.clone(),
+                })
+                .await?;
+                println!(
+                    "Removed '{member}' from group {group_id} (group_epoch and EpochId rotated)."
+                );
+            }
+            GroupAction::List => {
+                let mut ipc = IpcClient::connect(&socket_path).await?;
+                if let IpcResponseData::Conversations { conversations } =
+                    ipc.request(IpcCommand::ListConversations).await?
+                {
+                    let groups: Vec<_> = conversations
+                        .into_iter()
+                        .filter(|c| c.kind == oc_proto::ConversationKind::Group)
+                        .collect();
+                    if groups.is_empty() {
+                        println!("No groups yet.");
+                    } else {
+                        for g in groups {
+                            let state = if g.active { "active" } else { "inactive" };
+                            let members: Vec<String> =
+                                g.members.iter().map(ToString::to_string).collect();
+                            println!(
+                                "# {} ({})  [{state} | unread: {} | members: {}]",
+                                g.title,
+                                g.conversation_id,
+                                g.unread_count,
+                                members.join(", ")
+                            );
+                        }
+                    }
+                }
             }
         },
         Command::Server { action } => {

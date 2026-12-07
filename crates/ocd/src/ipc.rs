@@ -205,6 +205,14 @@ async fn dispatch_command(engine: &Arc<DaemonEngine>, req: IpcRequest) -> IpcRes
             .create_group(name, members)
             .await
             .map(|_| IpcResponseData::Ok),
+        IpcCommand::AddGroupMember { group_id, member } => engine
+            .add_group_member(group_id, member)
+            .await
+            .map(|()| IpcResponseData::Ok),
+        IpcCommand::RemoveGroupMember { group_id, member } => engine
+            .remove_group_member(group_id, member)
+            .await
+            .map(|()| IpcResponseData::Ok),
         IpcCommand::ApproveContact { peer } => engine
             .approve_contact(&peer)
             .await

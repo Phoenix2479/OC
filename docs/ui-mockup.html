@@ -1,0 +1,1623 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-radius="sharp" data-view="desktop">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OC — Minimal UI Mockup (Desktop &amp; Omarchy Phone)</title>
+<style>
+  :root {
+    --font-sans: "Inter", "Cantarell", "Noto Sans", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+    --r-window: 0px;
+    --r-control: 0px;
+    --r-bubble: 4px;
+    --r-pill: 999px;
+    --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  html[data-radius="rounded"] {
+    --r-window: 12px;
+    --r-control: 8px;
+    --r-bubble: 16px;
+  }
+
+  html[data-theme="dark"] {
+    --canvas: #0b0c0f;
+    --bg: #13151a;
+    --bg-rail: #101216;
+    --bg-elevated: #1a1d24;
+    --bg-hover: #1e222b;
+    --bg-selected: #232834;
+    --bg-bubble-in: #1d2028;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --fg: #eaedf3;
+    --fg-muted: #8f96a6;
+    --fg-subtle: #646b7a;
+    --accent: #4c8dff;
+    --accent-hover: #649dff;
+    --accent-fg: #ffffff;
+    --accent-soft: rgba(76, 141, 255, 0.14);
+    --ok: #3dd68c;
+    --warn: #eab308;
+    --warn-bg: rgba(234, 179, 8, 0.11);
+    --warn-border: rgba(234, 179, 8, 0.32);
+    --danger: #f87171;
+    --shadow: 0 24px 64px rgba(0, 0, 0, 0.55), 0 2px 10px rgba(0, 0, 0, 0.35);
+    --scrollbar: rgba(255, 255, 255, 0.14);
+  }
+
+  html[data-theme="light"] {
+    --canvas: #e9ecf1;
+    --bg: #ffffff;
+    --bg-rail: #f5f6f8;
+    --bg-elevated: #ffffff;
+    --bg-hover: #eceff4;
+    --bg-selected: #e3e8f2;
+    --bg-bubble-in: #eef0f4;
+    --border: rgba(15, 23, 42, 0.09);
+    --border-strong: rgba(15, 23, 42, 0.16);
+    --fg: #14171f;
+    --fg-muted: #5a6270;
+    --fg-subtle: #7c8494;
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --accent-fg: #ffffff;
+    --accent-soft: rgba(37, 99, 235, 0.10);
+    --ok: #15803d;
+    --warn: #a16207;
+    --warn-bg: rgba(234, 179, 8, 0.14);
+    --warn-border: rgba(161, 98, 7, 0.30);
+    --danger: #dc2626;
+    --shadow: 0 20px 50px rgba(15, 23, 42, 0.12), 0 2px 8px rgba(15, 23, 42, 0.06);
+    --scrollbar: rgba(15, 23, 42, 0.16);
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  ::selection {
+    background: var(--accent-soft);
+    color: var(--fg);
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar);
+    border-radius: 3px;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background: var(--canvas);
+    color: var(--fg);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+
+  button, input {
+    font: inherit;
+    color: inherit;
+  }
+
+  button {
+    background: none;
+    border: none;
+    cursor: pointer;
+  }
+
+  button:focus-visible, input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  svg.icon {
+    width: 17px;
+    height: 17px;
+    stroke: currentColor;
+    stroke-width: 1.65;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    fill: none;
+    flex-shrink: 0;
+  }
+
+  /* ── Preview Toolbar (outside the app window; press H to hide for clean screenshots) ── */
+  .preview-bar {
+    width: 100%;
+    padding: 10px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-rail);
+    font-size: 12.5px;
+    color: var(--fg-muted);
+    transition: opacity 0.2s var(--ease-out);
+  }
+
+  .preview-bar.hidden {
+    display: none;
+  }
+
+  .preview-group {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--bg);
+  }
+
+  .preview-btn {
+    padding: 5px 11px;
+    font-size: 12px;
+    color: var(--fg-muted);
+    transition: background 0.12s, color 0.12s;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .preview-btn:hover {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+
+  .preview-btn.active {
+    background: var(--bg-selected);
+    color: var(--fg);
+    font-weight: 500;
+  }
+
+  .preview-btn.warn-active {
+    background: var(--warn-bg);
+    color: var(--warn);
+    font-weight: 500;
+  }
+
+  .preview-hint {
+    font-size: 11.5px;
+    color: var(--fg-subtle);
+    margin-left: 4px;
+  }
+
+  .kbd {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 1px 5px;
+    border: 1px solid var(--border-strong);
+    border-radius: 3px;
+    color: var(--fg-muted);
+  }
+
+  /* ── Stage ── */
+  .stage {
+    flex: 1;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 28px 20px 36px;
+  }
+
+  /* ── Desktop App Window ── */
+  .app-shell {
+    width: 100%;
+    max-width: 1020px;
+    height: min(720px, calc(100vh - 110px));
+    min-height: 540px;
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-window);
+    box-shadow: var(--shadow);
+    display: grid;
+    grid-template-columns: 286px 1fr;
+    overflow: hidden;
+    position: relative;
+    transition: max-width 0.25s var(--ease-out), height 0.25s var(--ease-out), border-radius 0.2s var(--ease-out);
+  }
+
+  /* Phone viewport simulation (ARM64 Omarchy Phone) */
+  html[data-view="phone"] .app-shell {
+    max-width: 390px;
+    height: 760px;
+    grid-template-columns: 1fr;
+    border-radius: 26px;
+  }
+
+  html[data-view="phone"] .app-shell[data-phone-pane="list"] .thread-pane {
+    display: none;
+  }
+  html[data-view="phone"] .app-shell[data-phone-pane="thread"] .rail {
+    display: none;
+  }
+
+  /* ── Left Rail ── */
+  .rail {
+    background: var(--bg-rail);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  html[data-view="phone"] .rail {
+    border-right: none;
+  }
+
+  .rail-header {
+    height: 54px;
+    padding: 0 14px 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-weight: 600;
+    font-size: 14.5px;
+    letter-spacing: -0.01em;
+  }
+
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex-shrink: 0;
+  }
+
+  .status-dot.offline {
+    background: var(--warn);
+  }
+
+  .rail-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .icon-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: var(--r-control);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--fg-muted);
+    transition: background 0.12s, color 0.12s;
+  }
+
+  .icon-btn:hover {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+
+  .search-wrap {
+    padding: 10px 12px 8px;
+    flex-shrink: 0;
+  }
+
+  .search-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--r-control);
+    padding: 0 10px;
+    height: 34px;
+    transition: border-color 0.12s;
+  }
+
+  .search-box:focus-within {
+    border-color: var(--accent);
+  }
+
+  .search-box svg {
+    width: 14px;
+    height: 14px;
+    color: var(--fg-subtle);
+  }
+
+  .search-box input {
+    width: 100%;
+    border: none;
+    background: transparent;
+    font-size: 13px;
+    outline: none;
+  }
+
+  .search-box input::placeholder {
+    color: var(--fg-subtle);
+  }
+
+  .conv-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 4px 8px 8px;
+  }
+
+  .conv-item {
+    width: 100%;
+    text-align: left;
+    padding: 9px 10px;
+    border-radius: var(--r-control);
+    display: grid;
+    grid-template-columns: 36px 1fr;
+    gap: 10px;
+    align-items: center;
+    margin-bottom: 2px;
+    transition: background 0.1s;
+  }
+
+  .conv-item:hover {
+    background: var(--bg-hover);
+  }
+
+  .conv-item.active {
+    background: var(--bg-selected);
+  }
+
+  .avatar {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    font-weight: 600;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    color: var(--fg);
+    flex-shrink: 0;
+  }
+
+  .avatar.group {
+    border-radius: var(--r-control);
+    font-size: 12px;
+  }
+
+  .conv-meta {
+    min-width: 0;
+  }
+
+  .conv-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 2px;
+  }
+
+  .conv-name {
+    font-size: 13.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .conv-time {
+    font-size: 11px;
+    color: var(--fg-subtle);
+    flex-shrink: 0;
+  }
+
+  .conv-bottom {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .conv-preview {
+    font-size: 12.5px;
+    color: var(--fg-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .unread-badge {
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: var(--r-pill);
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-size: 11px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .empty-search {
+    padding: 28px 14px;
+    text-align: center;
+    font-size: 12.5px;
+    color: var(--fg-subtle);
+  }
+
+  .rail-footer {
+    height: 46px;
+    padding: 0 12px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+
+  .me-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 6px;
+    border-radius: var(--r-control);
+    font-size: 12.5px;
+    color: var(--fg-muted);
+    min-width: 0;
+    transition: background 0.12s, color 0.12s;
+  }
+
+  .me-btn:hover {
+    background: var(--bg-hover);
+    color: var(--fg);
+  }
+
+  .me-handle {
+    font-weight: 500;
+    color: var(--fg);
+  }
+
+  /* ── Right Thread Pane ── */
+  .thread-pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--bg);
+  }
+
+  .thread-header {
+    height: 54px;
+    padding: 0 16px 0 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+
+  .thread-header-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .back-btn {
+    display: none;
+  }
+
+  html[data-view="phone"] .back-btn {
+    display: inline-flex;
+  }
+
+  .thread-title-group {
+    min-width: 0;
+  }
+
+  .thread-title {
+    font-size: 14.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    line-height: 1.25;
+  }
+
+  .thread-sub {
+    font-size: 12px;
+    color: var(--fg-muted);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .trust-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--ok);
+    padding: 1px 0;
+  }
+
+  .trust-link.unverified {
+    color: var(--warn);
+  }
+
+  .trust-link:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .thread-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  /* ── Inline Banners (Offline / Unverified Device Alert) ── */
+  .banner {
+    padding: 9px 20px;
+    font-size: 12.5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border-bottom: 1px solid var(--warn-border);
+    background: var(--warn-bg);
+    color: var(--fg);
+    flex-shrink: 0;
+  }
+
+  .banner-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .banner-left svg {
+    color: var(--warn);
+  }
+
+  .banner-action {
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: var(--r-control);
+    border: 1px solid var(--warn-border);
+    color: var(--fg);
+    flex-shrink: 0;
+    transition: background 0.12s;
+  }
+
+  .banner-action:hover {
+    background: var(--bg-hover);
+  }
+
+  /* ── Messages Timeline ── */
+  .timeline {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px 22px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .day-sep {
+    align-self: center;
+    font-size: 11px;
+    color: var(--fg-subtle);
+    margin: 6px 0 10px;
+  }
+
+  .msg-row {
+    display: flex;
+    flex-direction: column;
+    max-width: min(74%, 520px);
+  }
+
+  .msg-row.out {
+    align-self: flex-end;
+    align-items: flex-end;
+  }
+
+  .msg-row.in {
+    align-self: flex-start;
+    align-items: flex-start;
+  }
+
+  .msg-row.spaced {
+    margin-top: 8px;
+  }
+
+  .msg-sender {
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    margin: 0 0 3px 2px;
+  }
+
+  .bubble {
+    padding: 9px 13px;
+    border-radius: var(--r-bubble);
+    font-size: 13.75px;
+    line-height: 1.45;
+    word-break: break-word;
+  }
+
+  .msg-row.in .bubble {
+    background: var(--bg-bubble-in);
+    color: var(--fg);
+  }
+
+  .msg-row.out .bubble {
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+
+  .attachment-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 0;
+    font-size: 13px;
+  }
+
+  .attachment-meta {
+    font-size: 11.5px;
+    opacity: 0.78;
+    display: block;
+  }
+
+  .msg-foot {
+    margin-top: 3px;
+    font-size: 11px;
+    color: var(--fg-subtle);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 2px;
+  }
+
+  .status-queued {
+    color: var(--warn);
+  }
+
+  /* ── Composer ── */
+  .composer-bar {
+    padding: 12px 16px 14px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    background: var(--bg);
+  }
+
+  .composer-input {
+    flex: 1;
+    height: 38px;
+    padding: 0 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-control);
+    background: var(--bg-rail);
+    font-size: 13.5px;
+    outline: none;
+    transition: border-color 0.12s;
+  }
+
+  .composer-input:focus {
+    border-color: var(--accent);
+    background: var(--bg);
+  }
+
+  .composer-input::placeholder {
+    color: var(--fg-subtle);
+  }
+
+  .send-btn {
+    height: 38px;
+    padding: 0 14px;
+    border-radius: var(--r-control);
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-size: 13px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.12s;
+    flex-shrink: 0;
+  }
+
+  .send-btn:hover {
+    background: var(--accent-hover);
+  }
+
+  /* ── Focused Modal Overlay (Verify / Invite / Devices) ── */
+  .modal-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.56);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    z-index: 20;
+  }
+
+  .modal-backdrop.open {
+    display: flex;
+  }
+
+  .modal {
+    width: 100%;
+    max-width: 470px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-window);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+
+  .modal-head {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .modal-head h2 {
+    font-size: 14.5px;
+    font-weight: 600;
+  }
+
+  .modal-body {
+    padding: 16px 18px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    max-height: 70vh;
+    overflow-y: auto;
+  }
+
+  .modal-note {
+    font-size: 12.5px;
+    color: var(--fg-muted);
+    line-height: 1.5;
+  }
+
+  .device-row {
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-control);
+    background: var(--bg-rail);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .device-row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12.5px;
+  }
+
+  .device-id {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--fg-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tag {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: var(--r-control);
+    flex-shrink: 0;
+  }
+
+  .tag.trusted {
+    background: rgba(61, 214, 140, 0.14);
+    color: var(--ok);
+  }
+
+  .tag.unverified {
+    background: var(--warn-bg);
+    color: var(--warn);
+  }
+
+  .fp-grid {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.65;
+    letter-spacing: 0.02em;
+    color: var(--fg);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--r-control);
+    padding: 8px 10px;
+  }
+
+  .btn-row {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 2px;
+  }
+
+  .btn-secondary {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: var(--r-control);
+    border: 1px solid var(--border-strong);
+    font-size: 12.5px;
+    color: var(--fg);
+  }
+
+  .btn-secondary:hover {
+    background: var(--bg-hover);
+  }
+
+  .btn-primary {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: var(--r-control);
+    background: var(--accent);
+    color: var(--accent-fg);
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+
+  .btn-primary:hover {
+    background: var(--accent-hover);
+  }
+
+  .btn-danger {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--r-control);
+    border: 1px solid rgba(248, 113, 113, 0.35);
+    color: var(--danger);
+    font-size: 12px;
+  }
+
+  .btn-danger:hover {
+    background: rgba(248, 113, 113, 0.12);
+  }
+
+  .field-label {
+    font-size: 12px;
+    color: var(--fg-muted);
+    margin-bottom: 5px;
+    display: block;
+  }
+
+  .field-input {
+    width: 100%;
+    height: 36px;
+    padding: 0 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-control);
+    background: var(--bg);
+    font-size: 13px;
+    outline: none;
+  }
+
+  .field-input:focus {
+    border-color: var(--accent);
+  }
+
+  .toast {
+    position: absolute;
+    bottom: 64px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-control);
+    padding: 7px 13px;
+    font-size: 12.5px;
+    color: var(--fg);
+    box-shadow: var(--shadow);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s var(--ease-out);
+    z-index: 30;
+  }
+
+  .toast.show {
+    opacity: 1;
+  }
+</style>
+</head>
+<body>
+
+  <!-- Mockup Controls (press H to hide for clean screenshots) -->
+  <div class="preview-bar" id="previewBar">
+    <div class="preview-group" role="group" aria-label="Form factor">
+      <button class="preview-btn active" data-set-view="desktop">Desktop</button>
+      <button class="preview-btn" data-set-view="phone">Omarchy Phone</button>
+    </div>
+
+    <div class="preview-group" role="group" aria-label="Theme">
+      <button class="preview-btn active" data-set-theme="dark">Dark</button>
+      <button class="preview-btn" data-set-theme="light">Light</button>
+    </div>
+
+    <div class="preview-group" role="group" aria-label="Window corners">
+      <button class="preview-btn active" data-set-radius="sharp">Sharp (0px)</button>
+      <button class="preview-btn" data-set-radius="rounded">Rounded</button>
+    </div>
+
+    <div class="preview-group" role="group" aria-label="Simulate states">
+      <button class="preview-btn" id="toggleOfflineBtn">Simulate Offline</button>
+      <button class="preview-btn" id="toggleAlertBtn">Simulate Device Alert</button>
+    </div>
+
+    <span class="preview-hint">Press <span class="kbd">H</span> to hide bar for screenshots</span>
+  </div>
+
+  <main class="stage">
+    <div class="app-shell" id="appShell" data-phone-pane="thread">
+
+      <!-- Left Sidebar -->
+      <aside class="rail">
+        <header class="rail-header">
+          <div class="brand">
+            <span class="status-dot" id="connDot" title="Connected to mailbox"></span>
+            <span>OC</span>
+          </div>
+          <div class="rail-actions">
+            <button class="icon-btn" id="openInviteBtn" title="Invite contact or accept token" aria-label="Invite contact">
+              <svg class="icon" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+            <button class="icon-btn" id="openDevicesBtn" title="My devices & mailbox" aria-label="My devices">
+              <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M8 20h8M12 16v4"/></svg>
+            </button>
+          </div>
+        </header>
+
+        <div class="search-wrap">
+          <div class="search-box">
+            <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="searchInput" type="text" placeholder="Search contacts or email…" autocomplete="off">
+          </div>
+        </div>
+
+        <div class="conv-list" id="convList" role="listbox" aria-label="Conversations"></div>
+
+        <footer class="rail-footer">
+          <button class="me-btn" id="meFooterBtn" title="My Safety Fingerprint & linked devices">
+            <span class="me-handle">alice</span>
+            <span>·</span>
+            <span id="connLabel">dinki</span>
+          </button>
+          <span class="kbd" title="Keyboard focus search">/</span>
+        </footer>
+      </aside>
+
+      <!-- Right Thread Pane -->
+      <section class="thread-pane">
+        <header class="thread-header">
+          <div class="thread-header-left">
+            <button class="icon-btn back-btn" id="phoneBackBtn" aria-label="Back to conversations">
+              <svg class="icon" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>
+            </button>
+            <div class="thread-title-group">
+              <div class="thread-title" id="threadTitle">bob</div>
+              <div class="thread-sub" id="threadSub"></div>
+            </div>
+          </div>
+
+          <div class="thread-actions">
+            <button class="icon-btn" id="headerVerifyBtn" title="Verify device fingerprints" aria-label="Verify keys">
+              <svg class="icon" viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z"/><path d="m9.5 12 1.8 1.8 3.6-3.8"/></svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- Contextual banners (shown only when offline or unverified device exists) -->
+        <div class="banner" id="offlineBanner" style="display:none;">
+          <div class="banner-left">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M2 2 22 22"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M5 12.8a10 10 0 0 1 5.2-2.6"/><path d="M14.3 10.2a10 10 0 0 1 4.7 2.6"/></svg>
+            <span>Offline — messages stay queued locally and send when reconnected.</span>
+          </div>
+          <button class="banner-action" id="reconnectNowBtn">Reconnect</button>
+        </div>
+
+        <div class="banner" id="deviceAlertBanner" style="display:none;">
+          <div class="banner-left">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 2.6 17.3A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.7L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
+            <span id="deviceAlertText">New unverified device for bob — review fingerprint before trusting.</span>
+          </div>
+          <button class="banner-action" id="reviewAlertBtn">Verify</button>
+        </div>
+
+        <div class="timeline" id="timeline"></div>
+
+        <form class="composer-bar" id="composerForm">
+          <button type="button" class="icon-btn" id="attachBtn" title="Send encrypted file (Milestone 2 opt-in permit)">
+            <svg class="icon" viewBox="0 0 24 24"><path d="m21.4 11.1-8.8 8.8a5 5 0 0 1-7.1-7.1l9.2-9.2a3.3 3.3 0 0 1 4.7 4.7l-9.2 9.2a1.7 1.7 0 0 1-2.4-2.4l8.1-8.1"/></svg>
+          </button>
+          <input class="composer-input" id="composerInput" type="text" placeholder="Message bob…" autocomplete="off">
+          <button type="submit" class="send-btn">
+            <span>Send</span>
+          </button>
+        </form>
+      </section>
+
+      <!-- Modal Backdrop -->
+      <div class="modal-backdrop" id="modalBackdrop" role="dialog" aria-modal="true">
+        <div class="modal">
+          <div class="modal-head">
+            <h2 id="modalTitle">Verify keys</h2>
+            <button class="icon-btn" id="closeModalBtn" aria-label="Close">
+              <svg class="icon" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+          <div class="modal-body" id="modalBody"></div>
+        </div>
+      </div>
+
+      <div class="toast" id="toast"></div>
+    </div>
+  </main>
+
+<script>
+(() => {
+  const state = {
+    offline: false,
+    activeId: "bob",
+    search: "",
+    myDevices: [
+      {
+        label: "dinki (this desktop)",
+        id: "1e6c284d-8060-4302-89eb-373a624828cf",
+        current: true,
+        fp: "fdcd 434c d1cb ae83 5151 4355 6883 d8a1\n49db fbd2 c6dc e71a d72b 68f9 2991 b22c"
+      },
+      {
+        label: "dinki-mb (laptop)",
+        id: "7a40c9e1-3b2a-4d19-9214-2c08be174401",
+        current: false,
+        fp: "9a12 77c4 0e11 88bc 4192 f00a 3d2e 1180\n7721 b90c 441a 90e3 12c0 88aa f219 04b6"
+      },
+      {
+        label: "omarchy-phone (ARM64)",
+        id: "c81e52f0-90b4-41d1-a9e2-40f192d0c332",
+        current: false,
+        fp: "2b44 9c08 55d1 e27a 0183 66f9 4d12 a098\n6e10 33b7 8914 2c5d 70aa 119f 440c 8b21"
+      }
+    ],
+    conversations: [
+      {
+        id: "bob",
+        name: "bob",
+        initial: "B",
+        kind: "dm",
+        email: "bob@example.com",
+        unread: 0,
+        time: "18:12",
+        devices: [
+          {
+            label: "dinki-mb",
+            id: "d5bde552-b2cb-4374-9b60-866790b2155d",
+            trusted: true,
+            fp: "b52a 9025 7b64 6ce9 afa8 a052 ff8f 4207\nccd3 fe61 cd73 5d59 7d86 d923 c152 f9de"
+          }
+        ],
+        messages: [
+          { out: false, sender: "bob", text: "Just rebooted the mailbox host to test offline catch-up.", time: "18:04" },
+          { out: true, text: "Sent this while dinki was restarting — did you get exactly one copy?", time: "18:09", status: "Delivered" },
+          { out: false, sender: "bob", text: "Yep, landed right after reconnect. One copy, clean.", time: "18:12" }
+        ]
+      },
+      {
+        id: "sister",
+        name: "sister",
+        initial: "S",
+        kind: "dm",
+        email: "sister@example.com",
+        unread: 1,
+        time: "17:48",
+        devices: [
+          {
+            label: "laptop",
+            id: "44f90c21-6c10-4b28-a3f5-190a8832c4e1",
+            trusted: true,
+            fp: "1746 6746 96fc e3cd 6b02 afbd 6636 2680\n64f8 35a6 cb80 ba0e 6aac 4b0b 815e fd61"
+          }
+        ],
+        messages: [
+          { out: true, text: "Welcome to OC — accepted your invite.", time: "17:40", status: "Delivered" },
+          { out: false, sender: "sister", text: "That setup was way simpler than I expected. Are we still on for dinner at 8?", time: "17:48" }
+        ]
+      },
+      {
+        id: "family",
+        name: "Family",
+        initial: "F",
+        kind: "group",
+        members: ["alice", "bob", "sister", "mom", "dad"],
+        unread: 0,
+        time: "Yesterday",
+        devices: [],
+        messages: [
+          { out: false, sender: "mom", text: "Flight lands at 6:30 PM tomorrow.", time: "Yesterday" },
+          { out: false, sender: "bob", text: "Got it, I'll pick you up from terminal 2.", time: "Yesterday" },
+          { out: true, text: "Boarding pass photo attached.", attachment: { name: "terminal-map.png", size: "312 KB · E2EE" }, time: "Yesterday", status: "Delivered" }
+        ]
+      },
+      {
+        id: "john",
+        name: "john@john-vps",
+        initial: "J",
+        kind: "dm",
+        email: "john@example.net",
+        unread: 0,
+        time: "Mon",
+        devices: [
+          {
+            label: "workstation",
+            id: "90a1b77c-10de-4f88-9022-7b41c209e510",
+            trusted: true,
+            fp: "881c 40fa 229b 71e0 3319 c4d2 9f01 5e6a\n4120 8b7c 6609 e1a4 73d2 095f c813 24ab"
+          }
+        ],
+        messages: [
+          { out: false, sender: "john@john-vps", text: "Federated relay between our two VPS mailboxes is running smoothly.", time: "Mon" },
+          { out: true, text: "Nice — keeping everything minimal.", time: "Mon", status: "At mailbox" }
+        ]
+      }
+    ]
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const appShell = $("appShell");
+  const convList = $("convList");
+  const timeline = $("timeline");
+  const threadTitle = $("threadTitle");
+  const threadSub = $("threadSub");
+  const composerInput = $("composerInput");
+  const searchInput = $("searchInput");
+  const modalBackdrop = $("modalBackdrop");
+  const modalTitle = $("modalTitle");
+  const modalBody = $("modalBody");
+  const offlineBanner = $("offlineBanner");
+  const deviceAlertBanner = $("deviceAlertBanner");
+  const deviceAlertText = $("deviceAlertText");
+  const connDot = $("connDot");
+  const connLabel = $("connLabel");
+  const toastEl = $("toast");
+
+  let toastTimer = null;
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
+  }
+
+  function activeConv() {
+    return state.conversations.find((c) => c.id === state.activeId) || state.conversations[0];
+  }
+
+  function hasUnverifiedDevice(conv) {
+    return conv.devices.some((d) => !d.trusted);
+  }
+
+  function renderList() {
+    const q = state.search.trim().toLowerCase();
+    const filtered = state.conversations.filter((c) => {
+      if (!q) return true;
+      return (
+        c.name.toLowerCase().includes(q) ||
+        (c.email && c.email.toLowerCase().includes(q)) ||
+        (c.members && c.members.some((m) => m.includes(q)))
+      );
+    });
+
+    if (filtered.length === 0) {
+      convList.innerHTML = `<div class="empty-search">No conversations match "${escapeHtml(state.search)}".</div>`;
+      return;
+    }
+
+    convList.innerHTML = filtered.map((c) => {
+      const last = c.messages[c.messages.length - 1];
+      const preview = last ? (last.out ? `You: ${last.text}` : last.text) : "No messages yet";
+      const isSelected = c.id === state.activeId;
+      return `
+        <button class="conv-item ${isSelected ? "active" : ""}" data-conv="${c.id}" role="option" aria-selected="${isSelected}">
+          <div class="avatar ${c.kind === "group" ? "group" : ""}">${escapeHtml(c.initial)}</div>
+          <div class="conv-meta">
+            <div class="conv-top">
+              <span class="conv-name">${escapeHtml(c.name)}</span>
+              <span class="conv-time">${escapeHtml(c.time)}</span>
+            </div>
+            <div class="conv-bottom">
+              <span class="conv-preview">${escapeHtml(preview)}</span>
+              ${c.unread > 0 ? `<span class="unread-badge">${c.unread}</span>` : ""}
+            </div>
+          </div>
+        </button>
+      `;
+    }).join("");
+
+    convList.querySelectorAll(".conv-item").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.conv;
+        state.activeId = id;
+        const c = activeConv();
+        c.unread = 0;
+        appShell.dataset.phonePane = "thread";
+        renderAll();
+        composerInput.focus();
+      });
+    });
+  }
+
+  function renderThread() {
+    const c = activeConv();
+    threadTitle.textContent = c.name;
+
+    if (c.kind === "group") {
+      threadSub.innerHTML = `<span>${c.members.length} members · Signed GroupRoster</span>`;
+    } else {
+      const unverified = hasUnverifiedDevice(c);
+      const trustText = unverified ? "Unverified device" : "Verified";
+      threadSub.innerHTML = `
+        <span>${escapeHtml(c.email || "")}</span>
+        <span>·</span>
+        <button type="button" class="trust-link ${unverified ? "unverified" : ""}" id="subVerifyBtn">${trustText}</button>
+      `;
+      $("subVerifyBtn").addEventListener("click", openVerifyModal);
+    }
+
+    composerInput.placeholder = `Message ${c.name}…`;
+
+    // Banners
+    offlineBanner.style.display = state.offline ? "flex" : "none";
+    connDot.classList.toggle("offline", state.offline);
+    connLabel.textContent = state.offline ? "offline" : "dinki";
+
+    const unv = c.devices.find((d) => !d.trusted);
+    if (unv) {
+      deviceAlertText.textContent = `New unverified device for ${c.name} (${unv.id.slice(0, 8)}…) — review fingerprint before trusting.`;
+      deviceAlertBanner.style.display = "flex";
+    } else {
+      deviceAlertBanner.style.display = "none";
+    }
+
+    // Messages
+    let html = `<div class="day-sep">Today</div>`;
+    let lastOutIdx = -1;
+    c.messages.forEach((m, i) => { if (m.out) lastOutIdx = i; });
+    c.messages.forEach((m, idx) => {
+      const prev = c.messages[idx - 1];
+      const spaced = prev && prev.out !== m.out ? "spaced" : "";
+      const isLastOut = m.out && idx === lastOutIdx;
+      const showSender = c.kind === "group" && !m.out && (!prev || prev.sender !== m.sender);
+      const attachHtml = m.attachment
+        ? `<div class="attachment-pill">
+             <svg class="icon" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>
+             <div><span>${escapeHtml(m.attachment.name)}</span><span class="attachment-meta">${escapeHtml(m.attachment.size)}</span></div>
+           </div>`
+        : "";
+      const statusHtml = isLastOut && m.status
+        ? `<span class="${m.status === "Queued" ? "status-queued" : ""}">${escapeHtml(m.status)}</span>`
+        : "";
+
+      html += `
+        <div class="msg-row ${m.out ? "out" : "in"} ${spaced}">
+          ${showSender ? `<span class="msg-sender">${escapeHtml(m.sender)}</span>` : ""}
+          <div class="bubble">${attachHtml}${escapeHtml(m.text)}</div>
+          <div class="msg-foot">
+            <span>${escapeHtml(m.time)}</span>
+            ${statusHtml ? `<span>·</span>${statusHtml}` : ""}
+          </div>
+        </div>
+      `;
+    });
+
+    timeline.innerHTML = html;
+    timeline.scrollTop = timeline.scrollHeight;
+  }
+
+  function renderAll() {
+    renderList();
+    renderThread();
+    $("toggleOfflineBtn").classList.toggle("warn-active", state.offline);
+    $("toggleOfflineBtn").textContent = state.offline ? "Offline (Active)" : "Simulate Offline";
+    const anyAlert = state.conversations.some(hasUnverifiedDevice);
+    $("toggleAlertBtn").classList.toggle("warn-active", anyAlert);
+  }
+
+  function openModal(title, bodyHtml) {
+    modalTitle.textContent = title;
+    modalBody.innerHTML = bodyHtml;
+    modalBackdrop.classList.add("open");
+  }
+
+  function closeModal() {
+    modalBackdrop.classList.remove("open");
+  }
+
+  function openVerifyModal() {
+    const c = activeConv();
+    if (c.kind === "group") {
+      openModal(`${c.name} — Signed GroupRoster`, `
+        <p class="modal-note">Membership is authorized strictly by signed admin rosters. A compromised mailbox cannot add hidden members.</p>
+        <div class="device-row">
+          <div class="device-row-top"><strong>Members (${c.members.length})</strong><span class="tag trusted">Epoch #1 verified</span></div>
+          <div class="modal-note">${c.members.map(escapeHtml).join(", ")}</div>
+        </div>
+      `);
+      return;
+    }
+
+    const rows = c.devices.map((d, i) => `
+      <div class="device-row">
+        <div class="device-row-top">
+          <strong>${escapeHtml(d.label)}</strong>
+          <span class="tag ${d.trusted ? "trusted" : "unverified"}">${d.trusted ? "Trusted" : "Unverified"}</span>
+        </div>
+        <div class="device-id">${escapeHtml(d.id)}</div>
+        <pre class="fp-grid">${escapeHtml(d.fp)}</pre>
+        ${!d.trusted ? `<div class="btn-row"><button class="btn-primary" data-confirm-dev="${i}">Confirm exact fingerprint</button></div>` : ""}
+      </div>
+    `).join("");
+
+    openModal(`Verify ${c.name}'s devices`, `
+      <p class="modal-note">Compare this 16-block Safety Fingerprint with ${escapeHtml(c.name)} out-of-band before confirming.</p>
+      ${rows}
+    `);
+
+    modalBody.querySelectorAll("[data-confirm-dev]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.confirmDev);
+        c.devices[idx].trusted = true;
+        closeModal();
+        renderAll();
+        showToast(`Verified ${c.name}'s device (${c.devices[idx].id.slice(0, 8)}…)`);
+      });
+    });
+  }
+
+  function openInviteModal() {
+    openModal("Add contact", `
+      <p class="modal-note">Send a 24-hour single-use email invite, or paste an invite token you received.</p>
+      <div>
+        <label class="field-label" for="inviteEmail">Email address</label>
+        <input class="field-input" id="inviteEmail" type="email" placeholder="friend@example.com">
+      </div>
+      <div class="btn-row">
+        <button class="btn-primary" id="sendInviteNow">Queue email invite</button>
+      </div>
+      <div style="border-top:1px solid var(--border); padding-top:12px;">
+        <label class="field-label" for="acceptToken">Or redeem an invite token (/accept)</label>
+        <input class="field-input" id="acceptToken" type="text" placeholder="Paste single-use token…">
+      </div>
+      <div class="btn-row">
+        <button class="btn-secondary" id="acceptTokenNow">Accept invite</button>
+      </div>
+    `);
+    $("sendInviteNow").addEventListener("click", () => {
+      const email = $("inviteEmail").value.trim();
+      if (!email) return;
+      closeModal();
+      showToast(`Invite queued for ${email}`);
+    });
+    $("acceptTokenNow").addEventListener("click", () => {
+      const tok = $("acceptToken").value.trim();
+      if (!tok) return;
+      closeModal();
+      showToast("Invite accepted — contact epoch active");
+    });
+  }
+
+  function openDevicesModal() {
+    const rows = state.myDevices.map((d, idx) => `
+      <div class="device-row">
+        <div class="device-row-top">
+          <strong>${escapeHtml(d.label)}</strong>
+          ${d.current
+            ? `<span class="tag trusted">Current device</span>`
+            : `<button class="btn-danger" data-revoke-own="${idx}">Revoke</button>`}
+        </div>
+        <div class="device-id">${escapeHtml(d.id)}</div>
+        <pre class="fp-grid">${escapeHtml(d.fp)}</pre>
+      </div>
+    `).join("");
+
+    openModal("alice — My devices & mailbox", `
+      <p class="modal-note">Connected to <strong>https://dinki.tail1234.ts.net:8443</strong> via TLS 1.3 mTLS · OC v1 Hybrid PQXDH (X25519 + ML-KEM-768).</p>
+      ${rows}
+    `);
+
+    modalBody.querySelectorAll("[data-revoke-own]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.revokeOwn);
+        const removed = state.myDevices.splice(idx, 1)[0];
+        openDevicesModal();
+        showToast(`Signed DeviceRoster published — revoked ${removed.label}`);
+      });
+    });
+  }
+
+  function escapeHtml(str) {
+    return String(str).replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[ch]));
+  }
+
+  // Composer submit
+  $("composerForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const text = composerInput.value.trim();
+    if (!text) return;
+    const c = activeConv();
+    const now = new Date();
+    const hhmm = now.toTimeString().slice(0, 5);
+    const msg = {
+      out: true,
+      text,
+      time: hhmm,
+      status: state.offline ? "Queued" : "At mailbox"
+    };
+    c.messages.push(msg);
+    c.time = hhmm;
+    composerInput.value = "";
+    renderAll();
+
+    if (!state.offline) {
+      setTimeout(() => {
+        msg.status = "Delivered";
+        renderThread();
+      }, 650);
+    }
+  });
+
+  // Search filter
+  searchInput.addEventListener("input", () => {
+    state.search = searchInput.value;
+    renderList();
+  });
+
+  // Toolbar controls
+  document.querySelectorAll("[data-set-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.documentElement.dataset.view = btn.dataset.setView;
+      document.querySelectorAll("[data-set-view]").forEach((b) => b.classList.toggle("active", b === btn));
+    });
+  });
+
+  document.querySelectorAll("[data-set-theme]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.documentElement.dataset.theme = btn.dataset.setTheme;
+      document.querySelectorAll("[data-set-theme]").forEach((b) => b.classList.toggle("active", b === btn));
+    });
+  });
+
+  document.querySelectorAll("[data-set-radius]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.documentElement.dataset.radius = btn.dataset.setRadius;
+      document.querySelectorAll("[data-set-radius]").forEach((b) => b.classList.toggle("active", b === btn));
+    });
+  });
+
+  function setOffline(nextOffline) {
+    state.offline = nextOffline;
+    if (!nextOffline) {
+      // Flush any locally queued messages smoothly
+      state.conversations.forEach((c) => {
+        c.messages.forEach((m) => {
+          if (m.out && m.status === "Queued") m.status = "At mailbox";
+        });
+      });
+      renderAll();
+      setTimeout(() => {
+        state.conversations.forEach((c) => {
+          c.messages.forEach((m) => {
+            if (m.out && m.status === "At mailbox") m.status = "Delivered";
+          });
+        });
+        renderThread();
+      }, 700);
+    } else {
+      renderAll();
+    }
+  }
+
+  $("toggleOfflineBtn").addEventListener("click", () => setOffline(!state.offline));
+  $("reconnectNowBtn").addEventListener("click", () => setOffline(false));
+
+  $("toggleAlertBtn").addEventListener("click", () => {
+    const bob = state.conversations.find((c) => c.id === "bob");
+    const existing = bob.devices.findIndex((d) => !d.trusted);
+    if (existing >= 0) {
+      bob.devices.splice(existing, 1);
+    } else {
+      bob.devices.push({
+        label: "new-phone (unverified)",
+        id: "8ac5a47e-b824-4f83-b35e-6aafc6a2f09e",
+        trusted: false,
+        fp: "4e4f a0fe eec5 bbcc f20c 763a 5d3f 0387\nd255 4c68 63e8 89e9 3000 44ed edc8 ad18"
+      });
+      state.activeId = "bob";
+      appShell.dataset.phonePane = "thread";
+    }
+    renderAll();
+  });
+
+  $("headerVerifyBtn").addEventListener("click", openVerifyModal);
+  $("reviewAlertBtn").addEventListener("click", openVerifyModal);
+  $("openInviteBtn").addEventListener("click", openInviteModal);
+  $("openDevicesBtn").addEventListener("click", openDevicesModal);
+  $("meFooterBtn").addEventListener("click", openDevicesModal);
+  $("closeModalBtn").addEventListener("click", closeModal);
+  $("phoneBackBtn").addEventListener("click", () => {
+    appShell.dataset.phonePane = "list";
+  });
+  $("attachBtn").addEventListener("click", () => {
+    showToast("Encrypted files & voice notes unlock in Milestone 2 (opt-in directional permits).");
+  });
+
+  modalBackdrop.addEventListener("click", (e) => {
+    if (e.target === modalBackdrop) closeModal();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    const inInput = document.activeElement.tagName === "INPUT";
+    if (e.key === "Escape") {
+      if (modalBackdrop.classList.contains("open")) {
+        closeModal();
+      } else if (document.activeElement === searchInput) {
+        searchInput.value = "";
+        state.search = "";
+        searchInput.blur();
+        renderList();
+      }
+      return;
+    }
+    if (!inInput && e.key === "/") {
+      e.preventDefault();
+      searchInput.focus();
+    } else if (!inInput && (e.key === "h" || e.key === "H")) {
+      $("previewBar").classList.toggle("hidden");
+    }
+  });
+
+  renderAll();
+})();
+</script>
+</body>
+</html>
