@@ -940,3 +940,193 @@ async fn trust_boundary_regressions_unsigned_409_removed_epoch_and_offline_draft
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[tokio::test]
+async fn phase_1g_five_member_encrypted_group_lifecycle_and_rogue_injection_rejection() {
+    let srv = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-e2e-1g-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // 6 real ocd daemons: initial 5-member group (alice, bob, charlie, dave, eve) + frank added later!
+    let alice = enroll_daemon(&srv, &work_dir, "alice", "alice").await;
+    let bob = enroll_daemon(&srv, &work_dir, "bob", "bob").await;
+    let charlie = enroll_daemon(&srv, &work_dir, "charlie", "charlie").await;
+    let dave = enroll_daemon(&srv, &work_dir, "dave", "dave").await;
+    let eve = enroll_daemon(&srv, &work_dir, "eve", "eve").await;
+    let frank = enroll_daemon(&srv, &work_dir, "frank", "frank").await;
+    let mallory = enroll_daemon(&srv, &work_dir, "mallory", "mallory").await;
+
+    let names = ["alice", "bob", "charlie", "dave", "eve", "frank"];
+    let daemons = [&alice, &bob, &charlie, &dave, &eve, &frank];
+    let profiles: Vec<ProfileName> = names.iter().map(|n| ProfileName::parse(*n).unwrap()).collect();
+
+    // Pin everyone's verified first devices across the household.
+    let mut entries = Vec::new();
+    for d in &daemons {
+        entries.push(d.own_roster_entry().await);
+    }
+    for (i, d) in daemons.iter().enumerate() {
+        for (j, p) in profiles.iter().enumerate() {
+            if i != j {
+                d.pin_trusted_device_sync(p, entries[j].clone()).unwrap();
+            }
+        }
+    }
+
+    // Mutual contact approval between admin Alice and every household member (bob..frank).
+    for j in 1..daemons.len() {
+        alice.approve_contact(&profiles[j]).await.unwrap();
+        daemons[j].approve_contact(&profiles[0]).await.unwrap();
+    }
+    for d in &daemons {
+        d.sync_once().await.unwrap();
+    }
+
+    // 1. Admin Alice creates 5-member group "Family" (group_epoch = 1).
+    let gid = alice
+        .create_group(
+            "Family".into(),
+            vec![
+                profiles[1].clone(),
+                profiles[2].clone(),
+                profiles[3].clone(),
+                profiles[4].clone(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Sync bob, charlie, eve (leave dave offline during message 1 to test offline catch-up!).
+    for d in [&alice, &bob, &charlie, &eve] {
+        d.sync_once().await.unwrap();
+    }
+
+    // 2. Live group chat + offline catch-up for dave!
+    alice
+        .send_text(gid, "welcome to the 5-member Family group!".into(), None)
+        .await
+        .unwrap();
+    for d in [&bob, &charlie, &eve] {
+        d.sync_once().await.unwrap();
+        let msgs = d.store().get_messages(gid, None, 20).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].body, "welcome to the 5-member Family group!");
+    }
+
+    // Dave comes online later and catches up cleanly!
+    dave.sync_once().await.unwrap();
+    let dave_msgs = dave.store().get_messages(gid, None, 20).unwrap();
+    assert_eq!(dave_msgs.len(), 1);
+    assert_eq!(dave_msgs[0].body, "welcome to the 5-member Family group!");
+
+    // Bob replies to the entire 5-member group (even without DMs to charlie/dave/eve!).
+    bob.send_text(gid, "bob replying to everyone!".into(), None)
+        .await
+        .unwrap();
+    for d in [&alice, &charlie, &dave, &eve] {
+        d.sync_once().await.unwrap();
+        let msgs = d.store().get_messages(gid, None, 20).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].body, "bob replying to everyone!");
+    }
+
+    // 3. Non-admin Bob cannot add or remove members!
+    assert!(bob.add_group_member(gid, profiles[5].clone()).await.is_err());
+    assert!(bob.remove_group_member(gid, profiles[4].clone()).await.is_err());
+
+    // 4. Rogue server tries to inject unauthorized `mallory` via unsigned/non-admin GroupRoster ->
+    //    must be rejected by every member while preserving their active group!
+    let p_mallory = ProfileName::parse("mallory").unwrap();
+    let rogue_roster = oc_crypto::sign_group_roster(
+        &oc_crypto::DeviceSecrets::generate(p_mallory.clone(), 0).unwrap(),
+        gid,
+        "Family".into(),
+        2,
+        vec![p_mallory.clone()],
+        vec![
+            profiles[0].clone(),
+            profiles[1].clone(),
+            profiles[2].clone(),
+            profiles[3].clone(),
+            profiles[4].clone(),
+            p_mallory.clone(),
+        ],
+    )
+    .unwrap();
+    // Server itself rejects non-admin / wrong-signer update!
+    assert!(
+        srv.store
+            .update_group_roster(
+                &oc_server::AuthenticatedDevice {
+                    device_id: mallory.own_device_id().await,
+                    profile: p_mallory.clone(),
+                },
+                &rogue_roster,
+            )
+            .is_err()
+    );
+
+    // 5. Admin Alice adds Frank (group_epoch = 2, rotates EpochId)!
+    alice
+        .add_group_member(gid, profiles[5].clone())
+        .await
+        .unwrap();
+    for d in &daemons {
+        d.sync_once().await.unwrap();
+        let grp = d.store().get_conversation(gid).unwrap().unwrap();
+        assert!(grp.active);
+        assert_eq!(grp.group_roster.as_ref().unwrap().group_epoch, 2);
+        assert_eq!(grp.members.len(), 6);
+    }
+
+    frank
+        .send_text(gid, "frank joined at epoch 2!".into(), None)
+        .await
+        .unwrap();
+    for d in [&alice, &bob, &charlie, &dave, &eve] {
+        d.sync_once().await.unwrap();
+        let msgs = d.store().get_messages(gid, None, 20).unwrap();
+        assert_eq!(msgs.last().unwrap().body, "frank joined at epoch 2!");
+    }
+
+    // 6. Admin Alice removes Eve (group_epoch = 3, rotates EpochId)!
+    alice
+        .remove_group_member(gid, profiles[4].clone())
+        .await
+        .unwrap();
+    for d in &daemons {
+        d.sync_once().await.unwrap();
+    }
+
+    // Eve's group is now inactive; remaining 5 members see group_epoch = 3 without Eve!
+    assert!(!eve.store().get_conversation(gid).unwrap().unwrap().active);
+    for d in [&alice, &bob, &charlie, &dave, &frank] {
+        let grp = d.store().get_conversation(gid).unwrap().unwrap();
+        assert!(grp.active);
+        assert_eq!(grp.group_roster.as_ref().unwrap().group_epoch, 3);
+        assert!(!grp.members.contains(&profiles[4]));
+    }
+
+    // Eve cannot send any new messages to the group!
+    assert!(eve.send_text(gid, "eve locked out".into(), None).await.is_err());
+
+    // Remaining members continue chatting cleanly on epoch 3; Eve receives ZERO copies!
+    let eve_count_before = eve.store().get_messages(gid, None, 20).unwrap().len();
+    alice
+        .send_text(gid, "secret after eve removed".into(), None)
+        .await
+        .unwrap();
+    for d in [&bob, &charlie, &dave, &frank] {
+        d.sync_once().await.unwrap();
+        let msgs = d.store().get_messages(gid, None, 20).unwrap();
+        assert_eq!(msgs.last().unwrap().body, "secret after eve removed");
+    }
+    eve.sync_once().await.unwrap();
+    assert_eq!(
+        eve.store().get_messages(gid, None, 20).unwrap().len(),
+        eve_count_before,
+        "removed member Eve must receive zero messages after epoch rotation"
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

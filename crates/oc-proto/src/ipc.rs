@@ -43,6 +43,14 @@ pub enum IpcCommand {
         name: String,
         members: Vec<ProfileName>,
     },
+    AddGroupMember {
+        group_id: ConversationId,
+        member: ProfileName,
+    },
+    RemoveGroupMember {
+        group_id: ConversationId,
+        member: ProfileName,
+    },
     ApproveContact {
         peer: ProfileName,
     },
