@@ -20,12 +20,22 @@ oc-crypto = { path = "crates/oc-crypto" }
 
 anyhow = "1"
 base64 = "0.22"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = { version = "3.0", features = ["zeroize"] }
+getrandom = "0.4"
+hkdf = "0.13"
+hmac = "0.13"
+ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
 thiserror = "2"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets", "getrandom", "zeroize"] }
+zeroize = { version = "1.9", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

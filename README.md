@@ -5,7 +5,7 @@
 ## Project Status & Relationship to the Python Pilot
 
 - **What `omarchy-mailbox-alpha` (Python) proved:** Store-and-forward offline delivery across 3 real machines over Tailscale, mutual-consent epochs, directional media permits, and email invitations (verified across 16 integration tests and a physical run).
-- **What `OC` (Rust) currently is:** Architecture, protocol draft, and 4-milestone plan complete; **Phase 1A complete** (Rust workspace, `oc-proto` types/validation/tests, and `oc`/`ochat`/`ocd`/`oc-server` CLI scaffolds passing). Next up: final review of `suite_id = 1` before starting **Phase 1B** (`oc-crypto`).
+- **What `OC` (Rust) currently is:** Architecture, protocol spec, and 4-milestone plan complete; **Phases 1A & 1B complete** (`oc-proto` + `oc-crypto` Hybrid PQC PQXDH / Signal Double Ratchet / signed rosters — 17/17 tests passing, zero warnings, zero `unsafe`). Next up: **Phase 1C** (`oc-server` mailbox server + WebSocket hub + async email invites).
 - **Migration from the Python alpha:** `OC` is a clean cryptographic break (replacing static unsigned RSA-3072 with signed Hybrid PQC `X25519 + ML-KEM-768` + Double Ratchet). Existing pilot users will pair fresh `OC` identities; alpha history remains readable locally in `omarchy-mailbox-alpha`'s SQLite database.
 
 ---
