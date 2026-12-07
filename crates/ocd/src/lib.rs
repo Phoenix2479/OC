@@ -1,3 +1,18 @@
-//! Local user background daemon library (implemented in Phase 1D).
+//! Local user background daemon (`ocd`) for `OC`.
+
+pub mod engine;
+pub mod ipc;
+pub mod net;
+pub mod notify;
+pub mod secrets;
+pub mod store;
+pub mod tls;
 
 pub const DEFAULT_SOCKET_RELPATH: &str = "oc/daemon.sock";
+
+pub use engine::{DaemonConfig, DaemonEngine};
+pub use ipc::serve_ipc_socket;
+pub use net::{MailboxClient, SendOutcome};
+pub use secrets::{AccountSecretBundle, KeyStore, KeyStoreMode};
+pub use store::{AccountRow, DeviceAlertRow, LocalConversation, LocalStore, OutboxRow};
+pub use tls::{build_client_tls_config, generate_client_tls_cert};

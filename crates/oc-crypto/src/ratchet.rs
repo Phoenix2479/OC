@@ -39,8 +39,8 @@ pub struct RatchetSession {
     nr: u32,
     /// Length of the previous sending chain (`PN`).
     pn: u32,
-    /// Out-of-order skipped message keys keyed by `(dh_pub_b64, msg_num)`.
-    skipped_keys: BTreeMap<(String, u32), [u8; 32]>,
+    /// Out-of-order skipped message keys keyed by `"{dh_pub_b64}:{msg_num}"` (JSON-safe key).
+    skipped_keys: BTreeMap<String, [u8; 32]>,
 }
 
 impl Drop for RatchetSession {
@@ -151,7 +151,7 @@ impl RatchetSession {
         aad: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
         // 1. Check whether this message matches a previously skipped message key.
-        let lookup = (header.dh_pub.clone(), header.msg_num);
+        let lookup = skipped_key_id(&header.dh_pub, header.msg_num);
         if let Some(mut mk) = self.skipped_keys.remove(&lookup) {
             let result = aead_decrypt(&mk, ciphertext, aad);
             mk.zeroize();
@@ -201,7 +201,8 @@ impl RatchetSession {
         while self.nr < until {
             let (next_ckr, mk) = kdf_ck(&ckr);
             ckr = next_ckr;
-            self.skipped_keys.insert((dh_pub_b64.clone(), self.nr), mk);
+            self.skipped_keys
+                .insert(skipped_key_id(&dh_pub_b64, self.nr), mk);
             self.nr += 1;
         }
         self.ckr = Some(ckr);
@@ -228,6 +229,10 @@ impl RatchetSession {
         self.cks = Some(cks);
         Ok(())
     }
+}
+
+fn skipped_key_id(dh_pub_b64: &str, msg_num: u32) -> String {
+    format!("{dh_pub_b64}:{msg_num}")
 }
 
 pub(crate) fn dh_public(secret: &[u8; 32]) -> [u8; 32] {

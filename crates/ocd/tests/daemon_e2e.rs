@@ -1,0 +1,504 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use oc_proto::*;
+use oc_server::{
+    AppState, MailboxStore, StreamHub, bind_tcp_listener, build_router, build_server_tls_config,
+    generate_server_cert, serve_tls,
+};
+use ocd::{DaemonConfig, DaemonEngine, KeyStoreMode, serve_ipc_socket};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::{Notify, oneshot};
+use url::Url;
+
+struct HarnessServer {
+    tmp_dir: PathBuf,
+    db_path: PathBuf,
+    cert_pem: String,
+    key_pem: String,
+    pin: Sha256Hex,
+    addr: SocketAddr,
+    store: Arc<MailboxStore>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl HarnessServer {
+    async fn start() -> Self {
+        let tmp_dir = std::env::temp_dir().join(format!("oc-e2e-srv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("mailbox.db");
+
+        let cert = generate_server_cert(
+            "127.0.0.1",
+            &["localhost".into()],
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        )
+        .unwrap();
+
+        let listener = bind_tcp_listener(SocketAddr::from(([127, 0, 0, 1], 0)), None).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut srv = Self {
+            tmp_dir,
+            db_path: db_path.clone(),
+            cert_pem: cert.cert_pem,
+            key_pem: cert.key_pem,
+            pin: cert.fingerprint,
+            addr,
+            store: Arc::new(MailboxStore::open(&db_path).unwrap()),
+            shutdown_tx: None,
+        };
+        srv.spawn_with_listener(listener);
+        srv
+    }
+
+    fn spawn_with_listener(&mut self, listener: tokio::net::TcpListener) {
+        let tls_cfg = build_server_tls_config(&self.cert_pem, &self.key_pem).unwrap();
+        let router = build_router(AppState {
+            store: Arc::clone(&self.store),
+            hub: Arc::new(StreamHub::new()),
+            mail_wake: Arc::new(Notify::new()),
+            server_cert_pem: self.cert_pem.clone(),
+        });
+        let (tx, rx) = oneshot::channel();
+        self.shutdown_tx = Some(tx);
+        tokio::spawn(async move {
+            let _ = serve_tls(listener, tls_cfg, router, rx).await;
+        });
+    }
+
+    /// Simulates a full mailbox host reboot (stops server, reopens SQLite DB, binds same port).
+    async fn reboot(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        self.store = Arc::new(MailboxStore::open(&self.db_path).unwrap());
+        let listener = bind_tcp_listener(self.addr, None).unwrap();
+        self.spawn_with_listener(listener);
+    }
+
+    fn base_url(&self) -> Url {
+        Url::parse(&format!("https://127.0.0.1:{}", self.addr.port())).unwrap()
+    }
+
+    fn enroll_uri(&self, profile: &str) -> EnrollUri {
+        let p = ProfileName::parse(profile).unwrap();
+        let code = self.store.create_enroll_code(&p).unwrap();
+        EnrollUri::new(self.base_url(), self.pin.clone(), code).unwrap()
+    }
+}
+
+impl Drop for HarnessServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = std::fs::remove_dir_all(&self.tmp_dir);
+    }
+}
+
+fn daemon_cfg(dir: &Path) -> DaemonConfig {
+    let mut cfg = DaemonConfig::new(dir);
+    cfg.keystore_mode = KeyStoreMode::FileOnly;
+    cfg.notifications_enabled = false;
+    cfg
+}
+
+async fn enroll_daemon(srv: &HarnessServer, root: &Path, name: &str, profile: &str) -> Arc<DaemonEngine> {
+    let dir = root.join(name);
+    let uri = srv.enroll_uri(profile);
+    DaemonEngine::enroll_with_uri(daemon_cfg(&dir), ProfileName::parse(profile).unwrap(), &uri)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn five_daemon_e2e_self_sync_reboot_revocation_isolation_and_ipc() {
+    let mut srv = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-e2e-5d-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // 5 real ocd daemon instances: alice×2, bob×2, charlie×1.
+    let alice1 = enroll_daemon(&srv, &work_dir, "alice1", "alice").await;
+    let alice2 = enroll_daemon(&srv, &work_dir, "alice2", "alice").await;
+    let bob1 = enroll_daemon(&srv, &work_dir, "bob1", "bob").await;
+    let bob2 = enroll_daemon(&srv, &work_dir, "bob2", "bob").await;
+    let charlie = enroll_daemon(&srv, &work_dir, "charlie", "charlie").await;
+
+    let p_alice = ProfileName::parse("alice").unwrap();
+    let p_bob = ProfileName::parse("bob").unwrap();
+    let p_charlie = ProfileName::parse("charlie").unwrap();
+
+    // Device linking via signed DeviceRoster:
+    // alice1 endorses [alice1, alice2], bob1 endorses [bob1, bob2], charlie endorses [charlie].
+    alice1
+        .publish_own_device_roster(vec![alice2.own_roster_entry().await], vec![])
+        .await
+        .unwrap();
+    alice2
+        .pin_trusted_device(&p_alice, alice1.own_roster_entry().await)
+        .unwrap();
+
+    bob1.publish_own_device_roster(vec![bob2.own_roster_entry().await], vec![])
+        .await
+        .unwrap();
+    bob2.pin_trusted_device(&p_bob, bob1.own_roster_entry().await)
+        .unwrap();
+
+    charlie
+        .publish_own_device_roster(vec![], vec![])
+        .await
+        .unwrap();
+
+    // Initial out-of-band Safety Fingerprint pinning of each peer's first device:
+    // Note: alice1 ONLY pins bob1 (NOT bob2) — alice1 will verify bob2 automatically via bob1's signed DeviceRoster!
+    alice1
+        .pin_trusted_device(&p_bob, bob1.own_roster_entry().await)
+        .unwrap();
+    alice2
+        .pin_trusted_device(&p_bob, bob1.own_roster_entry().await)
+        .unwrap();
+    bob1.pin_trusted_device(&p_alice, alice1.own_roster_entry().await)
+        .unwrap();
+    bob2.pin_trusted_device(&p_alice, alice1.own_roster_entry().await)
+        .unwrap();
+    bob1.pin_trusted_device(&p_charlie, charlie.own_roster_entry().await)
+        .unwrap();
+    charlie
+        .pin_trusted_device(&p_bob, bob1.own_roster_entry().await)
+        .unwrap();
+
+    // Mutual approvals: alice <-> bob, and bob <-> charlie.
+    alice1.approve_contact(&p_bob).await.unwrap();
+    bob1.approve_contact(&p_alice).await.unwrap();
+    bob1.approve_contact(&p_charlie).await.unwrap();
+    charlie.approve_contact(&p_bob).await.unwrap();
+
+    for d in [&alice1, &alice2, &bob1, &bob2, &charlie] {
+        d.sync_once().await.unwrap();
+    }
+
+    // Sync signed rosters so alice1 learns about bob2 cryptographically (and bob1/bob2 learn alice2).
+    alice1.sync_profile_devices(&p_bob).await.unwrap();
+    assert_eq!(
+        alice1
+            .store()
+            .get_trusted_roster(alice1.mailbox_id(), &p_bob)
+            .unwrap()
+            .active_devices
+            .len(),
+        2,
+        "alice1 must automatically trust bob2 via bob1's signed DeviceRoster"
+    );
+
+    let dm_ab = alice1.store().list_conversation_views().unwrap()[0].conversation_id;
+    let dm_bc = charlie.store().list_conversation_views().unwrap()[0].conversation_id;
+
+    // 1. Offline send + mailbox reboot + self-sync across alice's 2 devices + delivery to bob's 2 devices!
+    let msg1_id = alice1
+        .send_text(dm_ab, "hello before mailbox reboot".into(), None)
+        .await
+        .unwrap();
+
+    // Reboot the mailbox server while bob1, bob2, and alice2 are offline!
+    srv.reboot().await;
+
+    // After reboot: alice2 (self-sync), bob1, and bob2 all sync and receive exactly 1 copy!
+    alice2.sync_once().await.unwrap();
+    bob1.sync_once().await.unwrap();
+    bob2.sync_once().await.unwrap();
+
+    let a2_msgs = alice2.store().get_messages(dm_ab, None, 20).unwrap();
+    assert_eq!(a2_msgs.len(), 1);
+    assert!(a2_msgs[0].outgoing, "alice2 self-sync copy must be marked outgoing");
+    assert_eq!(a2_msgs[0].body, "hello before mailbox reboot");
+
+    let b1_msgs = bob1.store().get_messages(dm_ab, None, 20).unwrap();
+    assert_eq!(b1_msgs.len(), 1);
+    assert_eq!(b1_msgs[0].body, "hello before mailbox reboot");
+
+    let b2_msgs = bob2.store().get_messages(dm_ab, None, 20).unwrap();
+    assert_eq!(b2_msgs.len(), 1);
+    assert_eq!(b2_msgs[0].body, "hello before mailbox reboot");
+
+    // Alice1 syncs receipts and sees Delivered!
+    alice1.sync_once().await.unwrap();
+    let a1_msgs = alice1.store().get_messages(dm_ab, None, 20).unwrap();
+    assert_eq!(a1_msgs[0].id, msg1_id);
+    assert_eq!(a1_msgs[0].status, DeliveryStatus::Delivered);
+
+    // 2. Revoke bob2 on the server -> alice1 sends next message -> automatic 409 StaleDevices re-wrap -> bob1 receives!
+    srv.store.revoke_device(bob2.own_device_id().await).unwrap();
+    alice1
+        .send_text(dm_ab, "after bob2 revoked".into(), None)
+        .await
+        .unwrap();
+
+    bob1.sync_once().await.unwrap();
+    let b1_msgs2 = bob1.store().get_messages(dm_ab, None, 20).unwrap();
+    assert_eq!(b1_msgs2.len(), 2);
+    assert_eq!(b1_msgs2[1].body, "after bob2 revoked");
+
+    // 3. Verify live SO_PEERCRED Unix socket NDJSON IPC on bob1 and charlie!
+    let sock_path = work_dir.join("bob1.sock");
+    let (ipc_stop_tx, ipc_stop_rx) = oneshot::channel();
+    let bob1_for_ipc = Arc::clone(&bob1);
+    let sock_clone = sock_path.clone();
+    let ipc_task =
+        tokio::spawn(async move { serve_ipc_socket(&sock_clone, bob1_for_ipc, ipc_stop_rx).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let mut lines = BufReader::new(r).lines();
+
+    // Set contact email for charlie via IPC & list_conversations to verify email exposure!
+    let set_email_req = serde_json::to_string(&IpcRequest {
+        id: 1,
+        command: IpcCommand::SetContactEmail {
+            peer: p_charlie.clone(),
+            email: EmailAddress::parse("charlie@example.test").unwrap(),
+        },
+    })
+    .unwrap();
+    w.write_all(format!("{set_email_req}\n").as_bytes()).await.unwrap();
+    let resp1: IpcResponse = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(resp1.ok);
+
+    let list_req = serde_json::to_string(&IpcRequest {
+        id: 2,
+        command: IpcCommand::ListConversations,
+    })
+    .unwrap();
+    w.write_all(format!("{list_req}\n").as_bytes()).await.unwrap();
+    let resp2: IpcResponse = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(resp2.ok);
+    let Some(IpcResponseData::Conversations { conversations }) = resp2.data else {
+        panic!("expected Conversations data");
+    };
+    let charlie_view = conversations.iter().find(|c| c.conversation_id == dm_bc).unwrap();
+    assert_eq!(
+        charlie_view.email.as_ref().map(|e| e.as_str()),
+        Some("charlie@example.test")
+    );
+
+    // Subscribe to live IPC events on bob1, remove alice, and prove bob <-> charlie is isolated & live!
+    let sub_req = serde_json::to_string(&IpcRequest {
+        id: 3,
+        command: IpcCommand::Subscribe,
+    })
+    .unwrap();
+    w.write_all(format!("{sub_req}\n").as_bytes()).await.unwrap();
+    let resp3: IpcResponse = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(resp3.ok);
+
+    bob1.remove_contact(&p_alice).await.unwrap();
+    charlie
+        .send_text(dm_bc, "charlie unaffected by alice removal".into(), None)
+        .await
+        .unwrap();
+    bob1.sync_once().await.unwrap();
+
+    // Confirm bob1's IPC subscriber received MessageReceived for charlie!
+    let mut saw_charlie = false;
+    for _ in 0..10 {
+        if let Ok(Ok(Some(line))) =
+            tokio::time::timeout(Duration::from_millis(400), lines.next_line()).await
+        {
+            if let Ok(IpcEvent::MessageReceived {
+                conversation_id,
+                message,
+            }) = serde_json::from_str(&line)
+                && conversation_id == dm_bc
+                && message.body == "charlie unaffected by alice removal"
+            {
+                saw_charlie = true;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(saw_charlie, "expected live IPC MessageReceived event for charlie");
+
+    let _ = ipc_stop_tx.send(());
+    let _ = ipc_task.await;
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn crash_between_ratchet_commit_and_network_send_recovers_cleanly() {
+    let srv = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-e2e-crash-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let alice_dir = work_dir.join("alice");
+    let bob_dir = work_dir.join("bob");
+
+    let alice = DaemonEngine::enroll_with_uri(
+        daemon_cfg(&alice_dir),
+        ProfileName::parse("alice").unwrap(),
+        &srv.enroll_uri("alice"),
+    )
+    .await
+    .unwrap();
+    let bob = DaemonEngine::enroll_with_uri(
+        daemon_cfg(&bob_dir),
+        ProfileName::parse("bob").unwrap(),
+        &srv.enroll_uri("bob"),
+    )
+    .await
+    .unwrap();
+
+    let p_alice = ProfileName::parse("alice").unwrap();
+    let p_bob = ProfileName::parse("bob").unwrap();
+    alice.pin_trusted_device(&p_bob, bob.own_roster_entry().await).unwrap();
+    bob.pin_trusted_device(&p_alice, alice.own_roster_entry().await).unwrap();
+    alice.approve_contact(&p_bob).await.unwrap();
+    bob.approve_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+    bob.sync_once().await.unwrap();
+
+    let dm = alice.store().list_conversation_views().unwrap()[0].conversation_id;
+
+    // 1. Alice atomically commits ratchet + outbox to SQLite WITHOUT sending over network,
+    //    then SIMULATES A HARD CRASH by dropping the entire DaemonEngine instance!
+    let msg_id = alice
+        .queue_text(dm, "survived crash before HTTP POST".into(), None)
+        .await
+        .unwrap();
+    drop(alice);
+
+    // 2. Restart a brand-new DaemonEngine from the exact same SQLite + keystore!
+    let alice_restarted = DaemonEngine::open(daemon_cfg(&alice_dir)).await.unwrap();
+    alice_restarted.sync_once().await.unwrap();
+
+    // Also send a second message after restart to prove the ratchet stayed 100% in sync!
+    alice_restarted
+        .send_text(dm, "second message after restart".into(), None)
+        .await
+        .unwrap();
+
+    bob.sync_once().await.unwrap();
+    let bob_msgs = bob.store().get_messages(dm, None, 20).unwrap();
+    assert_eq!(bob_msgs.len(), 2);
+    assert_eq!(bob_msgs[0].id, msg_id);
+    assert_eq!(bob_msgs[0].body, "survived crash before HTTP POST");
+    assert_eq!(bob_msgs[1].body, "second message after restart");
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn rogue_server_device_injection_and_malformed_envelope_quarantine() {
+    let srv = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-e2e-rogue-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let alice = enroll_daemon(&srv, &work_dir, "alice", "alice").await;
+    let bob = enroll_daemon(&srv, &work_dir, "bob", "bob").await;
+
+    let p_alice = ProfileName::parse("alice").unwrap();
+    let p_bob = ProfileName::parse("bob").unwrap();
+    alice.pin_trusted_device(&p_bob, bob.own_roster_entry().await).unwrap();
+    bob.pin_trusted_device(&p_alice, alice.own_roster_entry().await).unwrap();
+    alice.approve_contact(&p_bob).await.unwrap();
+    bob.approve_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+    bob.sync_once().await.unwrap();
+
+    // 1. Rogue server enrolls an UNENDORSED fake device claiming profile = "bob"!
+    let rogue_bob = enroll_daemon(&srv, &work_dir, "rogue_bob", "bob").await;
+    let rogue_id = rogue_bob.own_device_id().await;
+
+    // Alice subscribes to her own events and syncs Bob's devices from the compromised server.
+    let mut ev_rx = alice.subscribe_events();
+    let verified_bundles = alice.sync_profile_devices(&p_bob).await.unwrap();
+
+    // Alice MUST trust ONLY bob's real pinned device and MUST NOT trust rogue_bob!
+    assert_eq!(verified_bundles.len(), 1);
+    assert!(verified_bundles.contains_key(&bob.own_device_id().await));
+    assert!(!verified_bundles.contains_key(&rogue_id));
+
+    // Confirm a DeviceAlert was recorded & broadcast for rogue_bob!
+    let alerts = alice
+        .store()
+        .list_device_alerts(alice.mailbox_id())
+        .unwrap();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].device_id, rogue_id);
+    assert_eq!(alerts[0].reason, "unverified_new_device");
+
+    let ev = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev, IpcEvent::DeviceAlert { device_id, .. } if device_id == rogue_id));
+
+    // 2. Malformed/tampered envelope delivered to Bob is rejected ONCE and quarantined (never loops!).
+    let dm = alice.store().list_conversation_views().unwrap()[0].conversation_id;
+    let dm_epoch = alice.store().get_conversation(dm).unwrap().unwrap().epoch;
+    let bad_mid = MessageId::new_v4();
+    let garbage = b"not-valid-aead-ciphertext";
+    let bad_req = SendMessageRequest {
+        id: bad_mid,
+        suite_id: SuiteId::HybridPqxdhDoubleRatchetV1,
+        conversation_id: dm,
+        epoch: dm_epoch,
+        kind: MessageKind::Text,
+        permit: None,
+        encrypted_body: oc_crypto::encoding::b64std_encode(garbage),
+        body_hash: oc_crypto::sha256_digest_hex(garbage),
+        wrapped_keys: vec![WrappedKeyEntry {
+            target_device: bob.own_device_id().await,
+            self_sync: false,
+            ratchet_header: RatchetHeader {
+                dh_pub: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                prev_chain_len: 0,
+                msg_num: 0,
+            },
+            pqxdh_init: None,
+            ciphertext: oc_crypto::encoding::b64std_encode(b"corrupt-wrap"),
+        }],
+    };
+    srv.store
+        .accept_message(
+            &oc_server::AuthenticatedDevice {
+                device_id: alice.own_device_id().await,
+                profile: p_alice,
+            },
+            &bad_req,
+        )
+        .unwrap();
+
+    // First sync: Bob rejects & quarantines bad_mid cleanly!
+    bob.sync_once().await.unwrap();
+    assert!(
+        bob.store()
+            .is_quarantined(bob.mailbox_id(), alice.own_device_id().await, bad_mid)
+            .unwrap()
+    );
+    // Server has purged bad_mid (marked rejected -> terminal state) so subsequent syncs see 0 items!
+    assert_eq!(
+        srv.store
+            .is_message_purged(alice.own_device_id().await, bad_mid)
+            .unwrap(),
+        Some(true)
+    );
+
+    // Genuine next message from Alice STILL arrives cleanly on Bob!
+    alice
+        .send_text(dm, "valid message after quarantine".into(), None)
+        .await
+        .unwrap();
+    bob.sync_once().await.unwrap();
+    let bob_msgs = bob.store().get_messages(dm, None, 20).unwrap();
+    assert_eq!(bob_msgs.len(), 1);
+    assert_eq!(bob_msgs[0].body, "valid message after quarantine");
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

@@ -1,0 +1,1159 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use oc_crypto::RatchetSession;
+use oc_proto::{
+    Address, ConversationId, ConversationKind, ConversationSummaryWire, ConversationView,
+    DeliveryStatus, DeviceId, EmailAddress, EpochId, GroupRoster, MailboxId, MessageId, MessageKind,
+    MessageView, ProfileName, RosterDeviceEntry, SendMessageRequest, Sha256Hex,
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+#[derive(Debug, Clone)]
+pub struct AccountRow {
+    pub mailbox_id: MailboxId,
+    pub profile: ProfileName,
+    pub device_id: DeviceId,
+    pub mailbox_url: String,
+    pub server_cert_pin: Sha256Hex,
+    pub own_email: Option<EmailAddress>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalConversation {
+    pub mailbox_id: MailboxId,
+    pub conversation_id: ConversationId,
+    pub kind: ConversationKind,
+    pub title: String,
+    pub members: Vec<ProfileName>,
+    pub peer: Option<ProfileName>,
+    pub epoch: EpochId,
+    pub active: bool,
+    pub unread_count: u64,
+    pub group_roster: Option<GroupRoster>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutboxRow {
+    pub id: MessageId,
+    pub mailbox_id: MailboxId,
+    pub conversation_id: ConversationId,
+    pub epoch: EpochId,
+    pub kind: MessageKind,
+    pub plaintext_body: String,
+    pub reply_to: Option<MessageId>,
+    pub send_request: SendMessageRequest,
+    pub status: DeliveryStatus,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrustedRosterRecord {
+    pub roster_seq: u64,
+    pub active_devices: BTreeMap<DeviceId, RosterDeviceEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceAlertRow {
+    pub profile: ProfileName,
+    pub device_id: DeviceId,
+    pub ik_sign_pub: String,
+    pub ik_dh_pub: String,
+    pub fingerprint: Sha256Hex,
+    pub reason: String,
+}
+
+/// Local SQLite WAL store owned by `ocd`, namespaced by `mailbox_id`.
+///
+/// Guarantees single-transaction atomicity between Double Ratchet state transitions and
+/// `outbox` / `messages` mutations so process crashes can never desync ratchet state.
+pub struct LocalStore {
+    db_path: PathBuf,
+}
+
+impl LocalStore {
+    pub fn open(db_path: impl Into<PathBuf>) -> anyhow::Result<Self> {
+        let store = Self {
+            db_path: db_path.into(),
+        };
+        store.initialize()?;
+        Ok(store)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    fn connect(&self) -> anyhow::Result<Connection> {
+        let conn = Connection::open(&self.db_path)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        Ok(conn)
+    }
+
+    fn initialize(&self) -> anyhow::Result<()> {
+        if let Some(parent) = self.db_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = self.connect()?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS accounts (
+                mailbox_id TEXT PRIMARY KEY,
+                profile TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                mailbox_url TEXT NOT NULL,
+                server_cert_pin TEXT NOT NULL,
+                own_email TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS trusted_rosters (
+                mailbox_id TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                roster_seq INTEGER NOT NULL DEFAULT 0,
+                active_devices_json TEXT NOT NULL,
+                PRIMARY KEY(mailbox_id, profile)
+            );
+
+            CREATE TABLE IF NOT EXISTS device_alerts (
+                mailbox_id TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                ik_sign_pub TEXT NOT NULL,
+                ik_dh_pub TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                PRIMARY KEY(mailbox_id, profile, device_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS contact_emails (
+                mailbox_id TEXT NOT NULL,
+                peer TEXT NOT NULL,
+                email TEXT NOT NULL,
+                PRIMARY KEY(mailbox_id, peer)
+            );
+
+            CREATE TABLE IF NOT EXISTS conversations (
+                mailbox_id TEXT NOT NULL,
+                conversation_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                members_json TEXT NOT NULL,
+                peer TEXT,
+                epoch TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                group_roster_json TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                mailbox_id TEXT NOT NULL,
+                remote_device TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                epoch TEXT NOT NULL,
+                session_json TEXT NOT NULL,
+                PRIMARY KEY(mailbox_id, remote_device, conversation_id, epoch)
+            );
+
+            CREATE TABLE IF NOT EXISTS outbox (
+                id TEXT PRIMARY KEY,
+                mailbox_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                epoch TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                plaintext_body TEXT NOT NULL,
+                reply_to TEXT,
+                send_request_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                mailbox_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                id TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                outgoing INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                body TEXT NOT NULL,
+                status TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                reply_to TEXT,
+                UNIQUE(mailbox_id, conversation_id, id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_conv_seq
+                ON messages(conversation_id, seq);
+
+            CREATE TABLE IF NOT EXISTS quarantined (
+                mailbox_id TEXT NOT NULL,
+                sender_device TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                PRIMARY KEY(mailbox_id, sender_device, message_id)
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_account(&self, acct: &AccountRow) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO accounts(mailbox_id, profile, device_id, mailbox_url, server_cert_pin, own_email)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(mailbox_id) DO UPDATE SET
+               profile = excluded.profile,
+               device_id = excluded.device_id,
+               mailbox_url = excluded.mailbox_url,
+               server_cert_pin = excluded.server_cert_pin,
+               own_email = COALESCE(excluded.own_email, accounts.own_email)",
+            params![
+                acct.mailbox_id.as_str(),
+                acct.profile.as_str(),
+                acct.device_id.to_string(),
+                &acct.mailbox_url,
+                acct.server_cert_pin.as_str(),
+                acct.own_email.as_ref().map(|e| e.as_str())
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_account(&self, mailbox_id: &MailboxId) -> anyhow::Result<Option<AccountRow>> {
+        let conn = self.connect()?;
+        let row: Option<(String, String, String, String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT mailbox_id, profile, device_id, mailbox_url, server_cert_pin, own_email
+                 FROM accounts WHERE mailbox_id = ?1",
+                params![mailbox_id.as_str()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        row.map(|(mid, prof, dev, url, pin, email)| {
+            Ok(AccountRow {
+                mailbox_id: MailboxId::parse(mid)?,
+                profile: ProfileName::parse(prof)?,
+                device_id: dev.parse()?,
+                mailbox_url: url,
+                server_cert_pin: Sha256Hex::parse(&pin)?,
+                own_email: email.map(|e| EmailAddress::parse(&e)).transpose()?,
+            })
+        })
+        .transpose()
+    }
+
+    pub fn get_trusted_roster(
+        &self,
+        mailbox_id: &MailboxId,
+        profile: &ProfileName,
+    ) -> anyhow::Result<TrustedRosterRecord> {
+        let conn = self.connect()?;
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT roster_seq, active_devices_json FROM trusted_rosters
+                 WHERE mailbox_id = ?1 AND profile = ?2",
+                params![mailbox_id.as_str(), profile.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((seq, json)) => {
+                let entries: Vec<RosterDeviceEntry> = serde_json::from_str(&json)?;
+                let mut map = BTreeMap::new();
+                for e in entries {
+                    map.insert(e.device_id, e);
+                }
+                Ok(TrustedRosterRecord {
+                    roster_seq: seq as u64,
+                    active_devices: map,
+                })
+            }
+            None => Ok(TrustedRosterRecord {
+                roster_seq: 0,
+                active_devices: BTreeMap::new(),
+            }),
+        }
+    }
+
+    pub fn save_trusted_roster(
+        &self,
+        mailbox_id: &MailboxId,
+        profile: &ProfileName,
+        roster_seq: u64,
+        active_devices: &BTreeMap<DeviceId, RosterDeviceEntry>,
+    ) -> anyhow::Result<()> {
+        let entries: Vec<&RosterDeviceEntry> = active_devices.values().collect();
+        let json = serde_json::to_string(&entries)?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO trusted_rosters(mailbox_id, profile, roster_seq, active_devices_json)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(mailbox_id, profile) DO UPDATE SET
+               roster_seq = excluded.roster_seq,
+               active_devices_json = excluded.active_devices_json",
+            params![mailbox_id.as_str(), profile.as_str(), roster_seq as i64, json],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn pin_trusted_device(
+        &self,
+        mailbox_id: &MailboxId,
+        profile: &ProfileName,
+        entry: RosterDeviceEntry,
+    ) -> anyhow::Result<()> {
+        let mut rec = self.get_trusted_roster(mailbox_id, profile)?;
+        let dev_id = entry.device_id;
+        rec.active_devices.insert(dev_id, entry);
+        self.save_trusted_roster(mailbox_id, profile, rec.roster_seq, &rec.active_devices)?;
+        // Clear any pending alert for this device.
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM device_alerts WHERE mailbox_id = ?1 AND profile = ?2 AND device_id = ?3",
+            params![mailbox_id.as_str(), profile.as_str(), dev_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_device_alert(
+        &self,
+        mailbox_id: &MailboxId,
+        alert: &DeviceAlertRow,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO device_alerts(mailbox_id, profile, device_id, ik_sign_pub, ik_dh_pub, fingerprint, reason)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(mailbox_id, profile, device_id) DO UPDATE SET
+               ik_sign_pub = excluded.ik_sign_pub,
+               ik_dh_pub = excluded.ik_dh_pub,
+               fingerprint = excluded.fingerprint,
+               reason = excluded.reason",
+            params![
+                mailbox_id.as_str(),
+                alert.profile.as_str(),
+                alert.device_id.to_string(),
+                &alert.ik_sign_pub,
+                &alert.ik_dh_pub,
+                alert.fingerprint.as_str(),
+                &alert.reason
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_device_alerts(
+        &self,
+        mailbox_id: &MailboxId,
+    ) -> anyhow::Result<Vec<DeviceAlertRow>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT profile, device_id, ik_sign_pub, ik_dh_pub, fingerprint, reason
+             FROM device_alerts WHERE mailbox_id = ?1 ORDER BY profile, device_id",
+        )?;
+        let rows = stmt.query_map(params![mailbox_id.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (p, d, sign, dh, fp, reason) = row?;
+            out.push(DeviceAlertRow {
+                profile: ProfileName::parse(p)?,
+                device_id: d.parse()?,
+                ik_sign_pub: sign,
+                ik_dh_pub: dh,
+                fingerprint: Sha256Hex::parse(&fp)?,
+                reason,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn set_contact_email(
+        &self,
+        mailbox_id: &MailboxId,
+        peer: &ProfileName,
+        email: &EmailAddress,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO contact_emails(mailbox_id, peer, email) VALUES(?1, ?2, ?3)
+             ON CONFLICT(mailbox_id, peer) DO UPDATE SET email = excluded.email",
+            params![mailbox_id.as_str(), peer.as_str(), email.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_contact_email(
+        &self,
+        mailbox_id: &MailboxId,
+        peer: &ProfileName,
+    ) -> anyhow::Result<Option<EmailAddress>> {
+        let conn = self.connect()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT email FROM contact_emails WHERE mailbox_id = ?1 AND peer = ?2",
+                params![mailbox_id.as_str(), peer.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| EmailAddress::parse(&s)).transpose().map_err(Into::into)
+    }
+
+    /// Synchronizes server-reported active conversations into the local `conversations` table,
+    /// deactivating conversations that are no longer active on the server.
+    pub fn sync_conversations(
+        &self,
+        mailbox_id: &MailboxId,
+        own_profile: &ProfileName,
+        server_convs: &[ConversationSummaryWire],
+    ) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let active_ids: Vec<String> = server_convs
+            .iter()
+            .map(|c| c.conversation_id.to_string())
+            .collect();
+
+        // Mark conversations not in the active list as inactive.
+        let existing: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT conversation_id FROM conversations WHERE mailbox_id = ?1 AND active = 1",
+            )?;
+            let rows = stmt.query_map(params![mailbox_id.as_str()], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for cid in existing {
+            if !active_ids.contains(&cid) {
+                tx.execute(
+                    "UPDATE conversations SET active = 0 WHERE conversation_id = ?1",
+                    params![cid],
+                )?;
+            }
+        }
+
+        for conv in server_convs {
+            let (kind_str, title, members, peer_str, group_json) = match conv.kind {
+                ConversationKind::Dm => {
+                    let peer = conv
+                        .peer
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("DM summary missing peer"))?;
+                    let members = vec![own_profile.clone(), peer.clone()];
+                    (
+                        "dm",
+                        peer.as_str().to_owned(),
+                        members,
+                        Some(peer.as_str().to_owned()),
+                        None,
+                    )
+                }
+                ConversationKind::Group => {
+                    let roster = conv
+                        .group_roster
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("group summary missing group_roster"))?;
+                    (
+                        "group",
+                        roster.name.clone(),
+                        roster.members.clone(),
+                        None,
+                        Some(serde_json::to_string(roster)?),
+                    )
+                }
+            };
+            let members_json = serde_json::to_string(&members)?;
+            tx.execute(
+                "INSERT INTO conversations(
+                    mailbox_id, conversation_id, kind, title, members_json, peer, epoch, active, group_roster_json
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)
+                 ON CONFLICT(conversation_id) DO UPDATE SET
+                    title = excluded.title,
+                    members_json = excluded.members_json,
+                    peer = excluded.peer,
+                    epoch = excluded.epoch,
+                    active = 1,
+                    group_roster_json = excluded.group_roster_json",
+                params![
+                    mailbox_id.as_str(),
+                    conv.conversation_id.to_string(),
+                    kind_str,
+                    title,
+                    members_json,
+                    peer_str,
+                    conv.epoch.to_string(),
+                    group_json
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_conversation(
+        &self,
+        conversation_id: ConversationId,
+    ) -> anyhow::Result<Option<LocalConversation>> {
+        let conn = self.connect()?;
+        let row: Option<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            i64,
+            i64,
+            Option<String>,
+        )> = conn
+            .query_row(
+                "SELECT mailbox_id, conversation_id, kind, title, members_json, peer, epoch,
+                        active, unread_count, group_roster_json
+                 FROM conversations WHERE conversation_id = ?1",
+                params![conversation_id.to_string()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        row.map(parse_local_conversation).transpose()
+    }
+
+    pub fn list_conversation_views(&self) -> anyhow::Result<Vec<ConversationView>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT c.mailbox_id, c.conversation_id, c.kind, c.title, c.members_json, c.peer,
+                    c.epoch, c.active, c.unread_count, c.group_roster_json,
+                    (SELECT m.body FROM messages m WHERE m.conversation_id = c.conversation_id ORDER BY m.seq DESC LIMIT 1),
+                    (SELECT m.timestamp_ms FROM messages m WHERE m.conversation_id = c.conversation_id ORDER BY m.seq DESC LIMIT 1)
+             FROM conversations c
+             ORDER BY COALESCE((SELECT m.timestamp_ms FROM messages m WHERE m.conversation_id = c.conversation_id ORDER BY m.seq DESC LIMIT 1), 0) DESC, c.title ASC",
+        )?;
+
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                (
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                ),
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<i64>>(11)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (raw_conv, preview, last_ts) = row?;
+            let conv = parse_local_conversation(raw_conv)?;
+            let email = match &conv.peer {
+                Some(p) => self.get_contact_email(&conv.mailbox_id, p)?,
+                None => None,
+            };
+            let verified = match &conv.peer {
+                Some(p) => !self
+                    .get_trusted_roster(&conv.mailbox_id, p)?
+                    .active_devices
+                    .is_empty(),
+                None => true,
+            };
+            out.push(ConversationView {
+                mailbox_id: conv.mailbox_id,
+                conversation_id: conv.conversation_id,
+                kind: conv.kind,
+                title: conv.title,
+                members: conv.members.into_iter().map(Address::local).collect(),
+                email,
+                active: conv.active,
+                verified,
+                unread_count: conv.unread_count,
+                last_message_preview: preview,
+                last_event_at_ms: last_ts,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn total_unread(&self) -> anyhow::Result<u64> {
+        let conn = self.connect()?;
+        let sum: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(unread_count), 0) FROM conversations WHERE active = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(sum.max(0) as u64)
+    }
+
+    pub fn mark_read(&self, conversation_id: ConversationId) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE conversations SET unread_count = 0 WHERE conversation_id = ?1",
+            params![conversation_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_session(
+        &self,
+        mailbox_id: &MailboxId,
+        remote_device: DeviceId,
+        conversation_id: ConversationId,
+        epoch: EpochId,
+    ) -> anyhow::Result<Option<RatchetSession>> {
+        let conn = self.connect()?;
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT session_json FROM sessions
+                 WHERE mailbox_id = ?1 AND remote_device = ?2 AND conversation_id = ?3 AND epoch = ?4",
+                params![
+                    mailbox_id.as_str(),
+                    remote_device.to_string(),
+                    conversation_id.to_string(),
+                    epoch.to_string()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.map(|s| serde_json::from_str(&s)).transpose().map_err(Into::into)
+    }
+
+    /// **Atomic crash-safe send commit**: saves all updated pairwise `RatchetSession`s,
+    /// inserts the ready-to-send `SendMessageRequest` into `outbox`, and appends the outgoing
+    /// message to `messages` inside ONE SQLite `BEGIN IMMEDIATE ... COMMIT` transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_queued_send(
+        &self,
+        mailbox_id: &MailboxId,
+        conversation_id: ConversationId,
+        epoch: EpochId,
+        sender_profile: &ProfileName,
+        plaintext_body: &str,
+        reply_to: Option<MessageId>,
+        send_req: &SendMessageRequest,
+        updated_sessions: &[(DeviceId, RatchetSession)],
+        timestamp_ms: i64,
+    ) -> anyhow::Result<()> {
+        let req_json = serde_json::to_string(send_req)?;
+        let kind_str = kind_to_str(send_req.kind);
+        let reply_str = reply_to.map(|r| r.to_string());
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        for (remote_dev, sess) in updated_sessions {
+            let sess_json = serde_json::to_string(sess)?;
+            tx.execute(
+                "INSERT INTO sessions(mailbox_id, remote_device, conversation_id, epoch, session_json)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(mailbox_id, remote_device, conversation_id, epoch) DO UPDATE SET
+                   session_json = excluded.session_json",
+                params![
+                    mailbox_id.as_str(),
+                    remote_dev.to_string(),
+                    conversation_id.to_string(),
+                    epoch.to_string(),
+                    sess_json
+                ],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO outbox(
+                id, mailbox_id, conversation_id, epoch, kind, plaintext_body, reply_to,
+                send_request_json, status, created_at_ms
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9)",
+            params![
+                send_req.id.to_string(),
+                mailbox_id.as_str(),
+                conversation_id.to_string(),
+                epoch.to_string(),
+                kind_str,
+                plaintext_body,
+                reply_str,
+                req_json,
+                timestamp_ms
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT OR IGNORE INTO messages(
+                mailbox_id, conversation_id, id, sender, outgoing, kind, body, status, timestamp_ms, reply_to
+             ) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?6, 'queued', ?7, ?8)",
+            params![
+                mailbox_id.as_str(),
+                conversation_id.to_string(),
+                send_req.id.to_string(),
+                sender_profile.as_str(),
+                kind_str,
+                plaintext_body,
+                timestamp_ms,
+                reply_str
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically removes revoked devices' sessions, updates sessions for remaining targets,
+    /// and replaces `outbox.send_request_json` after a `409 StaleDevices` response.
+    pub fn commit_rewrapped_outbox(
+        &self,
+        mailbox_id: &MailboxId,
+        conversation_id: ConversationId,
+        epoch: EpochId,
+        revoked_devices: &[DeviceId],
+        updated_sessions: &[(DeviceId, RatchetSession)],
+        new_send_req: &SendMessageRequest,
+    ) -> anyhow::Result<()> {
+        let req_json = serde_json::to_string(new_send_req)?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        for dev in revoked_devices {
+            tx.execute(
+                "DELETE FROM sessions WHERE mailbox_id = ?1 AND remote_device = ?2",
+                params![mailbox_id.as_str(), dev.to_string()],
+            )?;
+        }
+        for (remote_dev, sess) in updated_sessions {
+            let sess_json = serde_json::to_string(sess)?;
+            tx.execute(
+                "INSERT INTO sessions(mailbox_id, remote_device, conversation_id, epoch, session_json)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(mailbox_id, remote_device, conversation_id, epoch) DO UPDATE SET
+                   session_json = excluded.session_json",
+                params![
+                    mailbox_id.as_str(),
+                    remote_dev.to_string(),
+                    conversation_id.to_string(),
+                    epoch.to_string(),
+                    sess_json
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE outbox SET send_request_json = ?1 WHERE id = ?2",
+            params![req_json, new_send_req.id.to_string()],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_outbox_by_status(
+        &self,
+        mailbox_id: &MailboxId,
+        status: DeliveryStatus,
+    ) -> anyhow::Result<Vec<OutboxRow>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, mailbox_id, conversation_id, epoch, kind, plaintext_body, reply_to,
+                    send_request_json, status, created_at_ms
+             FROM outbox WHERE mailbox_id = ?1 AND status = ?2
+             ORDER BY created_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![mailbox_id.as_str(), status_to_str(status)], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, mid, cid, ep, kind, body, reply, req_json, st, ts) = row?;
+            out.push(OutboxRow {
+                id: id.parse()?,
+                mailbox_id: MailboxId::parse(mid)?,
+                conversation_id: cid.parse()?,
+                epoch: ep.parse()?,
+                kind: str_to_kind(&kind)?,
+                plaintext_body: body,
+                reply_to: reply.map(|s| s.parse()).transpose()?,
+                send_request: serde_json::from_str(&req_json)?,
+                status: str_to_status(&st)?,
+                created_at_ms: ts,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn update_outbox_status(
+        &self,
+        message_id: MessageId,
+        status: DeliveryStatus,
+    ) -> anyhow::Result<Option<ConversationId>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let conv_str: Option<String> = tx
+            .query_row(
+                "SELECT conversation_id FROM outbox WHERE id = ?1",
+                params![message_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let st = status_to_str(status);
+        tx.execute(
+            "UPDATE outbox SET status = ?1 WHERE id = ?2",
+            params![st, message_id.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE messages SET status = ?1 WHERE id = ?2 AND outgoing = 1",
+            params![st, message_id.to_string()],
+        )?;
+        tx.commit()?;
+        conv_str.map(|s| s.parse().map_err(Into::into)).transpose()
+    }
+
+    /// **Atomic crash-safe receive commit**: persists the updated `RatchetSession` and inserts
+    /// the decrypted message (incrementing `unread_count` if incoming) inside ONE transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_decrypted_message(
+        &self,
+        mailbox_id: &MailboxId,
+        remote_device: DeviceId,
+        conversation_id: ConversationId,
+        epoch: EpochId,
+        updated_session: &RatchetSession,
+        message_id: MessageId,
+        sender: &Address,
+        outgoing_self_sync: bool,
+        kind: MessageKind,
+        body: &str,
+        timestamp_ms: i64,
+        reply_to: Option<MessageId>,
+    ) -> anyhow::Result<Option<MessageView>> {
+        let sess_json = serde_json::to_string(updated_session)?;
+        let kind_str = kind_to_str(kind);
+        let status = if outgoing_self_sync {
+            DeliveryStatus::Sent
+        } else {
+            DeliveryStatus::Delivered
+        };
+        let status_str = status_to_str(status);
+        let reply_str = reply_to.map(|r| r.to_string());
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        tx.execute(
+            "INSERT INTO sessions(mailbox_id, remote_device, conversation_id, epoch, session_json)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(mailbox_id, remote_device, conversation_id, epoch) DO UPDATE SET
+               session_json = excluded.session_json",
+            params![
+                mailbox_id.as_str(),
+                remote_device.to_string(),
+                conversation_id.to_string(),
+                epoch.to_string(),
+                sess_json
+            ],
+        )?;
+
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO messages(
+                mailbox_id, conversation_id, id, sender, outgoing, kind, body, status, timestamp_ms, reply_to
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                mailbox_id.as_str(),
+                conversation_id.to_string(),
+                message_id.to_string(),
+                sender.to_string(),
+                i64::from(outgoing_self_sync),
+                kind_str,
+                body,
+                status_str,
+                timestamp_ms,
+                reply_str
+            ],
+        )?;
+
+        let view = if inserted == 1 {
+            let seq = tx.last_insert_rowid();
+            if !outgoing_self_sync {
+                tx.execute(
+                    "UPDATE conversations SET unread_count = unread_count + 1
+                     WHERE conversation_id = ?1",
+                    params![conversation_id.to_string()],
+                )?;
+            }
+            Some(MessageView {
+                seq,
+                id: message_id,
+                conversation_id,
+                sender: sender.clone(),
+                outgoing: outgoing_self_sync,
+                kind,
+                body: body.to_owned(),
+                status,
+                timestamp_ms,
+                reply_to,
+            })
+        } else {
+            None
+        };
+
+        tx.commit()?;
+        Ok(view)
+    }
+
+    pub fn get_messages(
+        &self,
+        conversation_id: ConversationId,
+        before_seq: Option<i64>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<MessageView>> {
+        let limit = i64::from(limit.clamp(1, 200));
+        let conn = self.connect()?;
+        let mut stmt = if before_seq.is_some() {
+            conn.prepare(
+                "SELECT seq, id, conversation_id, sender, outgoing, kind, body, status, timestamp_ms, reply_to
+                 FROM messages
+                 WHERE conversation_id = ?1 AND seq < ?2
+                 ORDER BY seq DESC LIMIT ?3",
+            )?
+        } else {
+            conn.prepare(
+                "SELECT seq, id, conversation_id, sender, outgoing, kind, body, status, timestamp_ms, reply_to
+                 FROM messages
+                 WHERE conversation_id = ?1
+                 ORDER BY seq DESC LIMIT ?2",
+            )?
+        };
+
+        let mut rows_vec = Vec::new();
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ))
+        };
+
+        if let Some(before) = before_seq {
+            for r in stmt.query_map(params![conversation_id.to_string(), before, limit], map_row)? {
+                rows_vec.push(r?);
+            }
+        } else {
+            for r in stmt.query_map(params![conversation_id.to_string(), limit], map_row)? {
+                rows_vec.push(r?);
+            }
+        }
+
+        // Return in chronological order (oldest -> newest).
+        rows_vec.reverse();
+        let mut out = Vec::with_capacity(rows_vec.len());
+        for (seq, id, cid, sender, outgoing, kind, body, status, ts, reply) in rows_vec {
+            out.push(MessageView {
+                seq,
+                id: id.parse()?,
+                conversation_id: cid.parse()?,
+                sender: Address::parse(&sender)?,
+                outgoing: outgoing != 0,
+                kind: str_to_kind(&kind)?,
+                body,
+                status: str_to_status(&status)?,
+                timestamp_ms: ts,
+                reply_to: reply.map(|s| s.parse()).transpose()?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn is_quarantined(
+        &self,
+        mailbox_id: &MailboxId,
+        sender_device: DeviceId,
+        message_id: MessageId,
+    ) -> anyhow::Result<bool> {
+        let conn = self.connect()?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM quarantined
+                 WHERE mailbox_id = ?1 AND sender_device = ?2 AND message_id = ?3",
+                params![
+                    mailbox_id.as_str(),
+                    sender_device.to_string(),
+                    message_id.to_string()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn mark_quarantined(
+        &self,
+        mailbox_id: &MailboxId,
+        sender_device: DeviceId,
+        message_id: MessageId,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO quarantined(mailbox_id, sender_device, message_id, reason)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![
+                mailbox_id.as_str(),
+                sender_device.to_string(),
+                message_id.to_string(),
+                reason
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn parse_local_conversation(
+    row: (
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        i64,
+        i64,
+        Option<String>,
+    ),
+) -> anyhow::Result<LocalConversation> {
+    let (mid, cid, kind, title, members_json, peer, epoch, active, unread, group_json) = row;
+    Ok(LocalConversation {
+        mailbox_id: MailboxId::parse(mid)?,
+        conversation_id: cid.parse()?,
+        kind: match kind.as_str() {
+            "dm" => ConversationKind::Dm,
+            "group" => ConversationKind::Group,
+            other => anyhow::bail!("unknown conversation kind '{other}'"),
+        },
+        title,
+        members: serde_json::from_str(&members_json)?,
+        peer: peer.map(ProfileName::parse).transpose()?,
+        epoch: epoch.parse()?,
+        active: active != 0,
+        unread_count: unread.max(0) as u64,
+        group_roster: group_json
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?,
+    })
+}
+
+fn kind_to_str(k: MessageKind) -> &'static str {
+    match k {
+        MessageKind::Text => "text",
+        MessageKind::File => "file",
+        MessageKind::Voice => "voice",
+    }
+}
+
+fn str_to_kind(s: &str) -> anyhow::Result<MessageKind> {
+    match s {
+        "text" => Ok(MessageKind::Text),
+        "file" => Ok(MessageKind::File),
+        "voice" => Ok(MessageKind::Voice),
+        other => anyhow::bail!("unknown message kind '{other}'"),
+    }
+}
+
+fn status_to_str(s: DeliveryStatus) -> &'static str {
+    match s {
+        DeliveryStatus::Queued => "queued",
+        DeliveryStatus::Sent => "sent",
+        DeliveryStatus::Delivered => "delivered",
+        DeliveryStatus::Rejected => "rejected",
+        DeliveryStatus::Cancelled => "cancelled",
+        DeliveryStatus::Expired => "expired",
+    }
+}
+
+fn str_to_status(s: &str) -> anyhow::Result<DeliveryStatus> {
+    match s {
+        "queued" => Ok(DeliveryStatus::Queued),
+        "sent" => Ok(DeliveryStatus::Sent),
+        "delivered" => Ok(DeliveryStatus::Delivered),
+        "rejected" => Ok(DeliveryStatus::Rejected),
+        "cancelled" => Ok(DeliveryStatus::Cancelled),
+        "expired" => Ok(DeliveryStatus::Expired),
+        other => anyhow::bail!("unknown delivery status '{other}'"),
+    }
+}
+
+pub fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_millis() as i64
+}
