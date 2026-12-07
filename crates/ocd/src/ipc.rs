@@ -2,21 +2,21 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
-use oc_proto::{
-    IPC_MAX_LINE_BYTES, IpcCommand, IpcRequest, IpcResponse, IpcResponseData,
-};
+use oc_proto::{IPC_MAX_LINE_BYTES, IpcCommand, IpcRequest, IpcResponse, IpcResponseData};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::engine::DaemonEngine;
 
+const IPC_QUEUE_CAPACITY: usize = 256;
+
 fn current_process_uid() -> anyhow::Result<u32> {
     Ok(std::fs::metadata("/proc/self")?.uid())
 }
 
 /// Runs the local same-user Unix domain socket IPC server (`0600`, `SO_PEERCRED` UID verified,
-/// 1 MiB NDJSON line cap) until `shutdown_rx` resolves.
+/// 1 MiB NDJSON line cap, bounded per-client queue) until `shutdown_rx` resolves.
 pub async fn serve_ipc_socket(
     socket_path: &Path,
     engine: Arc<DaemonEngine>,
@@ -24,9 +24,16 @@ pub async fn serve_ipc_socket(
 ) -> anyhow::Result<()> {
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
     if socket_path.exists() {
+        // Probe whether another live ocd owns this socket before unlinking it!
+        if UnixStream::connect(socket_path).await.is_ok() {
+            anyhow::bail!(
+                "another ocd instance is already listening on {}",
+                socket_path.display()
+            );
+        }
         let _ = std::fs::remove_file(socket_path);
     }
 
@@ -74,9 +81,8 @@ pub async fn serve_ipc_socket(
 
 async fn handle_connection(stream: UnixStream, engine: Arc<DaemonEngine>) {
     let (read_half, mut write_half) = stream.into_split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = mpsc::channel::<String>(IPC_QUEUE_CAPACITY);
 
-    // Single writer task guarantees NDJSON lines never interleave.
     let writer = tokio::spawn(async move {
         while let Some(mut line) = rx.recv().await {
             line.push('\n');
@@ -102,7 +108,7 @@ async fn handle_connection(stream: UnixStream, engine: Arc<DaemonEngine>) {
                     error: Some("IPC line exceeds 1 MiB limit".into()),
                 };
                 if let Ok(line) = serde_json::to_string(&err) {
-                    let _ = tx.send(line);
+                    let _ = tx.try_send(line);
                 }
                 break;
             }
@@ -125,19 +131,18 @@ async fn handle_connection(stream: UnixStream, engine: Arc<DaemonEngine>) {
                     error: Some(format!("invalid JSON command: {err}")),
                 };
                 if let Ok(line) = serde_json::to_string(&resp) {
-                    let _ = tx.send(line);
+                    let _ = tx.send(line).await;
                 }
                 continue;
             }
         };
 
-        let req_id = req.id;
         let is_subscribe = matches!(req.command, IpcCommand::Subscribe);
         let resp = dispatch_command(&engine, req).await;
-        if let Ok(line) = serde_json::to_string(&resp) {
-            if tx.send(line).is_err() {
-                break;
-            }
+        if let Ok(line) = serde_json::to_string(&resp)
+            && tx.send(line).await.is_err()
+        {
+            break;
         }
 
         if is_subscribe && resp.ok && subscribed_handle.is_none() {
@@ -148,7 +153,7 @@ async fn handle_connection(stream: UnixStream, engine: Arc<DaemonEngine>) {
                     match ev_rx.recv().await {
                         Ok(ev) => {
                             if let Ok(line) = serde_json::to_string(&ev)
-                                && ev_tx.send(line).is_err()
+                                && ev_tx.try_send(line).is_err()
                             {
                                 break;
                             }
@@ -159,8 +164,6 @@ async fn handle_connection(stream: UnixStream, engine: Arc<DaemonEngine>) {
                 }
             }));
         }
-
-        let _ = req_id;
     }
 
     if let Some(h) = subscribed_handle {
@@ -191,7 +194,7 @@ async fn dispatch_command(engine: &Arc<DaemonEngine>, req: IpcRequest) -> IpcRes
             text,
             reply_to,
         } => engine
-            .send_text(conversation_id, text, reply_to)
+            .queue_text_and_notify(conversation_id, text, reply_to)
             .await
             .map(|mid| IpcResponseData::Queued { id: mid }),
         IpcCommand::MarkRead { conversation_id } => engine
@@ -230,6 +233,22 @@ async fn dispatch_command(engine: &Arc<DaemonEngine>, req: IpcRequest) -> IpcRes
                 fingerprint,
                 trusted,
             }),
+        IpcCommand::ListPeerDevices { peer } => engine
+            .list_peer_devices(&peer)
+            .await
+            .map(|(roster_seq, devices)| IpcResponseData::PeerDevices {
+                peer,
+                roster_seq,
+                devices,
+            }),
+        IpcCommand::PinDevice { peer, entry } => engine
+            .pin_trusted_device(&peer, entry)
+            .await
+            .map(|()| IpcResponseData::Ok),
+        IpcCommand::AuthorizeOwnDevice { entry } => engine
+            .publish_own_device_roster(vec![entry], vec![])
+            .await
+            .map(|()| IpcResponseData::Ok),
         IpcCommand::Subscribe => Ok(IpcResponseData::Ok),
     };
 

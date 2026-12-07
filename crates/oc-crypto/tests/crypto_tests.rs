@@ -554,3 +554,102 @@ fn tampered_first_message_does_not_burn_opk_and_spk_rotation_keeps_inflight_vali
     assert_eq!(frame.body, "arrived after SPK rotation");
     assert!(bob.one_time_prekeys.is_empty(), "OPK is now consumed after authentication");
 }
+
+#[test]
+fn staged_pqxdh_accept_incremental_opk_export_and_skipped_key_ttl() {
+    let alice = DeviceSecrets::generate(ProfileName::parse("alice").unwrap(), 1).unwrap();
+    let mut bob = DeviceSecrets::generate(ProfileName::parse("bob").unwrap(), 2).unwrap();
+
+    // Incremental OPK export only emits OPKs above uploaded_up_to_opk_id.
+    let (bundle1, wm1) = bob.prekey_bundle_new_opks(None);
+    assert_eq!(bundle1.one_time_prekeys.len(), 2);
+    assert_eq!(wm1, 2);
+    bob.uploaded_up_to_opk_id = wm1;
+
+    let (empty_bundle, wm_same) = bob.prekey_bundle_new_opks(None);
+    assert!(empty_bundle.one_time_prekeys.is_empty());
+    assert_eq!(wm_same, 2);
+
+    bob.replenish_opks(3).unwrap();
+    let (bundle2, wm2) = bob.prekey_bundle_new_opks(None);
+    assert_eq!(bundle2.one_time_prekeys.len(), 3);
+    assert_eq!(wm2, 5);
+    assert!(bundle2.one_time_prekeys.iter().all(|o| o.opk_id > 2));
+
+    // Staged PQXDH accept decrypts without mutating Bob's DeviceSecrets until caller commits!
+    let conv = ConversationId::new_v4();
+    let epoch = EpochId::new_v4();
+    let (mut alice_sess, init) = initiate_session(
+        &alice,
+        &bundle1,
+        &bob.ik_sign_pub_b64(),
+        conv,
+        epoch,
+    )
+    .unwrap();
+    let m0 = encrypt_one_to_one(
+        &alice,
+        &mut alice_sess,
+        bob.device_id,
+        false,
+        conv,
+        epoch,
+        "staged-0",
+        Some(init),
+    );
+    let _m1 = encrypt_one_to_one(
+        &alice,
+        &mut alice_sess,
+        bob.device_id,
+        false,
+        conv,
+        epoch,
+        "skipped-1",
+        None,
+    );
+    let m2 = encrypt_one_to_one(
+        &alice,
+        &mut alice_sess,
+        bob.device_id,
+        false,
+        conv,
+        epoch,
+        "after-skip-2",
+        None,
+    );
+
+    let opk_count_before = bob.one_time_prekeys.len();
+    let (mut bob_sess, frame0, consumed_opk) = accept_session_and_decrypt_staged(
+        &bob,
+        &m0,
+        &alice.ik_sign_pub_b64(),
+        &alice.ik_dh_pub_b64(),
+    )
+    .unwrap();
+    assert_eq!(frame0.body, "staged-0");
+    assert!(consumed_opk.is_some());
+    assert_eq!(
+        bob.one_time_prekeys.len(),
+        opk_count_before,
+        "staged accept must not mutate DeviceSecrets before commit"
+    );
+    assert!(bob.consume_opk(consumed_opk.unwrap()).is_ok());
+    assert_eq!(bob.one_time_prekeys.len(), opk_count_before - 1);
+
+    // Out-of-order m2 stores a skipped key for m1; pruning past MAX_SKIP_AGE_SECS removes it.
+    assert_eq!(
+        decrypt_inbox_envelope(&mut bob_sess, &m2, bob.device_id)
+            .unwrap()
+            .body,
+        "after-skip-2"
+    );
+    assert_eq!(bob_sess.skipped_key_count(), 1);
+    let future_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + MAX_SKIP_AGE_SECS
+        + 10;
+    assert_eq!(bob_sess.prune_skipped_keys(future_unix), 1);
+    assert_eq!(bob_sess.skipped_key_count(), 0);
+}

@@ -140,13 +140,13 @@ async fn five_daemon_e2e_self_sync_reboot_revocation_isolation_and_ipc() {
         .await
         .unwrap();
     alice2
-        .pin_trusted_device(&p_alice, alice1.own_roster_entry().await)
+        .pin_trusted_device_sync(&p_alice, alice1.own_roster_entry().await)
         .unwrap();
 
     bob1.publish_own_device_roster(vec![bob2.own_roster_entry().await], vec![])
         .await
         .unwrap();
-    bob2.pin_trusted_device(&p_bob, bob1.own_roster_entry().await)
+    bob2.pin_trusted_device_sync(&p_bob, bob1.own_roster_entry().await)
         .unwrap();
 
     charlie
@@ -157,19 +157,19 @@ async fn five_daemon_e2e_self_sync_reboot_revocation_isolation_and_ipc() {
     // Initial out-of-band Safety Fingerprint pinning of each peer's first device:
     // Note: alice1 ONLY pins bob1 (NOT bob2) — alice1 will verify bob2 automatically via bob1's signed DeviceRoster!
     alice1
-        .pin_trusted_device(&p_bob, bob1.own_roster_entry().await)
+        .pin_trusted_device_sync(&p_bob, bob1.own_roster_entry().await)
         .unwrap();
     alice2
-        .pin_trusted_device(&p_bob, bob1.own_roster_entry().await)
+        .pin_trusted_device_sync(&p_bob, bob1.own_roster_entry().await)
         .unwrap();
-    bob1.pin_trusted_device(&p_alice, alice1.own_roster_entry().await)
+    bob1.pin_trusted_device_sync(&p_alice, alice1.own_roster_entry().await)
         .unwrap();
-    bob2.pin_trusted_device(&p_alice, alice1.own_roster_entry().await)
+    bob2.pin_trusted_device_sync(&p_alice, alice1.own_roster_entry().await)
         .unwrap();
-    bob1.pin_trusted_device(&p_charlie, charlie.own_roster_entry().await)
+    bob1.pin_trusted_device_sync(&p_charlie, charlie.own_roster_entry().await)
         .unwrap();
     charlie
-        .pin_trusted_device(&p_bob, bob1.own_roster_entry().await)
+        .pin_trusted_device_sync(&p_bob, bob1.own_roster_entry().await)
         .unwrap();
 
     // Mutual approvals: alice <-> bob, and bob <-> charlie.
@@ -183,7 +183,7 @@ async fn five_daemon_e2e_self_sync_reboot_revocation_isolation_and_ipc() {
     }
 
     // Sync signed rosters so alice1 learns about bob2 cryptographically (and bob1/bob2 learn alice2).
-    alice1.sync_profile_devices(&p_bob).await.unwrap();
+    alice1.sync_profile_devices(&p_bob, false).await.unwrap();
     assert_eq!(
         alice1
             .store()
@@ -356,8 +356,8 @@ async fn crash_between_ratchet_commit_and_network_send_recovers_cleanly() {
 
     let p_alice = ProfileName::parse("alice").unwrap();
     let p_bob = ProfileName::parse("bob").unwrap();
-    alice.pin_trusted_device(&p_bob, bob.own_roster_entry().await).unwrap();
-    bob.pin_trusted_device(&p_alice, alice.own_roster_entry().await).unwrap();
+    alice.pin_trusted_device_sync(&p_bob, bob.own_roster_entry().await).unwrap();
+    bob.pin_trusted_device_sync(&p_alice, alice.own_roster_entry().await).unwrap();
     alice.approve_contact(&p_bob).await.unwrap();
     bob.approve_contact(&p_alice).await.unwrap();
     alice.sync_once().await.unwrap();
@@ -404,8 +404,8 @@ async fn rogue_server_device_injection_and_malformed_envelope_quarantine() {
 
     let p_alice = ProfileName::parse("alice").unwrap();
     let p_bob = ProfileName::parse("bob").unwrap();
-    alice.pin_trusted_device(&p_bob, bob.own_roster_entry().await).unwrap();
-    bob.pin_trusted_device(&p_alice, alice.own_roster_entry().await).unwrap();
+    alice.pin_trusted_device_sync(&p_bob, bob.own_roster_entry().await).unwrap();
+    bob.pin_trusted_device_sync(&p_alice, alice.own_roster_entry().await).unwrap();
     alice.approve_contact(&p_bob).await.unwrap();
     bob.approve_contact(&p_alice).await.unwrap();
     alice.sync_once().await.unwrap();
@@ -417,7 +417,7 @@ async fn rogue_server_device_injection_and_malformed_envelope_quarantine() {
 
     // Alice subscribes to her own events and syncs Bob's devices from the compromised server.
     let mut ev_rx = alice.subscribe_events();
-    let verified_bundles = alice.sync_profile_devices(&p_bob).await.unwrap();
+    let verified_bundles = alice.sync_profile_devices(&p_bob, false).await.unwrap();
 
     // Alice MUST trust ONLY bob's real pinned device and MUST NOT trust rogue_bob!
     assert_eq!(verified_bundles.len(), 1);
@@ -462,7 +462,7 @@ async fn rogue_server_device_injection_and_malformed_envelope_quarantine() {
                 msg_num: 0,
             },
             pqxdh_init: None,
-            ciphertext: oc_crypto::encoding::b64std_encode(b"corrupt-wrap"),
+            ciphertext: oc_crypto::encoding::b64std_encode(&[0x99u8; WRAPPED_KEY_CT_BYTES]),
         }],
     };
     srv.store
@@ -499,6 +499,199 @@ async fn rogue_server_device_injection_and_malformed_envelope_quarantine() {
     let bob_msgs = bob.store().get_messages(dm, None, 20).unwrap();
     assert_eq!(bob_msgs.len(), 1);
     assert_eq!(bob_msgs[0].body, "valid message after quarantine");
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn pre_1f_daemon_hardening_pqxdh_stale_prune_asymmetric_pin_race_groups_and_resume() {
+    let srv = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-e2e-hard-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let alice = enroll_daemon(&srv, &work_dir, "alice", "alice").await;
+    let bob1 = enroll_daemon(&srv, &work_dir, "bob1", "bob").await;
+    let bob2 = enroll_daemon(&srv, &work_dir, "bob2", "bob").await;
+    let charlie = enroll_daemon(&srv, &work_dir, "charlie", "charlie").await;
+
+    let p_alice = ProfileName::parse("alice").unwrap();
+    let p_bob = ProfileName::parse("bob").unwrap();
+    let p_charlie = ProfileName::parse("charlie").unwrap();
+
+    bob1.publish_own_device_roster(vec![bob2.own_roster_entry().await], vec![])
+        .await
+        .unwrap();
+    bob2.pin_trusted_device_sync(&p_bob, bob1.own_roster_entry().await)
+        .unwrap();
+
+    // 1. Asymmetric pinning + first-message PQXDH 409 StaleDevices surgical prune:
+    // Alice pins bob1 (learning bob2 via bob1's roster), while bob1 has NOT pinned Alice yet!
+    alice
+        .pin_trusted_device_sync(&p_bob, bob1.own_roster_entry().await)
+        .unwrap();
+    alice.approve_contact(&p_bob).await.unwrap();
+    bob1.approve_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+    bob1.sync_once().await.unwrap();
+    alice.sync_profile_devices(&p_bob, false).await.unwrap();
+
+    let dm_ab = alice.store().list_conversation_views().unwrap()[0].conversation_id;
+
+    // Alice queues a FIRST PQXDH message to [bob1, bob2] while bob2 gets revoked before HTTP POST!
+    let msg1_id = alice
+        .queue_text(dm_ab, "first PQXDH survives 409 prune & asymmetric pin".into(), None)
+        .await
+        .unwrap();
+    srv.store.revoke_device(bob2.own_device_id().await).unwrap();
+    // Flush outbox -> hits 409 StaleDevices, surgically strips bob2 WITHOUT losing bob1's pqxdh_init!
+    alice.flush_outbox().await.unwrap();
+
+    // Bob1 syncs BEFORE pinning Alice -> must hold envelope in pending_envelopes (NOT reject/quarantine!).
+    bob1.sync_once().await.unwrap();
+    assert!(bob1.store().get_messages(dm_ab, None, 20).unwrap().is_empty());
+    assert!(
+        !bob1
+            .store()
+            .is_quarantined(bob1.mailbox_id(), alice.own_device_id().await, msg1_id)
+            .unwrap()
+    );
+
+    // Bob1 now pins Alice -> held pending PQXDH envelope automatically decrypts and delivers!
+    bob1.pin_trusted_device(&p_alice, alice.own_roster_entry().await)
+        .await
+        .unwrap();
+    let bob1_msgs = bob1.store().get_messages(dm_ab, None, 20).unwrap();
+    assert_eq!(bob1_msgs.len(), 1);
+    assert_eq!(bob1_msgs[0].id, msg1_id);
+    assert_eq!(
+        bob1_msgs[0].body,
+        "first PQXDH survives 409 prune & asymmetric pin"
+    );
+
+    // 2. Duplicate envelope delivery (simulating crash before /ack) MUST NOT quarantine or break ratchet!
+    let dup_env = InboxEnvelope {
+        seq: 999,
+        sender_device: alice.own_device_id().await,
+        sender_address: Address::local(p_alice.clone()),
+        message_id: msg1_id,
+        suite_id: SuiteId::HybridPqxdhDoubleRatchetV1,
+        conversation_id: dm_ab,
+        epoch: bob1.store().get_conversation(dm_ab).unwrap().unwrap().epoch,
+        kind: MessageKind::Text,
+        permit: None,
+        encrypted_body: oc_crypto::encoding::b64std_encode(b"already-saved"),
+        body_hash: oc_crypto::sha256_digest_hex(b"already-saved"),
+        wrapped_key: WrappedKeyEntry {
+            target_device: bob1.own_device_id().await,
+            self_sync: false,
+            ratchet_header: RatchetHeader {
+                dh_pub: oc_crypto::encoding::b64url_encode(&[0x11u8; 32]),
+                prev_chain_len: 0,
+                msg_num: 0,
+            },
+            pqxdh_init: None,
+            ciphertext: oc_crypto::encoding::b64std_encode(&[0x22u8; WRAPPED_KEY_CT_BYTES]),
+        },
+    };
+    bob1.process_incoming_envelope(dup_env).await.unwrap();
+    assert!(
+        !bob1
+            .store()
+            .is_quarantined(bob1.mailbox_id(), alice.own_device_id().await, msg1_id)
+            .unwrap()
+    );
+    // Subsequent message from Alice still decrypts cleanly!
+    alice
+        .send_text(dm_ab, "after duplicate ack check".into(), None)
+        .await
+        .unwrap();
+    bob1.sync_once().await.unwrap();
+    assert_eq!(bob1.store().get_messages(dm_ab, None, 20).unwrap().len(), 2);
+
+    // 3. Simultaneous first-message race between Alice and Charlie (neither has a session yet!).
+    alice
+        .pin_trusted_device_sync(&p_charlie, charlie.own_roster_entry().await)
+        .unwrap();
+    charlie
+        .pin_trusted_device_sync(&p_alice, alice.own_roster_entry().await)
+        .unwrap();
+    alice.approve_contact(&p_charlie).await.unwrap();
+    charlie.approve_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+    charlie.sync_once().await.unwrap();
+
+    let dm_ac = alice
+        .store()
+        .list_conversation_views()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.title == "charlie")
+        .unwrap()
+        .conversation_id;
+
+    // Both initiate PQXDH independently before either receives the other's message!
+    alice
+        .send_text(dm_ac, "alice simultaneous hi".into(), None)
+        .await
+        .unwrap();
+    charlie
+        .send_text(dm_ac, "charlie simultaneous hi".into(), None)
+        .await
+        .unwrap();
+    alice.sync_once().await.unwrap();
+    charlie.sync_once().await.unwrap();
+
+    let a_ac_msgs = alice.store().get_messages(dm_ac, None, 20).unwrap();
+    let c_ac_msgs = charlie.store().get_messages(dm_ac, None, 20).unwrap();
+    assert_eq!(a_ac_msgs.len(), 2, "alice must see both simultaneous first messages");
+    assert_eq!(c_ac_msgs.len(), 2, "charlie must see both simultaneous first messages");
+
+    // 4. Group survives 2nd+ sync_conversations() without deactivating!
+    bob1.pin_trusted_device_sync(&p_charlie, charlie.own_roster_entry().await)
+        .unwrap();
+    charlie
+        .pin_trusted_device_sync(&p_bob, bob1.own_roster_entry().await)
+        .unwrap();
+    bob1.approve_contact(&p_charlie).await.unwrap();
+    charlie.approve_contact(&p_bob).await.unwrap();
+    let gid = alice
+        .create_group("CoreTeam".into(), vec![p_bob.clone(), p_charlie.clone()])
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        alice.sync_once().await.unwrap();
+        bob1.sync_once().await.unwrap();
+        charlie.sync_once().await.unwrap();
+    }
+    for d in [&alice, &bob1, &charlie] {
+        let grp = d.store().get_conversation(gid).unwrap().unwrap();
+        assert!(grp.active, "group must stay active across repeated syncs");
+    }
+
+    // 5. Drop-after-redemption recovery via DaemonEngine::resume_enrollment!
+    let resume_dir = work_dir.join("resume_dave");
+    let dave_uri = srv.enroll_uri("dave");
+    let p_dave = ProfileName::parse("dave").unwrap();
+    let dave_secrets = oc_crypto::DeviceSecrets::generate(p_dave.clone(), 4).unwrap();
+    let (dave_cert, dave_key) = ocd::generate_client_tls_cert(dave_secrets.device_id).unwrap();
+    let pending = ocd::PendingEnrollment {
+        mailbox_id: MailboxId::primary(),
+        profile: p_dave.clone(),
+        enroll_uri: dave_uri.to_uri_string(),
+        claim_id: ClaimId::new_v4(),
+        device_secrets: dave_secrets,
+        client_tls_cert_pem: dave_cert,
+        client_tls_key_pem: dave_key,
+    };
+    let ks = ocd::KeyStore::new(&resume_dir, KeyStoreMode::FileOnly);
+    ks.save_pending_enrollment(&pending).unwrap();
+
+    // First resume redeems the code on the server.
+    let dave_engine = DaemonEngine::resume_enrollment(daemon_cfg(&resume_dir))
+        .await
+        .unwrap();
+    assert_eq!(dave_engine.status_snapshot().await.unwrap().profile, p_dave);
+    assert!(ks.load_pending_enrollment(&MailboxId::primary()).unwrap().is_none());
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }

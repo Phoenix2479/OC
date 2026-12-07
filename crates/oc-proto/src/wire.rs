@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ProtoError;
@@ -25,6 +25,16 @@ pub struct PlaintextFrame {
     pub reply_to: Option<MessageId>,
 }
 
+/// Maximum number of message IDs accepted in a single `POST /v1/receipts` batch.
+pub const MAX_RECEIPT_BATCH: usize = 200;
+
+/// Exact byte length of an ML-KEM-768 ciphertext (FIPS 203).
+pub const ML_KEM_768_CT_BYTES: usize = 1088;
+
+/// Exact byte length of a `suite_id = 1` wrapped key ciphertext:
+/// `content_key (32B) || body_hash (32B) || Poly1305 tag (16B) = 80B`.
+pub const WRAPPED_KEY_CT_BYTES: usize = 80;
+
 impl PlaintextFrame {
     pub fn text(sent_at_ms: i64, body: String, reply_to: Option<MessageId>) -> Result<Self, ProtoError> {
         validate_chat_text(&body)?;
@@ -44,9 +54,7 @@ impl PlaintextFrame {
                 self.v
             )));
         }
-        if self.kind == MessageKind::Text {
-            validate_chat_text(&self.body)?;
-        }
+        validate_chat_text(&self.body)?;
         Ok(())
     }
 }
@@ -230,17 +238,42 @@ impl SendMessageRequest {
                     entry.target_device
                 )));
             }
+            check_b64url_len(&entry.ratchet_header.dh_pub, 32, "ratchet_header.dh_pub")?;
+            if let Some(ref init) = entry.pqxdh_init {
+                check_b64url_len(&init.sender_ik_sign_pub, 32, "pqxdh_init.sender_ik_sign_pub")?;
+                check_b64url_len(&init.sender_ik_dh_pub, 32, "pqxdh_init.sender_ik_dh_pub")?;
+                check_b64url_len(&init.sender_ek_dh_pub, 32, "pqxdh_init.sender_ek_dh_pub")?;
+                check_b64url_len(
+                    &init.pq_ciphertext,
+                    ML_KEM_768_CT_BYTES,
+                    "pqxdh_init.pq_ciphertext",
+                )?;
+            }
             let ct = STANDARD
                 .decode(&entry.ciphertext)
                 .map_err(|e| ProtoError::InvalidBase64(e.to_string()))?;
-            if ct.is_empty() {
-                return Err(ProtoError::InvalidEnvelope(
-                    "wrapped key ciphertext must not be empty".into(),
-                ));
+            if ct.len() != WRAPPED_KEY_CT_BYTES {
+                return Err(ProtoError::InvalidEnvelope(format!(
+                    "wrapped key ciphertext must decode to {WRAPPED_KEY_CT_BYTES} bytes, got {}",
+                    ct.len()
+                )));
             }
         }
         Ok(())
     }
+}
+
+fn check_b64url_len(val: &str, expected: usize, field: &str) -> Result<(), ProtoError> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(val)
+        .map_err(|e| ProtoError::InvalidBase64(format!("{field}: {e}")))?;
+    if raw.len() != expected {
+        return Err(ProtoError::InvalidEnvelope(format!(
+            "{field} must decode to {expected} bytes, got {}",
+            raw.len()
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

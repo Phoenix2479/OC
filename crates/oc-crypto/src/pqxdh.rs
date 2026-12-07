@@ -5,7 +5,7 @@ use oc_proto::{
 };
 use serde::Serialize;
 use sha2::Sha256;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::encoding::{b64url_decode, b64url_decode_fixed, b64url_encode, random_bytes};
 use crate::envelope::decrypt_inbox_envelope;
@@ -27,31 +27,29 @@ pub fn initiate_session(
 ) -> Result<(RatchetSession, PqxdhInitHeader), CryptoError> {
     let verified = verify_prekey_bundle(recipient_bundle, Some(trusted_recipient_ik_sign_pub))?;
 
-    let mut ek_secret = random_bytes::<32>()?;
+    let ek_secret = Zeroizing::new(random_bytes::<32>()?);
     let ek_pub = dh_public(&ek_secret);
 
-    let mut dh1 = dh_checked(&sender.ik_dh_secret, &verified.spk_dh_pub)?;
-    let mut dh2 = dh_checked(&ek_secret, &verified.ik_dh_pub)?;
-    let mut dh3 = dh_checked(&ek_secret, &verified.spk_dh_pub)?;
+    let dh1 = Zeroizing::new(dh_checked(&sender.ik_dh_secret, &verified.spk_dh_pub)?);
+    let dh2 = Zeroizing::new(dh_checked(&ek_secret, &verified.ik_dh_pub)?);
+    let dh3 = Zeroizing::new(dh_checked(&ek_secret, &verified.spk_dh_pub)?);
 
-    let (mut dh4, opk_id, pq_ct_bytes, mut pq_ss) = if let Some(ref opk) = verified.selected_opk {
-        let dh4 = dh_checked(&ek_secret, &opk.opk_dh_pub)?;
+    let (dh4, opk_id, pq_ct_bytes, pq_ss) = if let Some(ref opk) = verified.selected_opk {
+        let dh4 = Zeroizing::new(dh_checked(&ek_secret, &opk.opk_dh_pub)?);
         let (ct, ss) = opk.opk_pq_pub.encapsulate();
         let ss_arr: [u8; 32] = ss.into();
-        (Some(dh4), Some(opk.opk_id), ct.to_vec(), ss_arr)
+        (Some(dh4), Some(opk.opk_id), ct.to_vec(), Zeroizing::new(ss_arr))
     } else {
         let (ct, ss) = verified.spk_pq_pub.encapsulate();
         let ss_arr: [u8; 32] = ss.into();
-        (None, None, ct.to_vec(), ss_arr)
+        (None, None, ct.to_vec(), Zeroizing::new(ss_arr))
     };
 
-    ek_secret.zeroize();
-
-    let mut rk0 = derive_pqxdh_root_key(
+    let rk0 = Zeroizing::new(derive_pqxdh_root_key(
         &dh1,
         &dh2,
         &dh3,
-        dh4.as_ref(),
+        dh4.as_deref(),
         &pq_ss,
         sender.device_id,
         verified.device_id,
@@ -59,18 +57,9 @@ pub fn initiate_session(
         &recipient_bundle.ik_dh_pub,
         conversation_id,
         epoch,
-    );
+    ));
 
-    dh1.zeroize();
-    dh2.zeroize();
-    dh3.zeroize();
-    if let Some(ref mut d) = dh4 {
-        d.zeroize();
-    }
-    pq_ss.zeroize();
-
-    let session = RatchetSession::init_initiator(rk0, verified.spk_dh_pub)?;
-    rk0.zeroize();
+    let session = RatchetSession::init_initiator(*rk0, verified.spk_dh_pub)?;
 
     let header = PqxdhInitHeader {
         sender_ik_sign_pub: sender.ik_sign_pub_b64(),
@@ -113,17 +102,16 @@ pub fn accept_session(
     Ok(session)
 }
 
-/// Atomically accepts a PQXDH handshake AND decrypts/authenticates the first `InboxEnvelope`.
-///
-/// Transactional: if the envelope's `WrapperAAD`, `body_hash`, `BodyAAD`, or `PlaintextFrame`
-/// fails verification, `recipient`'s one-time prekey is NOT consumed (blocking OPK exhaustion
-/// attacks from a rogue mailbox server).
-pub fn accept_session_and_decrypt(
-    recipient: &mut DeviceSecrets,
+/// Staging variant of [`accept_session_and_decrypt`] that does NOT remove the consumed OPK
+/// from `recipient` yet. Callers persist the new `RatchetSession` + decrypted message to
+/// SQLite first, and only call `recipient.consume_opk(opk_id)` + `keystore.save()` afterwards
+/// so a crash before SQLite commit can never burn an OPK.
+pub fn accept_session_and_decrypt_staged(
+    recipient: &DeviceSecrets,
     envelope: &InboxEnvelope,
     trusted_sender_ik_sign_pub: &str,
     trusted_sender_ik_dh_pub: &str,
-) -> Result<(RatchetSession, PlaintextFrame), CryptoError> {
+) -> Result<(RatchetSession, PlaintextFrame, Option<u32>), CryptoError> {
     let init = envelope
         .wrapped_key
         .pqxdh_init
@@ -141,9 +129,29 @@ pub fn accept_session_and_decrypt(
     )?;
 
     let frame = decrypt_inbox_envelope(&mut session, envelope, recipient.device_id)?;
+    Ok((session, frame, init.opk_id))
+}
+
+/// Atomically accepts a PQXDH handshake AND decrypts/authenticates the first `InboxEnvelope`.
+///
+/// Transactional: if the envelope's `WrapperAAD`, `body_hash`, `BodyAAD`, or `PlaintextFrame`
+/// fails verification, `recipient`'s one-time prekey is NOT consumed (blocking OPK exhaustion
+/// attacks from a rogue mailbox server).
+pub fn accept_session_and_decrypt(
+    recipient: &mut DeviceSecrets,
+    envelope: &InboxEnvelope,
+    trusted_sender_ik_sign_pub: &str,
+    trusted_sender_ik_dh_pub: &str,
+) -> Result<(RatchetSession, PlaintextFrame), CryptoError> {
+    let (session, frame, consumed_opk) = accept_session_and_decrypt_staged(
+        recipient,
+        envelope,
+        trusted_sender_ik_sign_pub,
+        trusted_sender_ik_dh_pub,
+    )?;
 
     // Only remove the single-use OPK after full AEAD authentication has succeeded.
-    if let Some(opk_id) = init.opk_id {
+    if let Some(opk_id) = consumed_opk {
         recipient.consume_opk(opk_id)?;
     }
     Ok((session, frame))
@@ -175,28 +183,28 @@ fn derive_responder_session_readonly(
     let pq_ct = ml_kem_768::Ciphertext::try_from(pq_ct_raw.as_slice())
         .map_err(|_| CryptoError::InvalidCiphertext("invalid ML-KEM-768 ciphertext length".into()))?;
 
-    let mut dh1 = dh_checked(&spk.dh_secret, &sender_ik_dh_pub)?;
-    let mut dh2 = dh_checked(&recipient.ik_dh_secret, &sender_ek_dh_pub)?;
-    let mut dh3 = dh_checked(&spk.dh_secret, &sender_ek_dh_pub)?;
+    let dh1 = Zeroizing::new(dh_checked(&spk.dh_secret, &sender_ik_dh_pub)?);
+    let dh2 = Zeroizing::new(dh_checked(&recipient.ik_dh_secret, &sender_ek_dh_pub)?);
+    let dh3 = Zeroizing::new(dh_checked(&spk.dh_secret, &sender_ek_dh_pub)?);
 
-    let (mut dh4, mut pq_ss) = if let Some(opk_id) = init.opk_id {
+    let (dh4, pq_ss) = if let Some(opk_id) = init.opk_id {
         let opk = recipient
             .one_time_prekeys
             .get(&opk_id)
             .ok_or(CryptoError::UnknownOneTimePrekey(opk_id))?;
-        let dh4 = dh_checked(&opk.dh_secret, &sender_ek_dh_pub)?;
+        let dh4 = Zeroizing::new(dh_checked(&opk.dh_secret, &sender_ek_dh_pub)?);
         let ss: [u8; 32] = opk.pq_decapsulation_key().decapsulate(&pq_ct).into();
-        (Some(dh4), ss)
+        (Some(dh4), Zeroizing::new(ss))
     } else {
         let ss: [u8; 32] = spk.pq_decapsulation_key().decapsulate(&pq_ct).into();
-        (None, ss)
+        (None, Zeroizing::new(ss))
     };
 
-    let mut rk0 = derive_pqxdh_root_key(
+    let rk0 = Zeroizing::new(derive_pqxdh_root_key(
         &dh1,
         &dh2,
         &dh3,
-        dh4.as_ref(),
+        dh4.as_deref(),
         &pq_ss,
         sender_device_id,
         recipient.device_id,
@@ -204,19 +212,9 @@ fn derive_responder_session_readonly(
         &recipient.ik_dh_pub_b64(),
         conversation_id,
         epoch,
-    );
+    ));
 
-    dh1.zeroize();
-    dh2.zeroize();
-    dh3.zeroize();
-    if let Some(ref mut d) = dh4 {
-        d.zeroize();
-    }
-    pq_ss.zeroize();
-
-    let session = RatchetSession::init_responder(rk0, spk.dh_secret);
-    rk0.zeroize();
-    Ok(session)
+    Ok(RatchetSession::init_responder(*rk0, spk.dh_secret))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -15,7 +15,7 @@ pub use id::{
 };
 pub use ipc::{
     ConnectionState, ConversationView, IPC_MAX_LINE_BYTES, IpcCommand, IpcEvent, IpcRequest,
-    IpcResponse, IpcResponseData, MessageView, StatusSnapshot,
+    IpcResponse, IpcResponseData, MessageView, PeerDeviceStatus, StatusSnapshot,
 };
 pub use roster::{DeviceRoster, GroupRoster, OneTimePrekey, PrekeyBundle, RosterDeviceEntry};
 pub use validate::{
@@ -25,7 +25,8 @@ pub use validate::{
 pub use wire::{
     AcceptInviteRequest, AcceptInviteResponse, BodyAadContext, ContactsResponse,
     ConversationSummaryWire, DeviceBundlesResponse, EnrollClaimRequest, EnrollClaimResponse,
-    InboxEnvelope, InboxResponse, InviteRequest, PlaintextFrame, PqxdhInitHeader, RatchetHeader,
-    ReceiptItem, ReceiptsRequest, ReceiptsResponse, SendMessageRequest, SendMessageResponse,
-    ServerStreamEvent, StaleDevicesError, WrappedKeyEntry, WrapperAadContext,
+    InboxEnvelope, InboxResponse, InviteRequest, MAX_RECEIPT_BATCH, ML_KEM_768_CT_BYTES,
+    PlaintextFrame, PqxdhInitHeader, RatchetHeader, ReceiptItem, ReceiptsRequest, ReceiptsResponse,
+    SendMessageRequest, SendMessageResponse, ServerStreamEvent, StaleDevicesError,
+    WRAPPED_KEY_CT_BYTES, WrappedKeyEntry, WrapperAadContext,
 };

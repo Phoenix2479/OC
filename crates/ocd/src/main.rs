@@ -1,3 +1,5 @@
+use std::fs::OpenOptions;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -40,6 +42,28 @@ fn default_socket_path() -> PathBuf {
     default_state_dir().join("daemon.sock")
 }
 
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -52,6 +76,23 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let state_dir = cli.state.unwrap_or_else(default_state_dir);
     let socket_path = cli.socket.unwrap_or_else(default_socket_path);
+
+    // Single-instance advisory file lock (safe stdlib flock, prevents two ocd daemons racing on SQLite/OPKs).
+    std::fs::create_dir_all(&state_dir)?;
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
+    let lock_path = state_dir.join("ocd.lock");
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(&lock_path)?;
+    if lock_file.try_lock().is_err() {
+        anyhow::bail!(
+            "another ocd instance is already running for {}",
+            state_dir.display()
+        );
+    }
 
     let mut cfg = DaemonConfig::new(state_dir);
     if cli.file_keystore {
@@ -71,11 +112,12 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move { serve_ipc_socket(&sock_clone, ipc_engine, ipc_stop_rx).await });
 
     tracing::info!(socket = %socket_path.display(), "ocd running");
-    tokio::signal::ctrl_c().await?;
+    wait_for_shutdown_signal().await;
 
     let _ = ws_stop_tx.send(());
     let _ = ipc_stop_tx.send(());
     let _ = sync_handle.await;
     let _ = ipc_handle.await?;
+    drop(lock_file);
     Ok(())
 }

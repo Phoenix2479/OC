@@ -112,7 +112,7 @@ impl MailboxClient {
         Ok(stream)
     }
 
-    pub async fn put_prekey_bundle(&self, bundle: &PrekeyBundle) -> anyhow::Result<()> {
+    pub async fn put_prekey_bundle(&self, bundle: &PrekeyBundle) -> anyhow::Result<i64> {
         let resp = self
             .http
             .put(format!("{}/v1/keys/bundle", self.base_url))
@@ -120,8 +120,9 @@ impl MailboxClient {
             .json(bundle)
             .send()
             .await?;
-        ensure_ok(resp, "PUT /v1/keys/bundle").await?;
-        Ok(())
+        let resp = ensure_ok(resp, "PUT /v1/keys/bundle").await?;
+        let val: serde_json::Value = resp.json().await?;
+        Ok(val["remaining_opks"].as_i64().unwrap_or(0))
     }
 
     pub async fn put_device_roster(&self, roster: &DeviceRoster) -> anyhow::Result<()> {
@@ -139,10 +140,15 @@ impl MailboxClient {
     pub async fn fetch_profile_devices(
         &self,
         profile: &ProfileName,
+        pop_opk: bool,
     ) -> anyhow::Result<DeviceBundlesResponse> {
+        let pop = if pop_opk { 1 } else { 0 };
         let resp = self
             .http
-            .get(format!("{}/v1/keys/devices/{profile}", self.base_url))
+            .get(format!(
+                "{}/v1/keys/devices/{profile}?pop_opk={pop}",
+                self.base_url
+            ))
             .bearer_auth(&self.bearer_token)
             .send()
             .await?;

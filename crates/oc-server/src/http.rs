@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::json;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio_rustls::TlsAcceptor;
 use tower::Service;
 
@@ -32,6 +32,8 @@ use crate::hub::StreamHub;
 
 /// Maximum JSON request body size accepted by `oc-server` in Milestone 1 (2 MiB).
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum simultaneous TCP/TLS connections handled by `oc-server`.
+const MAX_CONCURRENT_CONNS: usize = 256;
 
 /// Verified client TLS certificate SHA-256 fingerprint extracted from the TLS 1.3 session.
 #[derive(Debug, Clone)]
@@ -74,7 +76,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 /// Binds a TCP listener using `socket2`, supporting optional Linux interface restriction
-/// (e.g., `--interface tailscale0`) with zero `unsafe` code.
+/// with zero `unsafe` code.
 pub fn bind_tcp_listener(addr: SocketAddr, interface: Option<&str>) -> anyhow::Result<TcpListener> {
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
@@ -95,7 +97,8 @@ pub fn bind_tcp_listener(addr: SocketAddr, interface: Option<&str>) -> anyhow::R
     Ok(TcpListener::from_std(std_listener)?)
 }
 
-/// Runs the TLS 1.3 + HTTP/1.1 + WebSocket server loop until `shutdown_rx` resolves.
+/// Runs the TLS 1.3 + HTTP/1.1 + WebSocket server loop with bounded concurrency and
+/// slowloris header timeouts until `shutdown_rx` resolves.
 pub async fn serve_tls(
     listener: TcpListener,
     tls_config: Arc<ServerConfig>,
@@ -103,6 +106,7 @@ pub async fn serve_tls(
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     let acceptor = TlsAcceptor::from(tls_config);
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
     loop {
         tokio::select! {
@@ -117,10 +121,16 @@ pub async fn serve_tls(
                         continue;
                     }
                 };
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    tracing::warn!("max concurrent connections reached; dropping incoming TCP");
+                    drop(tcp_stream);
+                    continue;
+                };
                 let acceptor = acceptor.clone();
                 let router = router.clone();
 
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let tls_stream = match tokio::time::timeout(
                         Duration::from_secs(12),
                         acceptor.accept(tcp_stream),
@@ -157,6 +167,8 @@ pub async fn serve_tls(
                     });
 
                     if let Err(err) = http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(15))
                         .serve_connection(io, service)
                         .with_upgrades()
                         .await
@@ -190,10 +202,10 @@ async fn authenticate(
     let auth_header = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| ServerError::Forbidden("missing Authorization header".into()))?;
+        .ok_or_else(|| ServerError::Forbidden("invalid or revoked device credentials".into()))?;
     let token = auth_header
         .strip_prefix("Bearer ")
-        .ok_or_else(|| ServerError::Forbidden("expected Bearer device credential".into()))?
+        .ok_or_else(|| ServerError::Forbidden("invalid or revoked device credentials".into()))?
         .to_owned();
 
     let cert_fp = extensions
@@ -231,10 +243,11 @@ async fn put_bundle(
 ) -> Result<impl IntoResponse, ServerError> {
     let auth = authenticate(&state, &headers, &extensions).await?;
     let store = Arc::clone(&state.store);
-    tokio::task::spawn_blocking(move || store.put_prekey_bundle(&auth, &bundle))
-        .await
-        .map_err(|e| ServerError::Storage(e.to_string()))??;
-    Ok(Json(json!({ "ok": true })))
+    let remaining_opks =
+        tokio::task::spawn_blocking(move || store.put_prekey_bundle(&auth, &bundle))
+            .await
+            .map_err(|e| ServerError::Storage(e.to_string()))??;
+    Ok(Json(json!({ "ok": true, "remaining_opks": remaining_opks })))
 }
 
 async fn put_roster(
@@ -247,9 +260,10 @@ async fn put_roster(
     let profile = roster.profile.clone();
     let roster_seq = roster.roster_seq;
     let store = Arc::clone(&state.store);
-    let notify_devices = tokio::task::spawn_blocking(move || store.put_device_roster(&auth, &roster))
-        .await
-        .map_err(|e| ServerError::Storage(e.to_string()))??;
+    let notify_devices =
+        tokio::task::spawn_blocking(move || store.put_device_roster(&auth, &roster))
+            .await
+            .map_err(|e| ServerError::Storage(e.to_string()))??;
 
     state.hub.notify_devices(
         &notify_devices,
@@ -261,18 +275,31 @@ async fn put_roster(
     Ok(Json(json!({ "ok": true })))
 }
 
+#[derive(Debug, Deserialize)]
+struct DevicesQuery {
+    #[serde(default = "default_pop_opk")]
+    pop_opk: u8,
+}
+
+fn default_pop_opk() -> u8 {
+    1
+}
+
 async fn get_profile_devices(
     State(state): State<AppState>,
     headers: HeaderMap,
     extensions: Extensions,
     Path(profile_raw): Path<String>,
+    Query(query): Query<DevicesQuery>,
 ) -> Result<impl IntoResponse, ServerError> {
     let auth = authenticate(&state, &headers, &extensions).await?;
     let target = ProfileName::parse(profile_raw)?;
+    let pop_opk = query.pop_opk != 0;
     let store = Arc::clone(&state.store);
-    let res = tokio::task::spawn_blocking(move || store.fetch_profile_devices(&auth, &target))
-        .await
-        .map_err(|e| ServerError::Storage(e.to_string()))??;
+    let res =
+        tokio::task::spawn_blocking(move || store.fetch_profile_devices(&auth, &target, pop_opk))
+            .await
+            .map_err(|e| ServerError::Storage(e.to_string()))??;
     Ok(Json(res))
 }
 
@@ -300,16 +327,23 @@ async fn approve_contact(
     let store = Arc::clone(&state.store);
     let auth_profile = auth.profile.clone();
     let peer_clone = peer.clone();
-    let (contacts, mutual_epoch, notify_devices) =
+    let (contacts, mutual_epoch, targets) =
         tokio::task::spawn_blocking(move || store.approve_contact(&auth_profile, &peer_clone))
             .await
             .map_err(|e| ServerError::Storage(e.to_string()))??;
 
     if let Some(epoch) = mutual_epoch {
         state.hub.notify_devices(
-            &notify_devices,
+            &targets.own_devices,
             ServerStreamEvent::ContactUpdated {
                 peer,
+                epoch: Some(epoch),
+            },
+        );
+        state.hub.notify_devices(
+            &targets.peer_devices,
+            ServerStreamEvent::ContactUpdated {
+                peer: auth.profile,
                 epoch: Some(epoch),
             },
         );
@@ -328,14 +362,21 @@ async fn remove_contact(
     let store = Arc::clone(&state.store);
     let auth_profile = auth.profile.clone();
     let peer_clone = peer.clone();
-    let (contacts, notify_devices) =
+    let (contacts, targets) =
         tokio::task::spawn_blocking(move || store.remove_contact(&auth_profile, &peer_clone))
             .await
             .map_err(|e| ServerError::Storage(e.to_string()))??;
 
     state.hub.notify_devices(
-        &notify_devices,
+        &targets.own_devices,
         ServerStreamEvent::ContactUpdated { peer, epoch: None },
+    );
+    state.hub.notify_devices(
+        &targets.peer_devices,
+        ServerStreamEvent::ContactUpdated {
+            peer: auth.profile,
+            epoch: None,
+        },
     );
     Ok(Json(contacts))
 }
@@ -365,15 +406,23 @@ async fn accept_invite(
 ) -> Result<impl IntoResponse, ServerError> {
     let auth = authenticate(&state, &headers, &extensions).await?;
     let store = Arc::clone(&state.store);
-    let (res, notify_devices) =
+    let own_profile = auth.profile.clone();
+    let (res, targets) =
         tokio::task::spawn_blocking(move || store.redeem_invite(&auth.profile, &req.token))
             .await
             .map_err(|e| ServerError::Storage(e.to_string()))??;
 
     state.hub.notify_devices(
-        &notify_devices,
+        &targets.own_devices,
         ServerStreamEvent::ContactUpdated {
             peer: res.peer.clone(),
+            epoch: Some(res.epoch),
+        },
+    );
+    state.hub.notify_devices(
+        &targets.peer_devices,
+        ServerStreamEvent::ContactUpdated {
+            peer: own_profile,
             epoch: Some(res.epoch),
         },
     );
@@ -400,11 +449,20 @@ async fn create_group_conversation(
     Json(roster): Json<GroupRoster>,
 ) -> Result<impl IntoResponse, ServerError> {
     let auth = authenticate(&state, &headers, &extensions).await?;
+    let actor = auth.profile.clone();
     let store = Arc::clone(&state.store);
-    let (summary, _notify_devices) =
-        tokio::task::spawn_blocking(move || store.upsert_group_roster(&auth, &roster))
+    let (summary, notify_devices) =
+        tokio::task::spawn_blocking(move || store.create_group_conversation(&auth, &roster))
             .await
             .map_err(|e| ServerError::Storage(e.to_string()))??;
+
+    state.hub.notify_devices(
+        &notify_devices,
+        ServerStreamEvent::ContactUpdated {
+            peer: actor,
+            epoch: Some(summary.epoch),
+        },
+    );
     Ok(Json(summary))
 }
 
@@ -424,11 +482,20 @@ async fn update_group_roster(
             "group_id in body must match URL path".into(),
         ));
     }
+    let actor = auth.profile.clone();
     let store = Arc::clone(&state.store);
-    let (summary, _notify_devices) =
-        tokio::task::spawn_blocking(move || store.upsert_group_roster(&auth, &roster))
+    let (summary, notify_devices) =
+        tokio::task::spawn_blocking(move || store.update_group_roster(&auth, &roster))
             .await
             .map_err(|e| ServerError::Storage(e.to_string()))??;
+
+    state.hub.notify_devices(
+        &notify_devices,
+        ServerStreamEvent::ContactUpdated {
+            peer: actor,
+            epoch: Some(summary.epoch),
+        },
+    );
     Ok(Json(summary))
 }
 
@@ -555,15 +622,22 @@ async fn ws_stream(
 ) -> Result<impl IntoResponse, ServerError> {
     let auth = authenticate(&state, &headers, &extensions).await?;
     let hub = Arc::clone(&state.hub);
-    Ok(ws.on_upgrade(move |socket| run_ws_connection(socket, auth.device_id, hub)))
+    let store = Arc::clone(&state.store);
+    Ok(ws.on_upgrade(move |socket| run_ws_connection(socket, auth.device_id, hub, store)))
 }
 
-async fn run_ws_connection(socket: WebSocket, device_id: DeviceId, hub: Arc<StreamHub>) {
-    let mut rx = hub.subscribe(device_id);
+async fn run_ws_connection(
+    socket: WebSocket,
+    device_id: DeviceId,
+    hub: Arc<StreamHub>,
+    store: Arc<MailboxStore>,
+) {
+    let (conn_id, mut rx) = hub.subscribe(device_id);
     let (mut sink, mut stream) = socket.split();
     let keepalive = Duration::from_secs(30);
     let mut ping_interval =
         tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
+    let mut awaiting_pong = false;
 
     loop {
         tokio::select! {
@@ -575,12 +649,31 @@ async fn run_ws_connection(socket: WebSocket, device_id: DeviceId, hub: Arc<Stre
                 }
             }
             _ = ping_interval.tick() => {
+                if awaiting_pong {
+                    tracing::debug!(%device_id, "WS peer missed pong; closing stale socket");
+                    break;
+                }
+                // Check live SQLite active status so out-of-process `revoke` disconnects promptly.
+                let s = Arc::clone(&store);
+                let active = tokio::task::spawn_blocking(move || s.is_device_active(device_id))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or(false);
+                if !active {
+                    let _ = sink.send(WsMessage::Close(None)).await;
+                    break;
+                }
+                awaiting_pong = true;
                 if sink.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
                     break;
                 }
             }
             incoming = stream.next() => {
                 match incoming {
+                    Some(Ok(WsMessage::Pong(_))) => {
+                        awaiting_pong = false;
+                    }
                     Some(Ok(WsMessage::Ping(payload))) => {
                         if sink.send(WsMessage::Pong(payload)).await.is_err() {
                             break;
@@ -592,4 +685,6 @@ async fn run_ws_connection(socket: WebSocket, device_id: DeviceId, hub: Arc<Stre
             }
         }
     }
+
+    hub.unsubscribe(device_id, conn_id);
 }

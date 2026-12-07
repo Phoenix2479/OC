@@ -1,6 +1,6 @@
 # OC Protocol & Cryptography Specification (v1 Draft)
 
-> **Status:** Draft specification. Phase 1A scaffolds the Rust workspace and shared types (`oc-proto`); `suite_id = 1` wire framing and cryptography will get one final verification pass before freezing at the start of Phase 1B.
+> **Status:** Implemented and verified across Phases 1A–1E and the Pre-1F hardening pass (`suite_id = 1` frozen for Milestone 1).
 
 This document defines the v1 identity/authorization model, cryptographic construction, first-time device enrollment flow, mailbox HTTP/WebSocket API, delivery/expiry semantics, and local daemon IPC contract for `OC`.
 
@@ -63,7 +63,7 @@ Every wire envelope carries an explicit `suite_id` so future reviewed ciphersuit
 Instead of inventing custom ratchet mechanics, `suite_id = 1` composes two standard, formally analyzed specifications:
 
 1. **Session Establishment — Signal PQXDH (exact spec):**
-   - Uses `X25519` (DH1–DH4) + `ML-KEM-768` (`PQ_ct`, `PQ_ss`) + `Ed25519` (`IK_sign` verifying `SPK_dh`, `SPK_pq`, `OPK_pq`) + `HKDF-SHA256` with canonical 32-byte `0xFF` domain padding and info `"OC_v1_PQXDH" || canonical(A1_id, B1_id, conversation_id, epoch)`.
+   - Uses `X25519` (DH1–DH4) + `ML-KEM-768` (`PQ_ct`, `PQ_ss`) + `Ed25519` (`IK_sign` verifying `SPK_dh`, `SPK_pq`, `OPK_pq`) + `HKDF-SHA256` with canonical 32-byte `0xFF` domain padding and info `"OC_v1_PQXDH" || canonical(A1_id, B1_id, A1_ik_dh, B1_ik_dh, conversation_id, epoch)`.
    - Produces initial `RK_0` offline even if `B1` is asleep.
 2. **Ongoing Pairwise Channel (`A1 <-> B1`) — Signal Double Ratchet (exact spec):**
    - Standard `X25519` DH ratchet + `HKDF-SHA256` symmetric chain/message-key ratchet + `ChaCha20-Poly1305` AEAD, with bounded skipped-message-key storage (`MAX_SKIP = 1000` per session, `MAX_SKIP_AGE = 7 days`).
@@ -89,7 +89,7 @@ Every message—whether a 1-on-1 DM (multi-device + self-sync) or a 5–50 membe
                          sender_device, message_id, epoch, kind, permit_or_empty)
      ```
    - Computes `body_hash = SHA-256(encrypted_body)`.
-   - Inner plaintext frame (validated strictly *after* decryption: UTF-8, allowed control chars `\n\t\r`, max 16 KiB text):
+   - Inner plaintext frame (validated strictly *after* decryption: UTF-8, allowed control chars `\n\t\r`, max 16,000 bytes text):
      ```json
      { "v": 1, "kind": "text", "sent_at_ms": 1796574000000, "body": "Hello from OC", "reply_to": null }
      ```
@@ -165,7 +165,7 @@ All routes except `/v1/health` and `/v1/enroll/claim` require **both** `Authoriz
 | `/v1/enroll/claim` | `POST` | Enrollment code | First-time device enrollment (idempotent via `claim_id` for 5 min) |
 | `/v1/keys/bundle` | `PUT` | Device | Upload/rotate signed `PrekeyBundle` and replenish one-time prekeys |
 | `/v1/roster` | `PUT` | Device | Publish a new signed `DeviceRoster` (`roster_seq + 1`) for own profile |
-| `/v1/keys/devices/{profile}` | `GET` | Device | Fetch latest signed `DeviceRoster` + active device `PrekeyBundle`s (pops 1 OPK/device) |
+| `/v1/keys/devices/{profile}` | `GET` | Device | Fetch latest signed `DeviceRoster` + active device `PrekeyBundle`s (`?pop_opk=1` default pops 1 OPK/device; `?pop_opk=0` for read-only roster sync) |
 | `/v1/contacts` | `GET` | Device | Return active mutual relationships `{ peer -> epoch }` and pending requests |
 | `/v1/contacts/{peer}/approve` | `POST` | Device | Approve a contact; when both approve, creates shared `epoch` UUID |
 | `/v1/contacts/{peer}/remove` | `POST` | Device | Delete both directions, pending invitations, & permits; cancels undelivered mail for that `epoch` |
@@ -240,7 +240,7 @@ Messages are **NDJSON** (one JSON object per line, max 1 MiB per line).
 
 ### Commands (Client → `ocd`)
 - `{"id": 1, "cmd": "status"}` → connection state (`connected`/`reconnecting`/`offline`), own profile, device ID, mailbox URL, unread totals
-- `{"id": 2, "cmd": "list_conversations"}` → DMs and groups (`mailbox_id`, `conversation_id`, `kind`, `members`, optional `email`, `state`, `unread_count`, `last_message_preview`, `last_event_at`)
+- `{"id": 2, "cmd": "list_conversations"}` → DMs and groups (`mailbox_id`, `conversation_id`, `kind`, `title`, `members`, optional `email`, `active`, `verified`, `unread_count`, `last_message_preview`, `last_event_at_ms`)
 - `{"id": 3, "cmd": "get_messages", "conversation_id": "...", "before_seq": null, "limit": 50}` → local decrypted timeline
 - `{"id": 4, "cmd": "send_text", "conversation_id": "...", "text": "hello"}` → atomic ratchet + outbox commit, dispatches via `ocd`
 - `{"id": 5, "cmd": "mark_read", "conversation_id": "..."}` → clears local unread count
@@ -248,8 +248,11 @@ Messages are **NDJSON** (one JSON object per line, max 1 MiB per line).
 - `{"id": 7, "cmd": "approve_contact", "peer": "bob"}` / `{"id": 8, "cmd": "remove_contact", "peer": "bob"}`
 - `{"id": 9, "cmd": "invite_email", "email": "bob@example.com"}` / `{"id": 10, "cmd": "accept_invite", "token": "..."}`
 - `{"id": 11, "cmd": "set_contact_email", "peer": "bob", "email": "bob@example.com"}`
-- `{"id": 12, "cmd": "verify_device", "peer": "bob", "device_id": "..."}` → inspect or explicitly trust a peer's device fingerprint
-- `{"id": 13, "cmd": "subscribe"}` → subscribes this client connection to live push events
+- `{"id": 12, "cmd": "verify_device", "peer": "bob", "device_id": "..."}` → inspect or explicitly trust a peer's device fingerprint (also drains any held pending envelopes from that device)
+- `{"id": 13, "cmd": "list_peer_devices", "peer": "bob"}` → list trusted & unverified devices + Safety Fingerprints for a peer
+- `{"id": 14, "cmd": "pin_device", "peer": "bob", "entry": {...}}` → pin a peer's verified `RosterDeviceEntry` live inside `ocd` and drain any held envelopes
+- `{"id": 15, "cmd": "authorize_own_device", "entry": {...}}` → sign and publish an updated `DeviceRoster` endorsing a new own device
+- `{"id": 16, "cmd": "subscribe"}` → subscribes this client connection to live push events
 
 ### Events (`ocd` → Subscribed Clients)
 - `{"event": "message_received", "conversation_id": "...", "message": {...}}`

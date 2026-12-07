@@ -10,9 +10,10 @@ pub mod tls;
 pub const DEFAULT_PORT: u16 = 8443;
 
 pub use db::{
-    AuthenticatedDevice, DEFAULT_PROFILE_QUOTA_BYTES, ENROLL_CODE_TTL_SECS,
-    ENROLL_RETRY_WINDOW_SECS, INVITE_COOLDOWN_SECS, INVITE_TTL_SECS, MESSAGE_TTL_SECS,
-    MailboxStore, MailJob, TOMBSTONE_RETENTION_SECS, now_unix,
+    AuthenticatedDevice, ContactNotifyTargets, DEFAULT_PROFILE_QUOTA_BYTES, ENROLL_CODE_TTL_SECS,
+    ENROLL_RETRY_WINDOW_SECS, INVITE_COOLDOWN_SECS, INVITE_TTL_SECS, MAX_OPKS_PER_UPLOAD,
+    MAX_UNCONSUMED_OPKS_PER_DEVICE, MESSAGE_TTL_SECS, MailJob, MailboxStore,
+    TOMBSTONE_RETENTION_SECS, now_unix,
 };
 pub use error::ServerError;
 pub use http::{AppState, bind_tcp_listener, build_router, serve_tls, spawn_expiry_worker};

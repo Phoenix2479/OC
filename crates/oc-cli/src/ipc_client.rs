@@ -68,6 +68,15 @@ impl IpcClient {
 pub struct LiveIpcSession {
     cmd_tx: mpsc::UnboundedSender<(IpcCommand, tokio::sync::oneshot::Sender<anyhow::Result<IpcResponseData>>)>,
     pub events_rx: mpsc::UnboundedReceiver<IpcEvent>,
+    writer_task: tokio::task::JoinHandle<()>,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LiveIpcSession {
+    fn drop(&mut self) {
+        self.writer_task.abort();
+        self.reader_task.abort();
+    }
 }
 
 impl LiveIpcSession {
@@ -95,7 +104,7 @@ impl LiveIpcSession {
         > = std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
 
         let pending_writer = std::sync::Arc::clone(&pending);
-        tokio::spawn(async move {
+        let writer_task = tokio::spawn(async move {
             let mut next_id = 1u64;
             while let Some((command, reply_tx)) = cmd_rx.recv().await {
                 let id = next_id;
@@ -103,17 +112,22 @@ impl LiveIpcSession {
                 pending_writer.lock().await.insert(id, reply_tx);
                 let req = IpcRequest { id, command };
                 let Ok(mut line) = serde_json::to_string(&req) else {
+                    pending_writer.lock().await.remove(&id);
                     continue;
                 };
                 line.push('\n');
-                if write_half.write_all(line.as_bytes()).await.is_err() {
+                if write_half.write_all(line.as_bytes()).await.is_err()
+                    || write_half.flush().await.is_err()
+                {
+                    pending_writer.lock().await.clear();
                     break;
                 }
             }
         });
+        let writer_abort = writer_task.abort_handle();
 
         let pending_reader = std::sync::Arc::clone(&pending);
-        tokio::spawn(async move {
+        let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::new(read_half);
             let mut line = String::new();
             loop {
@@ -142,9 +156,17 @@ impl LiveIpcSession {
                     let _ = events_tx.send(ev);
                 }
             }
+            // Fail all in-flight callers immediately if `ocd` disconnects or restarts.
+            pending_reader.lock().await.clear();
+            writer_abort.abort();
         });
 
-        let session = Self { cmd_tx, events_rx };
+        let session = Self {
+            cmd_tx,
+            events_rx,
+            writer_task,
+            reader_task,
+        };
         let _ = session.request(IpcCommand::Subscribe).await?;
         Ok(session)
     }

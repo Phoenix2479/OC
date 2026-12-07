@@ -5,13 +5,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use oc_crypto::encoding::random_bytes;
-use oc_crypto::{sha256_digest_hex, verify_prekey_bundle};
+use oc_crypto::identity::{decode_verifying_key, verify_ed25519};
+use oc_crypto::{sha256_digest_hex, validate_roster_entry_keys, verify_prekey_bundle};
 use oc_proto::{
     AcceptInviteResponse, Address, ContactsResponse, ConversationId, ConversationKind,
     ConversationSummaryWire, DeliveryStatus, DeviceBundlesResponse, DeviceId, DeviceRoster,
     EmailAddress, EnrollClaimRequest, EnrollClaimResponse, EpochId, GroupRoster, InboxEnvelope,
-    MessageId, MessageKind, OneTimePrekey, PermitId, PrekeyBundle, ProfileName, ReceiptItem,
-    SendMessageRequest, SendMessageResponse, Sha256Hex, StaleDevicesError, SuiteId,
+    MAX_RECEIPT_BATCH, MessageId, MessageKind, OneTimePrekey, PermitId, PrekeyBundle, ProfileName,
+    ReceiptItem, SendMessageRequest, SendMessageResponse, Sha256Hex, StaleDevicesError, SuiteId,
     WrappedKeyEntry,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -30,10 +31,13 @@ pub const INVITE_TTL_SECS: i64 = 24 * 60 * 60;
 pub const INVITE_COOLDOWN_SECS: i64 = 60;
 /// 30-day undelivered envelope retention TTL.
 pub const MESSAGE_TTL_SECS: i64 = 30 * 24 * 60 * 60;
-/// 7-day tombstone retention after expiry/purge so senders can still read terminal receipts.
+/// 7-day tombstone retention after purge/expiry so senders can still read terminal receipts.
 pub const TOMBSTONE_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 /// Default maximum pending unpurged payload bytes per profile (50 MiB).
 pub const DEFAULT_PROFILE_QUOTA_BYTES: i64 = 50 * 1024 * 1024;
+/// Maximum OPKs uploaded in one request and maximum unconsumed OPKs stored per device.
+pub const MAX_OPKS_PER_UPLOAD: usize = 100;
+pub const MAX_UNCONSUMED_OPKS_PER_DEVICE: i64 = 200;
 
 #[derive(Debug, Clone)]
 pub struct AuthenticatedDevice {
@@ -63,10 +67,19 @@ pub struct DeliveryUpdateEffect {
     pub new_receipt_status: Option<DeliveryStatus>,
 }
 
+/// Devices notified on both sides of a contact approval/removal/invite-acceptance,
+/// kept separate so each side receives the OTHER party's `peer` handle.
+#[derive(Debug, Clone)]
+pub struct ContactNotifyTargets {
+    pub own_devices: Vec<DeviceId>,
+    pub peer_devices: Vec<DeviceId>,
+}
+
 /// SQLite WAL-backed mailbox store.
 ///
-/// Opens short-lived connections per operation (backed by SQLite WAL + 5s busy timeout),
-/// strictly using read-only transactions for reads and `BEGIN IMMEDIATE` for short writes.
+/// Opens short-lived connections per operation (backed by SQLite WAL + `synchronous=NORMAL` +
+/// 5s busy timeout), strictly using `BEGIN DEFERRED` for multi-statement reads and
+/// `BEGIN IMMEDIATE` for short writes (never holding DB locks across external I/O).
 pub struct MailboxStore {
     db_path: PathBuf,
     profile_quota_bytes: i64,
@@ -95,6 +108,7 @@ impl MailboxStore {
         let conn = Connection::open(&self.db_path)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         Ok(conn)
     }
 
@@ -104,7 +118,6 @@ impl MailboxStore {
         }
         let conn = self.connect()?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS devices (
@@ -138,6 +151,7 @@ impl MailboxStore {
                 device_id TEXT NOT NULL REFERENCES devices(id),
                 opk_id INTEGER NOT NULL,
                 opk_json TEXT NOT NULL,
+                consumed INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(device_id, opk_id)
             );
 
@@ -186,6 +200,7 @@ impl MailboxStore {
                 created_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
                 purged INTEGER NOT NULL DEFAULT 0,
+                purged_at INTEGER,
                 UNIQUE(sender, id)
             );
             CREATE INDEX IF NOT EXISTS idx_messages_expires
@@ -225,10 +240,12 @@ impl MailboxStore {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 recipient_email TEXT NOT NULL,
                 sender_profile TEXT NOT NULL,
+                recipient_profile TEXT NOT NULL DEFAULT '',
                 subject TEXT NOT NULL,
                 body TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'pending',
                 attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT,
                 created_at INTEGER NOT NULL
             );
@@ -257,18 +274,33 @@ impl MailboxStore {
 
     /// Redeems a first-time enrollment code via `POST /v1/enroll/claim` with 5-minute
     /// idempotent retry support keyed by `(code_hash, claim_id, device_id)`.
+    ///
+    /// Cheaply checks `req.code` format & DB existence BEFORE running expensive Ed25519 /
+    /// ML-KEM prekey validation (prevents unauthenticated CPU DoS).
     pub fn claim_enroll_code(
         &self,
         req: &EnrollClaimRequest,
         server_cert_pem: &str,
     ) -> Result<EnrollClaimResponse, ServerError> {
+        if req.code.len() != 43
+            || !req
+                .code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(ServerError::Forbidden("invalid enrollment code".into()));
+        }
         if req.prekey_bundle.device_id != req.device_id {
             return Err(ServerError::BadRequest(
                 "prekey_bundle.device_id must match request device_id".into(),
             ));
         }
-        verify_prekey_bundle(&req.prekey_bundle, None)?;
-        let tls_cert_fp = cert_pem_fingerprint(&req.tls_cert_pem)?;
+        if req.prekey_bundle.one_time_prekeys.len() > MAX_OPKS_PER_UPLOAD {
+            return Err(ServerError::BadRequest(format!(
+                "at most {MAX_OPKS_PER_UPLOAD} one-time prekeys per upload"
+            )));
+        }
+
         let code_hash = sha256_digest_hex(req.code.as_bytes());
         let now = now_unix();
 
@@ -294,6 +326,8 @@ impl MailboxStore {
             ));
         }
 
+        // Only verify signatures & PEM AFTER confirming a valid enrollment code row exists!
+        let tls_cert_fp = cert_pem_fingerprint(&req.tls_cert_pem)?;
         let new_token = URL_SAFE_NO_PAD.encode(random_bytes::<32>()?);
         let new_token_hash = sha256_digest_hex(new_token.as_bytes());
 
@@ -302,6 +336,8 @@ impl MailboxStore {
                 if expires_at <= now {
                     return Err(ServerError::Forbidden("enrollment code expired".into()));
                 }
+                verify_prekey_bundle(&req.prekey_bundle, None)?;
+
                 let exists: Option<i64> = tx
                     .query_row(
                         "SELECT 1 FROM devices WHERE id = ?1",
@@ -338,8 +374,8 @@ impl MailboxStore {
                 )?;
             }
             (Some(prev_claim), Some(prev_device), Some(prev_at)) => {
-                // Drop-after-redemption recovery: same (code, claim_id, device_id) within 5 min
-                // rotates and returns a fresh token; any mismatch is rejected with 403.
+                // Drop-after-redemption recovery: same (code, claim_id, device_id, tls_cert_fp)
+                // within 5 min rotates ONLY token_hash; never substitutes tls_cert_fp or keys.
                 if prev_claim != req.claim_id.to_string()
                     || prev_device != req.device_id.to_string()
                     || now > prev_at + ENROLL_RETRY_WINDOW_SECS
@@ -348,19 +384,29 @@ impl MailboxStore {
                         "enrollment code already redeemed".into(),
                     ));
                 }
-                let updated = tx.execute(
-                    "UPDATE devices SET token_hash = ?1, tls_cert_fp = ?2
-                     WHERE id = ?3 AND active = 1",
-                    params![
-                        new_token_hash.as_str(),
-                        tls_cert_fp.as_str(),
-                        req.device_id.to_string()
-                    ],
-                )?;
-                if updated != 1 {
+                let existing_fp: Option<String> = tx
+                    .query_row(
+                        "SELECT tls_cert_fp FROM devices WHERE id = ?1 AND active = 1",
+                        params![req.device_id.to_string()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(existing_fp) = existing_fp else {
                     return Err(ServerError::Forbidden("enrolled device is inactive".into()));
+                };
+                if !bool::from(
+                    existing_fp
+                        .as_bytes()
+                        .ct_eq(tls_cert_fp.as_str().as_bytes()),
+                ) {
+                    return Err(ServerError::Forbidden(
+                        "enrollment retry certificate does not match original claim".into(),
+                    ));
                 }
-                store_bundle_in_tx(&tx, &req.prekey_bundle, now)?;
+                tx.execute(
+                    "UPDATE devices SET token_hash = ?1 WHERE id = ?2 AND active = 1",
+                    params![new_token_hash.as_str(), req.device_id.to_string()],
+                )?;
             }
             _ => {
                 return Err(ServerError::Forbidden("invalid enrollment state".into()));
@@ -378,6 +424,11 @@ impl MailboxStore {
 
     /// Direct host-side enrollment from a `PrekeyBundle` (for CLI `enroll` and scripted setups).
     pub fn enroll_device_direct(&self, bundle: &PrekeyBundle) -> Result<String, ServerError> {
+        if bundle.one_time_prekeys.len() > MAX_OPKS_PER_UPLOAD {
+            return Err(ServerError::BadRequest(format!(
+                "at most {MAX_OPKS_PER_UPLOAD} one-time prekeys per upload"
+            )));
+        }
         verify_prekey_bundle(bundle, None)?;
         let tls_pem = bundle.tls_cert_pem.as_deref().ok_or_else(|| {
             ServerError::BadRequest("prekey bundle must include tls_cert_pem for enrollment".into())
@@ -405,8 +456,8 @@ impl MailboxStore {
         Ok(token)
     }
 
-    /// Authenticates a device using BOTH its Bearer token hash and verified client TLS cert fingerprint.
-    /// Uses a read-only query (never takes a SQLite write lock).
+    /// Authenticates a device using BOTH its Bearer token hash and verified client TLS cert
+    /// fingerprint, returning a uniform 403 error string to avoid a token validity oracle.
     pub fn authenticate_device(
         &self,
         bearer_token: &str,
@@ -424,7 +475,7 @@ impl MailboxStore {
 
         let Some((id_str, profile_str, expected_fp)) = row else {
             return Err(ServerError::Forbidden(
-                "unrecognized or revoked device token".into(),
+                "invalid or revoked device credentials".into(),
             ));
         };
 
@@ -434,7 +485,7 @@ impl MailboxStore {
                 .ct_eq(presented_cert_fp.as_str().as_bytes()),
         ) {
             return Err(ServerError::Forbidden(
-                "client TLS certificate does not match enrolled device".into(),
+                "invalid or revoked device credentials".into(),
             ));
         }
 
@@ -445,9 +496,24 @@ impl MailboxStore {
         Ok(AuthenticatedDevice { device_id, profile })
     }
 
+    /// Lightweight read-only liveness check used by active WebSocket ping ticks to disconnect
+    /// devices that were revoked out-of-process (`oc-server revoke`).
+    pub fn is_device_active(&self, device_id: DeviceId) -> Result<bool, ServerError> {
+        let conn = self.connect()?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM devices WHERE id = ?1 AND active = 1",
+                params![device_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     /// Revokes a device, marks its pending deliveries as `revoked=1`, and purges any
     /// completed message payloads.
     pub fn revoke_device(&self, device_id: DeviceId) -> Result<(), ServerError> {
+        let now = now_unix();
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated = tx.execute(
@@ -458,13 +524,13 @@ impl MailboxStore {
             return Err(ServerError::NotFound("unknown or already-revoked device".into()));
         }
 
-        // Find messages with pending deliveries for this revoked device so we can run GC.
         let affected: Vec<(String, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT sender, id FROM deliveries
                  WHERE device = ?1 AND received = 0 AND rejected = 0 AND revoked = 0 AND expired = 0",
             )?;
-            let rows = stmt.query_map(params![device_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows =
+                stmt.query_map(params![device_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
@@ -475,32 +541,56 @@ impl MailboxStore {
         )?;
 
         for (sender, mid) in affected {
-            purge_message_if_terminal(&tx, &sender, &mid)?;
+            purge_message_if_terminal(&tx, &sender, &mid, now)?;
         }
 
         tx.commit()?;
         Ok(())
     }
 
+    /// Updates a device's signed `PrekeyBundle` and appends any newly uploaded OPKs (capped at
+    /// `MAX_OPKS_PER_UPLOAD` per request and `MAX_UNCONSUMED_OPKS_PER_DEVICE` total), returning
+    /// the remaining unconsumed OPK count so `ocd` knows when to replenish.
     pub fn put_prekey_bundle(
         &self,
         auth: &AuthenticatedDevice,
         bundle: &PrekeyBundle,
-    ) -> Result<(), ServerError> {
+    ) -> Result<i64, ServerError> {
         if bundle.device_id != auth.device_id || bundle.profile != auth.profile {
             return Err(ServerError::Forbidden(
                 "cannot upload prekey bundle for another device or profile".into(),
             ));
         }
+        if bundle.one_time_prekeys.len() > MAX_OPKS_PER_UPLOAD {
+            return Err(ServerError::BadRequest(format!(
+                "at most {MAX_OPKS_PER_UPLOAD} one-time prekeys per upload"
+            )));
+        }
         verify_prekey_bundle(bundle, None)?;
         let now = now_unix();
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Enforce identity continuity: device cannot silently swap its long-term ik_sign_pub.
+        if let Some(prev_ik) = registered_ik_sign_pub(&tx, auth.device_id)?
+            && prev_ik != bundle.ik_sign_pub
+        {
+            return Err(ServerError::Forbidden(
+                "cannot change device long-term identity key on bundle update".into(),
+            ));
+        }
         store_bundle_in_tx(&tx, bundle, now)?;
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM one_time_prekeys WHERE device_id = ?1 AND consumed = 0",
+            params![auth.device_id.to_string()],
+            |r| r.get(0),
+        )?;
         tx.commit()?;
-        Ok(())
+        Ok(remaining)
     }
 
+    /// Publishes a cryptographically signed `DeviceRoster` (`roster_seq` strictly increasing,
+    /// `signed_by == auth.device_id`, valid Ed25519 signature under registered `ik_sign_pub`,
+    /// and signer present in previous `active_devices` when updating an existing roster).
     pub fn put_device_roster(
         &self,
         auth: &AuthenticatedDevice,
@@ -512,6 +602,18 @@ impl MailboxStore {
                 "cannot publish device roster for another profile".into(),
             ));
         }
+        if roster.signed_by != auth.device_id {
+            return Err(ServerError::Forbidden(
+                "device roster must be signed by the submitting device".into(),
+            ));
+        }
+        if roster.roster_seq > i64::MAX as u64 {
+            return Err(ServerError::BadRequest("roster_seq out of range".into()));
+        }
+        for entry in &roster.active_devices {
+            validate_roster_entry_keys(entry)?;
+        }
+
         let now = now_unix();
         let roster_json = serde_json::to_string(roster)
             .map_err(|e| ServerError::BadRequest(e.to_string()))?;
@@ -519,21 +621,43 @@ impl MailboxStore {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let prev_seq: Option<i64> = tx
+        // Verify signature against this device's registered Ed25519 identity key.
+        let signer_ik_b64 = registered_ik_sign_pub(&tx, auth.device_id)?.ok_or_else(|| {
+            ServerError::Forbidden("submitting device has no registered prekey bundle".into())
+        })?;
+        let verifying_key = decode_verifying_key(&signer_ik_b64)?;
+        verify_ed25519(
+            &verifying_key,
+            &roster.canonical_signable_bytes(),
+            &roster.signature,
+        )?;
+
+        let prev_row: Option<(i64, String)> = tx
             .query_row(
-                "SELECT roster_seq FROM device_rosters WHERE profile = ?1",
+                "SELECT roster_seq, roster_json FROM device_rosters WHERE profile = ?1",
                 params![auth.profile.as_str()],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
 
-        if let Some(prev) = prev_seq
-            && (roster.roster_seq as i64) <= prev
-        {
-            return Err(ServerError::Conflict(format!(
-                "roster_seq {} must be greater than current {}",
-                roster.roster_seq, prev
-            )));
+        if let Some((prev_seq, prev_json)) = prev_row {
+            if (roster.roster_seq as i64) <= prev_seq {
+                return Err(ServerError::Conflict(format!(
+                    "roster_seq {} must be greater than current {}",
+                    roster.roster_seq, prev_seq
+                )));
+            }
+            let prev: DeviceRoster = serde_json::from_str(&prev_json)
+                .map_err(|e| ServerError::Storage(e.to_string()))?;
+            if !prev
+                .active_devices
+                .iter()
+                .any(|d| d.device_id == auth.device_id)
+            {
+                return Err(ServerError::Forbidden(
+                    "submitting device is not authorized in the current DeviceRoster".into(),
+                ));
+            }
         }
 
         tx.execute(
@@ -551,7 +675,6 @@ impl MailboxStore {
             ],
         )?;
 
-        // Notify all devices of this profile and its active contacts so they refresh their roster.
         let mut notify_profiles = BTreeSet::new();
         notify_profiles.insert(auth.profile.as_str().to_owned());
         for peer in active_relationships_in_conn(&tx, &auth.profile)?.keys() {
@@ -563,15 +686,23 @@ impl MailboxStore {
         Ok(notify_devices)
     }
 
-    /// Returns the latest signed `DeviceRoster` and active `PrekeyBundle`s for `target_profile`,
-    /// atomically popping at most 1 one-time prekey per active device.
+    /// Returns the latest signed `DeviceRoster` and active `PrekeyBundle`s for `target_profile`.
+    /// When `pop_opk == true`, atomically marks at most 1 unconsumed OPK per device as
+    /// `consumed = 1` (never `DELETE`d, so re-uploads can never resurrect a dispensed OPK!).
+    /// When `pop_opk == false` (roster-only refresh), uses a read-only transaction and preserves OPKs.
     pub fn fetch_profile_devices(
         &self,
         auth: &AuthenticatedDevice,
         target_profile: &ProfileName,
+        pop_opk: bool,
     ) -> Result<DeviceBundlesResponse, ServerError> {
         let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let behavior = if pop_opk {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        };
+        let tx = conn.transaction_with_behavior(behavior)?;
 
         let allowed = &auth.profile == target_profile
             || active_relationships_in_conn(&tx, &auth.profile)?.contains_key(target_profile)
@@ -610,28 +741,31 @@ impl MailboxStore {
 
         let mut bundles = Vec::with_capacity(raw_bundles.len());
         for (dev_id, bundle_json) in raw_bundles {
-            let mut bundle: PrekeyBundle =
-                serde_json::from_str(&bundle_json).map_err(|e| ServerError::Storage(e.to_string()))?;
+            let mut bundle: PrekeyBundle = serde_json::from_str(&bundle_json)
+                .map_err(|e| ServerError::Storage(e.to_string()))?;
             bundle.one_time_prekeys.clear();
 
-            // Pop at most 1 OPK for this device atomically.
-            let opk_row: Option<(i64, String)> = tx
-                .query_row(
-                    "SELECT opk_id, opk_json FROM one_time_prekeys
-                     WHERE device_id = ?1 ORDER BY opk_id ASC LIMIT 1",
-                    params![dev_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
+            if pop_opk {
+                let opk_row: Option<(i64, String)> = tx
+                    .query_row(
+                        "SELECT opk_id, opk_json FROM one_time_prekeys
+                         WHERE device_id = ?1 AND consumed = 0
+                         ORDER BY opk_id ASC LIMIT 1",
+                        params![dev_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
 
-            if let Some((opk_id, opk_json)) = opk_row {
-                tx.execute(
-                    "DELETE FROM one_time_prekeys WHERE device_id = ?1 AND opk_id = ?2",
-                    params![dev_id, opk_id],
-                )?;
-                let opk: OneTimePrekey = serde_json::from_str(&opk_json)
-                    .map_err(|e| ServerError::Storage(e.to_string()))?;
-                bundle.one_time_prekeys.push(opk);
+                if let Some((opk_id, opk_json)) = opk_row {
+                    tx.execute(
+                        "UPDATE one_time_prekeys SET consumed = 1, opk_json = ''
+                         WHERE device_id = ?1 AND opk_id = ?2",
+                        params![dev_id, opk_id],
+                    )?;
+                    let opk: OneTimePrekey = serde_json::from_str(&opk_json)
+                        .map_err(|e| ServerError::Storage(e.to_string()))?;
+                    bundle.one_time_prekeys.push(opk);
+                }
             }
             bundles.push(bundle);
         }
@@ -644,19 +778,22 @@ impl MailboxStore {
         })
     }
 
-    /// Read-only contact list query.
+    /// Snapshot-consistent read-only contact list query (`BEGIN DEFERRED`).
     pub fn list_contacts(&self, profile: &ProfileName) -> Result<ContactsResponse, ServerError> {
-        let conn = self.connect()?;
-        let active = active_relationships_in_conn(&conn, profile)?;
-        let mut stmt = conn.prepare(
-            "SELECT peer FROM approvals WHERE owner = ?1 ORDER BY peer",
-        )?;
-        let all_outgoing: Vec<ProfileName> = stmt
-            .query_map(params![profile.as_str()], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .map(ProfileName::parse)
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let active = active_relationships_in_conn(&tx, profile)?;
+        let all_outgoing: Vec<ProfileName> = {
+            let mut stmt =
+                tx.prepare("SELECT peer FROM approvals WHERE owner = ?1 ORDER BY peer")?;
+            let rows = stmt
+                .query_map(params![profile.as_str()], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .map(ProfileName::parse)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
 
         let pending_outgoing = all_outgoing
             .into_iter()
@@ -673,35 +810,35 @@ impl MailboxStore {
         &self,
         profile: &ProfileName,
         peer: &ProfileName,
-    ) -> Result<(ContactsResponse, Option<EpochId>, Vec<DeviceId>), ServerError> {
+    ) -> Result<(ContactsResponse, Option<EpochId>, ContactNotifyTargets), ServerError> {
         if profile == peer {
             return Err(ServerError::BadRequest("cannot approve self".into()));
         }
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mutual_epoch = approve_one_direction(&tx, profile, peer)?;
-        let mut notify_profiles = BTreeSet::new();
-        notify_profiles.insert(profile.as_str().to_owned());
-        notify_profiles.insert(peer.as_str().to_owned());
-        let notify_devices = active_devices_for_profiles(&tx, &notify_profiles)?;
+        let targets = ContactNotifyTargets {
+            own_devices: active_devices_for_profile(&tx, profile)?,
+            peer_devices: active_devices_for_profile(&tx, peer)?,
+        };
         tx.commit()?;
 
         let contacts = self.list_contacts(profile)?;
-        Ok((contacts, mutual_epoch, notify_devices))
+        Ok((contacts, mutual_epoch, targets))
     }
 
     pub fn remove_contact(
         &self,
         profile: &ProfileName,
         peer: &ProfileName,
-    ) -> Result<(ContactsResponse, Vec<DeviceId>), ServerError> {
+    ) -> Result<(ContactsResponse, ContactNotifyTargets), ServerError> {
         if profile == peer {
             return Err(ServerError::BadRequest("cannot remove self".into()));
         }
+        let now = now_unix();
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        // Deactivate any existing DM conversation for this pair.
         let conv_ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT DISTINCT conversation_id FROM approvals
@@ -710,15 +847,24 @@ impl MailboxStore {
             let rows = stmt.query_map(params![profile.as_str(), peer.as_str()], |r| r.get(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-        for cid in conv_ids {
+        for cid in &conv_ids {
             tx.execute(
                 "UPDATE conversations SET active = 0 WHERE id = ?1 AND kind = 'dm'",
                 params![cid],
             )?;
+            purge_conversation_messages(&tx, cid, None, now)?;
         }
 
         tx.execute(
             "DELETE FROM invitations WHERE (sender = ?1 AND recipient = ?2) OR (sender = ?2 AND recipient = ?1)",
+            params![profile.as_str(), peer.as_str()],
+        )?;
+        // Cancel any pending unsent invite mail jobs between this pair and scrub bodies.
+        tx.execute(
+            "UPDATE mail_jobs SET status = 'cancelled', body = ''
+             WHERE status = 'pending'
+               AND ((sender_profile = ?1 AND recipient_profile = ?2)
+                 OR (sender_profile = ?2 AND recipient_profile = ?1))",
             params![profile.as_str(), peer.as_str()],
         )?;
         tx.execute(
@@ -726,14 +872,14 @@ impl MailboxStore {
             params![profile.as_str(), peer.as_str()],
         )?;
 
-        let mut notify_profiles = BTreeSet::new();
-        notify_profiles.insert(profile.as_str().to_owned());
-        notify_profiles.insert(peer.as_str().to_owned());
-        let notify_devices = active_devices_for_profiles(&tx, &notify_profiles)?;
+        let targets = ContactNotifyTargets {
+            own_devices: active_devices_for_profile(&tx, profile)?,
+            peer_devices: active_devices_for_profile(&tx, peer)?,
+        };
         tx.commit()?;
 
         let contacts = self.list_contacts(profile)?;
-        Ok((contacts, notify_devices))
+        Ok((contacts, targets))
     }
 
     pub fn bind_invite_email(
@@ -769,7 +915,7 @@ impl MailboxStore {
     }
 
     /// Commits a 24h single-use invitation + durable `mail_jobs` entry in one fast SQLite write
-    /// transaction (no external I/O inside DB locks!). Returns `true` if a mail job was queued.
+    /// transaction (no external I/O inside DB locks). Returns `true` if a mail job was queued.
     pub fn issue_invite(
         &self,
         sender: &ProfileName,
@@ -787,7 +933,6 @@ impl MailboxStore {
             )
             .optional()?;
 
-        // Anti-enumeration: silent no-op if unknown or self.
         let Some(peer_str) = target else {
             return Ok(false);
         };
@@ -836,9 +981,9 @@ impl MailboxStore {
              Ignore this email to decline."
         );
         tx.execute(
-            "INSERT INTO mail_jobs(recipient_email, sender_profile, subject, body, status, created_at)
-             VALUES(?1, ?2, ?3, ?4, 'pending', ?5)",
-            params![email.as_str(), sender.as_str(), subject, body, now],
+            "INSERT INTO mail_jobs(recipient_email, sender_profile, recipient_profile, subject, body, status, next_attempt_at, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6)",
+            params![email.as_str(), sender.as_str(), peer_str, subject, body, now],
         )?;
 
         tx.commit()?;
@@ -849,7 +994,7 @@ impl MailboxStore {
         &self,
         recipient: &ProfileName,
         token: &str,
-    ) -> Result<(AcceptInviteResponse, Vec<DeviceId>), ServerError> {
+    ) -> Result<(AcceptInviteResponse, ContactNotifyTargets), ServerError> {
         if token.len() != 43
             || !token
                 .bytes()
@@ -880,16 +1025,15 @@ impl MailboxStore {
         };
         let peer = ProfileName::parse(sender_str)?;
 
-        // Mutual approval creates fresh epoch & conversation.
         let _ = approve_one_direction(&tx, &peer, recipient)?;
         let epoch = approve_one_direction(&tx, recipient, &peer)?
             .ok_or_else(|| ServerError::Storage("failed to activate mutual epoch".into()))?;
 
         let active = active_relationships_in_conn(&tx, recipient)?;
-        let mut notify_profiles = BTreeSet::new();
-        notify_profiles.insert(peer.as_str().to_owned());
-        notify_profiles.insert(recipient.as_str().to_owned());
-        let notify_devices = active_devices_for_profiles(&tx, &notify_profiles)?;
+        let targets = ContactNotifyTargets {
+            own_devices: active_devices_for_profile(&tx, recipient)?,
+            peer_devices: active_devices_for_profile(&tx, &peer)?,
+        };
 
         tx.commit()?;
         Ok((
@@ -898,19 +1042,19 @@ impl MailboxStore {
                 epoch,
                 active,
             },
-            notify_devices,
+            targets,
         ))
     }
 
-    pub fn list_pending_mail_jobs(&self, limit: i64) -> Result<Vec<MailJob>, ServerError> {
+    pub fn list_pending_mail_jobs(&self, now: i64, limit: i64) -> Result<Vec<MailJob>, ServerError> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT id, recipient_email, sender_profile, subject, body
              FROM mail_jobs
-             WHERE status = 'pending' AND attempts < 5
-             ORDER BY id ASC LIMIT ?1",
+             WHERE status = 'pending' AND attempts < 5 AND next_attempt_at <= ?1
+             ORDER BY id ASC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![limit], |r| {
+        let rows = stmt.query_map(params![now, limit], |r| {
             Ok(MailJob {
                 id: r.get(0)?,
                 recipient_email: r.get(1)?,
@@ -922,11 +1066,12 @@ impl MailboxStore {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Marks a mail job sent AND immediately scrubs plaintext `/accept <token>` from `body`.
     pub fn mark_mail_job_sent(&self, job_id: i64) -> Result<(), ServerError> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "UPDATE mail_jobs SET status = 'sent', attempts = attempts + 1, last_error = NULL
+            "UPDATE mail_jobs SET status = 'sent', body = '', attempts = attempts + 1, last_error = NULL
              WHERE id = ?1",
             params![job_id],
         )?;
@@ -934,98 +1079,148 @@ impl MailboxStore {
         Ok(())
     }
 
+    /// Records a failed mail attempt with exponential backoff; marks terminal `failed` and
+    /// scrubs `body` once `attempts >= 5`.
     pub fn mark_mail_job_failed(&self, job_id: i64, err: &str) -> Result<(), ServerError> {
+        let now = now_unix();
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE mail_jobs SET attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
-            params![job_id, err],
-        )?;
+        let attempts: i64 = tx
+            .query_row(
+                "SELECT attempts FROM mail_jobs WHERE id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(5);
+        let next_attempts = attempts + 1;
+        if next_attempts >= 5 {
+            tx.execute(
+                "UPDATE mail_jobs SET status = 'failed', body = '', attempts = ?2, last_error = ?3
+                 WHERE id = ?1",
+                params![job_id, next_attempts, err],
+            )?;
+        } else {
+            let backoff = 60i64.saturating_mul(1i64 << next_attempts.min(6));
+            tx.execute(
+                "UPDATE mail_jobs SET attempts = ?2, next_attempt_at = ?3, last_error = ?4
+                 WHERE id = ?1",
+                params![job_id, next_attempts, now + backoff, err],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
 
-    /// Lists all active conversations (DMs & groups) for `profile` (read-only query).
+    /// Snapshot-consistent read-only conversation list (`BEGIN DEFERRED`).
     pub fn list_conversations(
         &self,
         profile: &ProfileName,
     ) -> Result<Vec<ConversationSummaryWire>, ServerError> {
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut out = Vec::new();
 
-        // Active mutual DMs
-        let mut dm_stmt = conn.prepare(
-            "SELECT a.conversation_id, a.epoch, a.peer
-             FROM approvals a
-             JOIN approvals b
-               ON b.owner = a.peer AND b.peer = a.owner AND b.epoch = a.epoch
-             WHERE a.owner = ?1
-             ORDER BY a.peer",
-        )?;
-        let dms = dm_stmt.query_map(params![profile.as_str()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in dms {
-            let (cid, epoch, peer) = row?;
-            out.push(ConversationSummaryWire {
-                conversation_id: cid
-                    .parse()
-                    .map_err(|_| ServerError::Storage("corrupt conversation_id".into()))?,
-                kind: ConversationKind::Dm,
-                epoch: epoch
-                    .parse()
-                    .map_err(|_| ServerError::Storage("corrupt epoch".into()))?,
-                peer: Some(ProfileName::parse(peer)?),
-                group_roster: None,
-            });
+        {
+            let mut dm_stmt = tx.prepare(
+                "SELECT a.conversation_id, a.epoch, a.peer
+                 FROM approvals a
+                 JOIN approvals b
+                   ON b.owner = a.peer AND b.peer = a.owner AND b.epoch = a.epoch
+                 WHERE a.owner = ?1
+                 ORDER BY a.peer",
+            )?;
+            let dms = dm_stmt.query_map(params![profile.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in dms {
+                let (cid, epoch, peer) = row?;
+                out.push(ConversationSummaryWire {
+                    conversation_id: cid
+                        .parse()
+                        .map_err(|_| ServerError::Storage("corrupt conversation_id".into()))?,
+                    kind: ConversationKind::Dm,
+                    epoch: epoch
+                        .parse()
+                        .map_err(|_| ServerError::Storage("corrupt epoch".into()))?,
+                    peer: Some(ProfileName::parse(peer)?),
+                    group_roster: None,
+                });
+            }
         }
 
-        // Active Groups (Phase 1G)
-        let mut grp_stmt = conn.prepare(
-            "SELECT c.id, c.epoch, c.group_roster_json
-             FROM conversations c
-             JOIN conversation_members m ON m.conversation_id = c.id
-             WHERE c.kind = 'group' AND c.active = 1 AND m.profile = ?1
-             ORDER BY c.id",
-        )?;
-        let grps = grp_stmt.query_map(params![profile.as_str()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })?;
-        for row in grps {
-            let (cid, epoch, roster_json) = row?;
-            let group_roster = roster_json
-                .map(|s| serde_json::from_str::<GroupRoster>(&s))
-                .transpose()
-                .map_err(|e| ServerError::Storage(e.to_string()))?;
-            out.push(ConversationSummaryWire {
-                conversation_id: cid
-                    .parse()
-                    .map_err(|_| ServerError::Storage("corrupt group id".into()))?,
-                kind: ConversationKind::Group,
-                epoch: epoch
-                    .parse()
-                    .map_err(|_| ServerError::Storage("corrupt group epoch".into()))?,
-                peer: None,
-                group_roster,
-            });
+        {
+            let mut grp_stmt = tx.prepare(
+                "SELECT c.id, c.epoch, c.group_roster_json
+                 FROM conversations c
+                 JOIN conversation_members m ON m.conversation_id = c.id
+                 WHERE c.kind = 'group' AND c.active = 1 AND m.profile = ?1
+                 ORDER BY c.id",
+            )?;
+            let grps = grp_stmt.query_map(params![profile.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            for row in grps {
+                let (cid, epoch, roster_json) = row?;
+                let group_roster = roster_json
+                    .map(|s| serde_json::from_str::<GroupRoster>(&s))
+                    .transpose()
+                    .map_err(|e| ServerError::Storage(e.to_string()))?;
+                out.push(ConversationSummaryWire {
+                    conversation_id: cid
+                        .parse()
+                        .map_err(|_| ServerError::Storage("corrupt group id".into()))?,
+                    kind: ConversationKind::Group,
+                    epoch: epoch
+                        .parse()
+                        .map_err(|_| ServerError::Storage("corrupt group epoch".into()))?,
+                    peer: None,
+                    group_roster,
+                });
+            }
         }
 
+        tx.commit()?;
         Ok(out)
     }
 
-    /// Creates or updates a group conversation with a signed `GroupRoster` (Phase 1G ready).
-    pub fn upsert_group_roster(
+    /// Creates a brand-new group conversation (`POST /v1/conversations`).
+    /// Rejects colliding IDs (preventing DM hijacking!), verifies Ed25519 signature against
+    /// `auth.device_id`, and requires every non-self member to have an active mutual contact
+    /// with `auth.profile` (preventing unauthorized OPK draining).
+    pub fn create_group_conversation(
         &self,
         auth: &AuthenticatedDevice,
         roster: &GroupRoster,
+    ) -> Result<(ConversationSummaryWire, Vec<DeviceId>), ServerError> {
+        self.apply_group_roster(auth, roster, true)
+    }
+
+    /// Updates an existing group conversation (`PUT /v1/conversations/{id}/roster`).
+    /// Strictly requires an existing `kind = 'group'` row, monotonic `group_epoch`, valid
+    /// admin Ed25519 signature, mutual contacts for newly added members, and immediately purges
+    /// cancelled payloads from the previous epoch.
+    pub fn update_group_roster(
+        &self,
+        auth: &AuthenticatedDevice,
+        roster: &GroupRoster,
+    ) -> Result<(ConversationSummaryWire, Vec<DeviceId>), ServerError> {
+        self.apply_group_roster(auth, roster, false)
+    }
+
+    fn apply_group_roster(
+        &self,
+        auth: &AuthenticatedDevice,
+        roster: &GroupRoster,
+        is_create: bool,
     ) -> Result<(ConversationSummaryWire, Vec<DeviceId>), ServerError> {
         roster.validate_structure()?;
         if roster.signed_by_profile != auth.profile || roster.signed_by_device != auth.device_id {
@@ -1037,20 +1232,55 @@ impl MailboxStore {
         let roster_json = serde_json::to_string(roster)
             .map_err(|e| ServerError::BadRequest(e.to_string()))?;
         let new_epoch = EpochId::new_v4();
+        let now = now_unix();
 
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let prev_json: Option<String> = tx
-            .query_row(
-                "SELECT group_roster_json FROM conversations WHERE id = ?1 AND kind = 'group'",
-                params![roster.group_id.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
+        // Verify Ed25519 signature against the submitting device's registered identity key.
+        let signer_ik_b64 = registered_ik_sign_pub(&tx, auth.device_id)?.ok_or_else(|| {
+            ServerError::Forbidden("submitting device has no registered prekey bundle".into())
+        })?;
+        let verifying_key = decode_verifying_key(&signer_ik_b64)?;
+        verify_ed25519(
+            &verifying_key,
+            &roster.canonical_signable_bytes(),
+            &roster.signature,
+        )?;
 
-        if let Some(prev_str) = prev_json {
+        let existing: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT kind, group_roster_json FROM conversations WHERE id = ?1",
+                params![roster.group_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let mut prev_members = BTreeSet::new();
+        let mut notify_profiles = BTreeSet::new();
+
+        if is_create {
+            if existing.is_some() {
+                return Err(ServerError::Conflict(
+                    "conversation ID already exists".into(),
+                ));
+            }
+            if !roster.admins.contains(&auth.profile) {
+                return Err(ServerError::Forbidden(
+                    "group creator must be listed as an admin".into(),
+                ));
+            }
+        } else {
+            let Some((kind, prev_json)) = existing else {
+                return Err(ServerError::NotFound("unknown group conversation".into()));
+            };
+            if kind != "group" {
+                return Err(ServerError::Forbidden(
+                    "cannot modify a DM conversation via group roster endpoint".into(),
+                ));
+            }
+            let prev_str = prev_json
+                .ok_or_else(|| ServerError::Storage("group missing stored roster".into()))?;
             let prev: GroupRoster = serde_json::from_str(&prev_str)
                 .map_err(|e| ServerError::Storage(e.to_string()))?;
             if roster.group_epoch <= prev.group_epoch {
@@ -1063,33 +1293,58 @@ impl MailboxStore {
                     "only a current group admin can update group roster".into(),
                 ));
             }
-        } else if !roster.admins.contains(&auth.profile) {
-            return Err(ServerError::Forbidden(
-                "group creator must be listed as an admin".into(),
-            ));
+            for m in &prev.members {
+                prev_members.insert(m.clone());
+                notify_profiles.insert(m.as_str().to_owned());
+            }
         }
 
-        tx.execute(
-            "INSERT INTO conversations(id, kind, epoch, group_roster_json, active)
-             VALUES(?1, 'group', ?2, ?3, 1)
-             ON CONFLICT(id) DO UPDATE SET
-               epoch = excluded.epoch,
-               group_roster_json = excluded.group_roster_json,
-               active = 1",
-            params![roster.group_id.to_string(), new_epoch.to_string(), roster_json],
-        )?;
+        // Require active mutual contact with caller for every newly added non-self member.
+        let caller_contacts = active_relationships_in_conn(&tx, &auth.profile)?;
+        for member in &roster.members {
+            if member != &auth.profile
+                && !prev_members.contains(member)
+                && !caller_contacts.contains_key(member)
+            {
+                return Err(ServerError::Forbidden(format!(
+                    "member '{member}' must be an approved contact before adding to a group"
+                )));
+            }
+            notify_profiles.insert(member.as_str().to_owned());
+        }
+
+        if is_create {
+            tx.execute(
+                "INSERT INTO conversations(id, kind, epoch, group_roster_json, active)
+                 VALUES(?1, 'group', ?2, ?3, 1)",
+                params![roster.group_id.to_string(), new_epoch.to_string(), roster_json],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE conversations SET epoch = ?2, group_roster_json = ?3, active = 1
+                 WHERE id = ?1 AND kind = 'group'",
+                params![roster.group_id.to_string(), new_epoch.to_string(), roster_json],
+            )?;
+            // Immediately purge undelivered payloads bound to the superseded group epoch.
+            purge_conversation_messages(
+                &tx,
+                &roster.group_id.to_string(),
+                Some(&new_epoch.to_string()),
+                now,
+            )?;
+        }
+
         tx.execute(
             "DELETE FROM conversation_members WHERE conversation_id = ?1",
             params![roster.group_id.to_string()],
         )?;
-        let mut notify_profiles = BTreeSet::new();
         for member in &roster.members {
             tx.execute(
                 "INSERT INTO conversation_members(conversation_id, profile) VALUES(?1, ?2)",
                 params![roster.group_id.to_string(), member.as_str()],
             )?;
-            notify_profiles.insert(member.as_str().to_owned());
         }
+
         let notify_devices = active_devices_for_profiles(&tx, &notify_profiles)?;
         tx.commit()?;
 
@@ -1106,15 +1361,21 @@ impl MailboxStore {
     }
 
     /// Accepts an encrypted message (`POST /v1/messages`) with:
-    /// - Idempotent `(sender, id)` check (`409 Conflict` on payload mismatch),
-    /// - Active conversation + `epoch` validation (`Cancelled` if relationship removed/stale),
+    /// - Rejecting Milestone 2 media kinds (`File`/`Voice`) until permits exist,
+    /// - Strict `self_sync == (target_profile == auth.profile)` check and >=1 recipient target,
+    /// - Idempotent `(sender, id)` check including `suite_id`,
     /// - Atomic `409 StaleDevices` rejection if ANY target device is inactive/revoked,
-    /// - Per-profile pending payload quota enforcement.
+    /// - Full serialized payload accounting against the 50 MiB per-profile quota.
     pub fn accept_message(
         &self,
         auth: &AuthenticatedDevice,
         req: &SendMessageRequest,
     ) -> Result<AcceptedMessageEffect, ServerError> {
+        if req.kind != MessageKind::Text {
+            return Err(ServerError::BadRequest(
+                "file and voice messages require Milestone 2 media permits".into(),
+            ));
+        }
         req.validate()?;
         let body_bytes = STANDARD
             .decode(&req.encrypted_body)
@@ -1130,28 +1391,42 @@ impl MailboxStore {
         let expires_at = now + MESSAGE_TTL_SECS;
         let kind_str = kind_to_str(req.kind);
         let permit_str = req.permit.map(|p| p.to_string());
-        let payload_bytes = req.encrypted_body.len() as i64
-            + req
-                .wrapped_keys
-                .iter()
-                .map(|w| w.ciphertext.len() as i64)
-                .sum::<i64>();
+
+        // Pre-serialize wrapped keys so quota accounts for exact stored bytes (including pqxdh_init).
+        let mut serialized_wrappers = Vec::with_capacity(req.wrapped_keys.len());
+        let mut payload_bytes = req.encrypted_body.len() as i64;
+        for entry in &req.wrapped_keys {
+            let wj = serde_json::to_string(entry)
+                .map_err(|e| ServerError::BadRequest(e.to_string()))?;
+            payload_bytes += wj.len() as i64;
+            serialized_wrappers.push((entry, wj));
+        }
 
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        // 1. Idempotency check by (sender, id).
-        let existing: Option<(String, String, String, String, Option<String>)> = tx
+        // 1. Idempotency check by (sender, id) including suite_id.
+        let existing: Option<(i64, String, String, String, String, Option<String>)> = tx
             .query_row(
-                "SELECT conversation_id, epoch, kind, body_hash, permit
+                "SELECT suite_id, conversation_id, epoch, kind, body_hash, permit
                  FROM messages WHERE sender = ?1 AND id = ?2",
                 params![auth.device_id.to_string(), req.id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
 
-        if let Some((old_conv, old_epoch, old_kind, old_hash, old_permit)) = existing {
-            if old_conv == req.conversation_id.to_string()
+        if let Some((old_suite, old_conv, old_epoch, old_kind, old_hash, old_permit)) = existing {
+            if old_suite == i64::from(req.suite_id.as_u16())
+                && old_conv == req.conversation_id.to_string()
                 && old_epoch == req.epoch.to_string()
                 && old_kind == kind_str
                 && old_hash == req.body_hash.as_str()
@@ -1202,20 +1477,29 @@ impl MailboxStore {
             ));
         }
 
-        // 3. Atomic StaleDevices check: every target in wrapped_keys MUST be active and belong
-        //    to a valid conversation member. If ANY target is revoked/inactive -> 409 StaleDevices!
-        let valid_active_devices = active_devices_for_profiles(&tx, &members)?;
-        let active_set: BTreeSet<DeviceId> = valid_active_devices.iter().copied().collect();
-
+        // 3. Atomic StaleDevices check + strict self_sync ownership verification.
+        let active_device_profiles = active_device_profile_map(&tx, &members)?;
         let mut revoked_targets = Vec::new();
-        for entry in &req.wrapped_keys {
+        let mut recipient_target_count = 0usize;
+
+        for (entry, _) in &serialized_wrappers {
             if entry.target_device == auth.device_id {
                 return Err(ServerError::BadRequest(
                     "sender device should not target itself".into(),
                 ));
             }
-            if !active_set.contains(&entry.target_device) {
-                // Distinguish unauthorized foreign device vs revoked member device.
+            if let Some(target_profile) = active_device_profiles.get(&entry.target_device) {
+                let expected_self_sync = target_profile == auth.profile.as_str();
+                if entry.self_sync != expected_self_sync {
+                    return Err(ServerError::BadRequest(format!(
+                        "wrapped_key.self_sync mismatch for target device {}",
+                        entry.target_device
+                    )));
+                }
+                if !expected_self_sync {
+                    recipient_target_count += 1;
+                }
+            } else {
                 let dev_profile: Option<String> = tx
                     .query_row(
                         "SELECT profile FROM devices WHERE id = ?1",
@@ -1236,8 +1520,9 @@ impl MailboxStore {
         }
 
         if !revoked_targets.is_empty() {
-            let expected_targets: Vec<DeviceId> = valid_active_devices
-                .into_iter()
+            let expected_targets: Vec<DeviceId> = active_device_profiles
+                .keys()
+                .copied()
                 .filter(|d| *d != auth.device_id)
                 .collect();
             return Err(ServerError::StaleDevices(StaleDevicesError {
@@ -1245,6 +1530,12 @@ impl MailboxStore {
                 revoked: revoked_targets,
                 active_devices: expected_targets,
             }));
+        }
+
+        if recipient_target_count == 0 {
+            return Err(ServerError::BadRequest(
+                "message must target at least one active recipient device".into(),
+            ));
         }
 
         // 4. Enforce per-profile pending storage quota.
@@ -1264,13 +1555,13 @@ impl MailboxStore {
         tx.execute(
             "INSERT INTO messages(
                 sender, id, sender_profile, suite_id, conversation_id, epoch, kind, permit,
-                encrypted_body, body_hash, payload_bytes, created_at, expires_at, purged
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0)",
+                encrypted_body, body_hash, payload_bytes, created_at, expires_at, purged, purged_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, NULL)",
             params![
                 auth.device_id.to_string(),
                 req.id.to_string(),
                 auth.profile.as_str(),
-                req.suite_id.as_u16() as i64,
+                i64::from(req.suite_id.as_u16()),
                 req.conversation_id.to_string(),
                 req.epoch.to_string(),
                 kind_str,
@@ -1284,10 +1575,8 @@ impl MailboxStore {
         )?;
         let seq = tx.last_insert_rowid();
 
-        let mut envelopes_to_push = Vec::with_capacity(req.wrapped_keys.len());
-        for entry in &req.wrapped_keys {
-            let wrapped_json = serde_json::to_string(entry)
-                .map_err(|e| ServerError::BadRequest(e.to_string()))?;
+        let mut envelopes_to_push = Vec::with_capacity(serialized_wrappers.len());
+        for (entry, wrapped_json) in serialized_wrappers {
             tx.execute(
                 "INSERT INTO deliveries(device, sender, id, self_sync, wrapped_key_json)
                  VALUES(?1, ?2, ?3, ?4, ?5)",
@@ -1431,6 +1720,7 @@ impl MailboxStore {
         message_id: MessageId,
         is_reject: bool,
     ) -> Result<DeliveryUpdateEffect, ServerError> {
+        let now = now_unix();
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -1493,7 +1783,7 @@ impl MailboxStore {
                     message_id.to_string()
                 ],
             )?;
-            purge_message_if_terminal(&tx, &sender.to_string(), &message_id.to_string())?;
+            purge_message_if_terminal(&tx, &sender.to_string(), &message_id.to_string(), now)?;
         }
 
         let receipt = compute_receipt_status(&tx, sender, message_id)?;
@@ -1506,25 +1796,32 @@ impl MailboxStore {
         })
     }
 
-    /// Batch read-only receipt query (`POST /v1/receipts`).
+    /// Bounded, snapshot-consistent batch receipt query (`POST /v1/receipts`).
     pub fn get_receipts(
         &self,
         auth: &AuthenticatedDevice,
         ids: &[MessageId],
     ) -> Result<Vec<ReceiptItem>, ServerError> {
-        let conn = self.connect()?;
+        if ids.len() > MAX_RECEIPT_BATCH {
+            return Err(ServerError::BadRequest(format!(
+                "receipts batch exceeds maximum of {MAX_RECEIPT_BATCH} IDs"
+            )));
+        }
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut out = Vec::with_capacity(ids.len());
         for &mid in ids {
-            if let Some(status) = compute_receipt_status(&conn, auth.device_id, mid)? {
+            if let Some(status) = compute_receipt_status(&tx, auth.device_id, mid)? {
                 out.push(ReceiptItem { id: mid, status });
             }
         }
+        tx.commit()?;
         Ok(out)
     }
 
     /// Expires undelivered messages past `expires_at` (30-day TTL), purges their encrypted
-    /// payloads immediately, and prunes expired tombstones older than `expires_at + 7 days`.
-    /// Takes `now` explicitly so tests can verify 30-day expiry deterministically without sleeping!
+    /// payloads immediately (`purged_at = now`), prunes purged tombstones older than
+    /// `purged_at + 7 days`, and cleans up expired `enroll_codes`, `invitations`, and old `mail_jobs`.
     pub fn run_expiry_sweep(&self, now: i64) -> Result<(usize, usize), ServerError> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1546,23 +1843,41 @@ impl MailboxStore {
                 params![sender, mid],
             )?;
             tx.execute(
-                "UPDATE messages SET encrypted_body = NULL, payload_bytes = 0, purged = 1
+                "UPDATE messages SET encrypted_body = NULL, payload_bytes = 0, purged = 1, purged_at = ?3
                  WHERE sender = ?1 AND id = ?2",
-                params![sender, mid],
+                params![sender, mid, now],
             )?;
         }
 
-        // Prune tombstones past 7-day retention window after expiry.
+        // Prune tombstones 7 days after `purged_at` (matching PROTOCOL.md Section 5.3).
         let tombstone_cutoff = now - TOMBSTONE_RETENTION_SECS;
         tx.execute(
             "DELETE FROM deliveries
              WHERE (sender, id) IN (
-                 SELECT sender, id FROM messages WHERE purged = 1 AND expires_at <= ?1
+                 SELECT sender, id FROM messages
+                 WHERE purged = 1 AND COALESCE(purged_at, expires_at) <= ?1
              )",
             params![tombstone_cutoff],
         )?;
         let pruned_count = tx.execute(
-            "DELETE FROM messages WHERE purged = 1 AND expires_at <= ?1",
+            "DELETE FROM messages
+             WHERE purged = 1 AND COALESCE(purged_at, expires_at) <= ?1",
+            params![tombstone_cutoff],
+        )?;
+
+        // Prune expired bootstrap codes, expired invitations, and finished mail jobs.
+        tx.execute(
+            "DELETE FROM enroll_codes
+             WHERE (claimed_at IS NULL AND expires_at <= ?1)
+                OR (claimed_at IS NOT NULL AND claimed_at <= ?2)",
+            params![now, now - ENROLL_RETRY_WINDOW_SECS],
+        )?;
+        tx.execute(
+            "DELETE FROM invitations WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        tx.execute(
+            "DELETE FROM mail_jobs WHERE status != 'pending' AND created_at <= ?1",
             params![tombstone_cutoff],
         )?;
 
@@ -1585,6 +1900,27 @@ impl MailboxStore {
             )
             .optional()?;
         Ok(row.map(|(p, body)| p == 1 && body.is_none()))
+    }
+}
+
+fn registered_ik_sign_pub(
+    conn: &Connection,
+    device_id: DeviceId,
+) -> Result<Option<String>, ServerError> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT bundle_json FROM prekey_bundles WHERE device_id = ?1",
+            params![device_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match json {
+        Some(s) => {
+            let bundle: PrekeyBundle =
+                serde_json::from_str(&s).map_err(|e| ServerError::Storage(e.to_string()))?;
+            Ok(Some(bundle.ik_sign_pub))
+        }
+        None => Ok(None),
     }
 }
 
@@ -1612,14 +1948,27 @@ fn store_bundle_in_tx(
         ],
     )?;
 
+    let mut unconsumed: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM one_time_prekeys WHERE device_id = ?1 AND consumed = 0",
+        params![bundle.device_id.to_string()],
+        |r| r.get(0),
+    )?;
+
     for opk in opks {
+        if unconsumed >= MAX_UNCONSUMED_OPKS_PER_DEVICE {
+            break;
+        }
         let opk_json =
             serde_json::to_string(&opk).map_err(|e| ServerError::BadRequest(e.to_string()))?;
-        tx.execute(
-            "INSERT OR IGNORE INTO one_time_prekeys(device_id, opk_id, opk_json)
-             VALUES(?1, ?2, ?3)",
-            params![bundle.device_id.to_string(), opk.opk_id as i64, opk_json],
+        // INSERT OR IGNORE preserves already-consumed rows (`consumed = 1`) — zero OPK resurrection!
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO one_time_prekeys(device_id, opk_id, opk_json, consumed)
+             VALUES(?1, ?2, ?3, 0)",
+            params![bundle.device_id.to_string(), i64::from(opk.opk_id), opk_json],
         )?;
+        if inserted == 1 {
+            unconsumed += 1;
+        }
     }
     Ok(())
 }
@@ -1736,11 +2085,28 @@ fn approve_one_direction(
     }
 }
 
+fn active_devices_for_profile(
+    conn: &Connection,
+    profile: &ProfileName,
+) -> Result<Vec<DeviceId>, ServerError> {
+    let mut set = BTreeSet::new();
+    set.insert(profile.as_str().to_owned());
+    active_devices_for_profiles(conn, &set)
+}
+
 fn active_devices_for_profiles(
     conn: &Connection,
     profiles: &BTreeSet<String>,
 ) -> Result<Vec<DeviceId>, ServerError> {
-    let mut devices = Vec::new();
+    let map = active_device_profile_map(conn, profiles)?;
+    Ok(map.into_keys().collect())
+}
+
+fn active_device_profile_map(
+    conn: &Connection,
+    profiles: &BTreeSet<String>,
+) -> Result<BTreeMap<DeviceId, String>, ServerError> {
+    let mut map = BTreeMap::new();
     let mut stmt = conn.prepare(
         "SELECT id FROM devices WHERE profile = ?1 AND active = 1 ORDER BY id",
     )?;
@@ -1748,20 +2114,20 @@ fn active_devices_for_profiles(
         let rows = stmt.query_map(params![p], |r| r.get::<_, String>(0))?;
         for r in rows {
             let id_str = r?;
-            devices.push(
-                id_str
-                    .parse()
-                    .map_err(|_| ServerError::Storage("corrupt device UUID".into()))?,
-            );
+            let dev: DeviceId = id_str
+                .parse()
+                .map_err(|_| ServerError::Storage("corrupt device UUID".into()))?;
+            map.insert(dev, p.clone());
         }
     }
-    Ok(devices)
+    Ok(map)
 }
 
 fn purge_message_if_terminal(
     tx: &Transaction<'_>,
     sender: &str,
     mid: &str,
+    now: i64,
 ) -> Result<(), ServerError> {
     let remaining: i64 = tx.query_row(
         "SELECT COUNT(*) FROM deliveries
@@ -1772,13 +2138,53 @@ fn purge_message_if_terminal(
     )?;
     if remaining == 0 {
         tx.execute(
-            "UPDATE messages SET encrypted_body = NULL, payload_bytes = 0, purged = 1
+            "UPDATE messages SET encrypted_body = NULL, payload_bytes = 0, purged = 1, purged_at = COALESCE(purged_at, ?3)
              WHERE sender = ?1 AND id = ?2",
-            params![sender, mid],
+            params![sender, mid, now],
         )?;
         tx.execute(
             "UPDATE deliveries SET wrapped_key_json = NULL WHERE sender = ?1 AND id = ?2",
             params![sender, mid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Immediately purges payloads & releases quota for cancelled messages in a conversation
+/// (either all unpurged messages when `keep_epoch` is `None`, or those not matching `keep_epoch`).
+fn purge_conversation_messages(
+    tx: &Transaction<'_>,
+    conversation_id: &str,
+    keep_epoch: Option<&str>,
+    now: i64,
+) -> Result<(), ServerError> {
+    if let Some(epoch) = keep_epoch {
+        tx.execute(
+            "UPDATE deliveries SET wrapped_key_json = NULL
+             WHERE (sender, id) IN (
+                 SELECT sender, id FROM messages
+                 WHERE conversation_id = ?1 AND epoch != ?2 AND purged = 0
+             )",
+            params![conversation_id, epoch],
+        )?;
+        tx.execute(
+            "UPDATE messages SET encrypted_body = NULL, payload_bytes = 0, purged = 1, purged_at = ?3
+             WHERE conversation_id = ?1 AND epoch != ?2 AND purged = 0",
+            params![conversation_id, epoch, now],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE deliveries SET wrapped_key_json = NULL
+             WHERE (sender, id) IN (
+                 SELECT sender, id FROM messages
+                 WHERE conversation_id = ?1 AND purged = 0
+             )",
+            params![conversation_id],
+        )?;
+        tx.execute(
+            "UPDATE messages SET encrypted_body = NULL, payload_bytes = 0, purged = 1, purged_at = ?2
+             WHERE conversation_id = ?1 AND purged = 0",
+            params![conversation_id, now],
         )?;
     }
     Ok(())
@@ -1804,7 +2210,6 @@ fn compute_receipt_status(
         return Ok(None);
     };
 
-    // Evaluate receipt strictly across non-self-sync recipient deliveries.
     let mut stmt = conn.prepare(
         "SELECT received, rejected, revoked, expired FROM deliveries
          WHERE sender = ?1 AND id = ?2 AND self_sync = 0",
@@ -1821,16 +2226,21 @@ fn compute_receipt_status(
     if conv_active == 0 || cur_epoch != msg_epoch {
         return Ok(Some(DeliveryStatus::Cancelled));
     }
-    if !rows.is_empty() && rows.iter().all(|(_, _, _, exp)| *exp == 1) {
-        return Ok(Some(DeliveryStatus::Expired));
-    }
     let non_revoked: Vec<_> = rows.iter().filter(|(_, _, rev, _)| *rev == 0).collect();
+    if !rows.is_empty() && non_revoked.is_empty() {
+        return Ok(Some(DeliveryStatus::Cancelled));
+    }
+    if non_revoked
+        .iter()
+        .any(|(rec, rej, _, exp)| *rec == 0 && *rej == 0 && *exp == 0)
+    {
+        return Ok(Some(DeliveryStatus::Sent));
+    }
     if !non_revoked.is_empty() && non_revoked.iter().all(|(_, rej, _, _)| *rej == 1) {
         return Ok(Some(DeliveryStatus::Rejected));
     }
-    if !rows.is_empty() && non_revoked.is_empty() {
-        // Every recipient device was revoked before fetching.
-        return Ok(Some(DeliveryStatus::Cancelled));
+    if !non_revoked.is_empty() && non_revoked.iter().any(|(_, _, _, exp)| *exp == 1) {
+        return Ok(Some(DeliveryStatus::Expired));
     }
     Ok(Some(DeliveryStatus::Sent))
 }

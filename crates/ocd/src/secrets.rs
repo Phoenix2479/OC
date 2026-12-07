@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
 use oc_crypto::DeviceSecrets;
-use oc_proto::{MailboxId, Sha256Hex};
+use oc_proto::{ClaimId, MailboxId, ProfileName, Sha256Hex};
 use serde::{Deserialize, Serialize};
 
 /// All sensitive per-mailbox device credentials stored in the OS keyring (`oo7`) or
@@ -22,15 +23,29 @@ pub struct AccountSecretBundle {
     pub bearer_token: String,
 }
 
+/// Durable pre-network enrollment state persisted BEFORE calling `POST /v1/enroll/claim`
+/// so a network drop right after server commit can be resumed cleanly with `ochat setup --resume`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PendingEnrollment {
+    pub mailbox_id: MailboxId,
+    pub profile: ProfileName,
+    pub enroll_uri: String,
+    pub claim_id: ClaimId,
+    pub device_secrets: DeviceSecrets,
+    pub client_tls_cert_pem: String,
+    pub client_tls_key_pem: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyStoreMode {
-    /// Try freedesktop Secret Service (`oo7`) with a 2s timeout, falling back to `0600` file.
+    /// Try freedesktop Secret Service (`oo7`) on first save; once bound to `oo7`, never silently
+    /// downgrade to plaintext disk on a transient lock/timeout.
     AutoKeyring,
     /// Always use the private `0600` file inside `<state_dir>` (deterministic for headless tests).
     FileOnly,
 }
 
-/// Manages persistence of `AccountSecretBundle`s keyed by `MailboxId`.
+/// Manages persistence of `AccountSecretBundle`s and `PendingEnrollment` keyed by `MailboxId`.
 #[derive(Debug, Clone)]
 pub struct KeyStore {
     state_dir: PathBuf,
@@ -50,6 +65,16 @@ impl KeyStore {
             .join(format!("secrets.{}.json", mailbox_id.as_str()))
     }
 
+    fn backend_marker_path(&self, mailbox_id: &MailboxId) -> PathBuf {
+        self.state_dir
+            .join(format!("keystore.{}.backend", mailbox_id.as_str()))
+    }
+
+    fn pending_enrollment_path(&self, mailbox_id: &MailboxId) -> PathBuf {
+        self.state_dir
+            .join(format!("pending-enroll.{}.json", mailbox_id.as_str()))
+    }
+
     fn keyring_attrs(mailbox_id: &MailboxId) -> Vec<(&'static str, String)> {
         vec![
             ("application", "oc-daemon".to_owned()),
@@ -57,25 +82,97 @@ impl KeyStore {
         ]
     }
 
+    fn recorded_backend(&self, mailbox_id: &MailboxId) -> Option<String> {
+        std::fs::read_to_string(self.backend_marker_path(mailbox_id))
+            .ok()
+            .map(|s| s.trim().to_owned())
+    }
+
+    pub fn save_pending_enrollment(&self, pending: &PendingEnrollment) -> anyhow::Result<()> {
+        let json = serde_json::to_vec(pending)?;
+        write_private_atomic(
+            &self.state_dir,
+            &self.pending_enrollment_path(&pending.mailbox_id),
+            &json,
+        )
+    }
+
+    pub fn load_pending_enrollment(
+        &self,
+        mailbox_id: &MailboxId,
+    ) -> anyhow::Result<Option<PendingEnrollment>> {
+        let path = self.pending_enrollment_path(mailbox_id);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(&path)?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    pub fn clear_pending_enrollment(&self, mailbox_id: &MailboxId) {
+        let _ = std::fs::remove_file(self.pending_enrollment_path(mailbox_id));
+    }
+
     pub async fn save(&self, bundle: &AccountSecretBundle) -> anyhow::Result<()> {
         let json = serde_json::to_vec(bundle)?;
-        if self.mode == KeyStoreMode::AutoKeyring
-            && save_oo7(&bundle.mailbox_id, &json).await.is_ok()
-        {
-            // Remove any stale fallback file if keyring succeeded.
-            let _ = std::fs::remove_file(self.fallback_path(&bundle.mailbox_id));
-            return Ok(());
+        if self.mode == KeyStoreMode::AutoKeyring {
+            let prior = self.recorded_backend(&bundle.mailbox_id);
+            match save_oo7(&bundle.mailbox_id, &json).await {
+                Ok(()) => {
+                    write_private_atomic(
+                        &self.state_dir,
+                        &self.backend_marker_path(&bundle.mailbox_id),
+                        b"oo7\n",
+                    )?;
+                    let _ = std::fs::remove_file(self.fallback_path(&bundle.mailbox_id));
+                    return Ok(());
+                }
+                Err(err) => {
+                    // Never silently downgrade an existing oo7 account to plaintext disk!
+                    if prior.as_deref() == Some("oo7") {
+                        anyhow::bail!(
+                            "OS Secret Service keyring (oo7) is unavailable or locked; refusing to downgrade secrets to disk: {err}"
+                        );
+                    }
+                    tracing::warn!(
+                        error = %err,
+                        "oo7 Secret Service unavailable during initial setup; using 0600 file keystore"
+                    );
+                }
+            }
         }
-        write_private_atomic(&self.state_dir, &self.fallback_path(&bundle.mailbox_id), &json)
+        write_private_atomic(
+            &self.state_dir,
+            &self.fallback_path(&bundle.mailbox_id),
+            &json,
+        )?;
+        write_private_atomic(
+            &self.state_dir,
+            &self.backend_marker_path(&bundle.mailbox_id),
+            b"file\n",
+        )?;
+        Ok(())
     }
 
     pub async fn load(&self, mailbox_id: &MailboxId) -> anyhow::Result<Option<AccountSecretBundle>> {
-        if self.mode == KeyStoreMode::AutoKeyring
-            && let Ok(Some(bytes)) = load_oo7(mailbox_id).await
-        {
-            let bundle: AccountSecretBundle = serde_json::from_slice(&bytes)
-                .context("corrupt secret bundle in OS keyring")?;
-            return Ok(Some(bundle));
+        let recorded = self.recorded_backend(mailbox_id);
+        if self.mode == KeyStoreMode::AutoKeyring && recorded.as_deref() != Some("file") {
+            match load_oo7(mailbox_id).await {
+                Ok(Some(bytes)) => {
+                    let bundle: AccountSecretBundle = serde_json::from_slice(&bytes)
+                        .context("corrupt secret bundle in OS keyring")?;
+                    return Ok(Some(bundle));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if recorded.as_deref() == Some("oo7") {
+                        anyhow::bail!(
+                            "OS Secret Service keyring (oo7) is locked or unavailable: {err}"
+                        );
+                    }
+                    tracing::debug!(error = %err, "oo7 lookup skipped; trying file keystore");
+                }
+            }
         }
         let path = self.fallback_path(mailbox_id);
         if !path.is_file() {
@@ -107,6 +204,7 @@ async fn save_oo7(mailbox_id: &MailboxId, secret: &[u8]) -> anyhow::Result<()> {
     let label = format!("OC device secrets ({})", mailbox_id.as_str());
     tokio::time::timeout(Duration::from_secs(2), async move {
         let keyring = oo7::Keyring::new().await?;
+        let _ = keyring.unlock().await;
         let attr_refs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
         keyring
             .create_item(&label, &attr_refs, secret, true)
@@ -122,6 +220,7 @@ async fn load_oo7(mailbox_id: &MailboxId) -> anyhow::Result<Option<Vec<u8>>> {
     let attrs = KeyStore::keyring_attrs(mailbox_id);
     tokio::time::timeout(Duration::from_secs(2), async move {
         let keyring = oo7::Keyring::new().await?;
+        let _ = keyring.unlock().await;
         let attr_refs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let items = keyring.search_items(&attr_refs).await?;
         if let Some(item) = items.first() {
@@ -134,12 +233,26 @@ async fn load_oo7(mailbox_id: &MailboxId) -> anyhow::Result<Option<Vec<u8>>> {
     .map_err(|_| anyhow::anyhow!("oo7 keyring load timed out"))?
 }
 
-fn write_private_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+/// Atomically writes `bytes` to `path` creating the temporary file strictly with mode `0600`
+/// and a random filename (zero `0644 -> 0600` race window).
+pub fn write_private_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let rand_suffix = uuid::Uuid::new_v4().simple().to_string();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let tmp = dir.join(format!(".{file_name}.{rand_suffix}.tmp"));
+
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
     std::fs::rename(&tmp, path)?;
     Ok(())
 }

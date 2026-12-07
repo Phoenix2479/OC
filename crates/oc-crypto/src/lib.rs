@@ -26,10 +26,13 @@ pub use identity::{
     VerifiedPrekeyBundle, format_safety_blocks, safety_fingerprint, verify_prekey_bundle,
 };
 pub use oc_proto::SuiteId;
-pub use pqxdh::{accept_session, accept_session_and_decrypt, initiate_session};
-pub use ratchet::{MAX_SKIP, RatchetSession};
+pub use pqxdh::{
+    accept_session, accept_session_and_decrypt, accept_session_and_decrypt_staged, initiate_session,
+};
+pub use ratchet::{MAX_SKIP, MAX_SKIP_AGE_SECS, RatchetSession};
 pub use roster::{
-    sign_device_roster, sign_group_roster, verify_device_roster_update, verify_group_roster_update,
+    sign_device_roster, sign_group_roster, validate_roster_entry_keys,
+    verify_device_roster_update, verify_group_roster_update,
 };
 
 /// Returns the default cipher suite targeted by Milestone 1.

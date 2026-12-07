@@ -6,9 +6,10 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use oc_crypto::format_safety_blocks;
 use oc_proto::{
-    ConnectionState, ConversationId, ConversationView, DeliveryStatus, EmailAddress, IpcCommand,
-    IpcEvent, IpcResponseData, MessageView, ProfileName, StatusSnapshot,
+    ConnectionState, ConversationId, ConversationKind, ConversationView, DeliveryStatus,
+    EmailAddress, IpcCommand, IpcEvent, IpcResponseData, MessageView, ProfileName, StatusSnapshot,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -33,6 +34,8 @@ pub struct TuiState {
     pub selected_idx: usize,
     pub active_conversation: Option<ConversationId>,
     pub messages: Vec<MessageView>,
+    /// Lines scrolled up from the bottom of the message pane (0 = auto-pinned to latest).
+    pub scroll_from_bottom: u16,
     pub composer: String,
     pub focus: FocusPane,
     pub notice: Option<String>,
@@ -54,6 +57,7 @@ impl TuiState {
             selected_idx: 0,
             active_conversation: None,
             messages: Vec::new(),
+            scroll_from_bottom: 0,
             composer: String::new(),
             focus: FocusPane::Picker,
             notice: None,
@@ -99,15 +103,22 @@ impl TuiState {
 
     pub fn select_by_target(&mut self, target: &str) -> Option<ConversationId> {
         let lower = target.to_ascii_lowercase();
-        if let Some((idx, conv)) = self
+        let found = self
             .conversations
             .iter()
             .enumerate()
-            .find(|(_, c)| c.title.to_ascii_lowercase() == lower)
-        {
+            .find(|(_, c)| c.active && c.title.to_ascii_lowercase() == lower)
+            .or_else(|| {
+                self.conversations
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.title.to_ascii_lowercase() == lower)
+            });
+        if let Some((idx, conv)) = found {
             self.filter.clear();
             self.selected_idx = idx;
             self.active_conversation = Some(conv.conversation_id);
+            self.scroll_from_bottom = 0;
             self.focus = FocusPane::Composer;
             return Some(conv.conversation_id);
         }
@@ -118,12 +129,17 @@ impl TuiState {
     }
 
     /// Applies an incoming live `IpcEvent` from `ocd` to the TUI state.
-    pub fn apply_event(&mut self, event: IpcEvent) {
+    /// Returns `Some(conversation_id)` when an incoming message arrived directly in the
+    /// currently open composer chat so the caller can send `MarkRead` to `ocd`.
+    pub fn apply_event(&mut self, event: IpcEvent) -> Option<ConversationId> {
         match event {
             IpcEvent::MessageReceived {
                 conversation_id,
                 message,
             } => {
+                let viewing_live = self.active_conversation == Some(conversation_id)
+                    && self.focus == FocusPane::Composer;
+                let incoming_in_live_chat = viewing_live && !message.outgoing;
                 if let Some(conv) = self
                     .conversations
                     .iter_mut()
@@ -131,15 +147,16 @@ impl TuiState {
                 {
                     conv.last_message_preview = Some(message.body.clone());
                     conv.last_event_at_ms = Some(message.timestamp_ms);
-                    if self.active_conversation != Some(conversation_id) && !message.outgoing {
+                    if !viewing_live && !message.outgoing {
                         conv.unread_count += 1;
                     }
                 }
-                if self.active_conversation == Some(conversation_id) {
-                    if !self.messages.iter().any(|m| m.id == message.id) {
-                        self.messages.push(message);
-                    }
+                if self.active_conversation == Some(conversation_id)
+                    && !self.messages.iter().any(|m| m.id == message.id)
+                {
+                    self.messages.push(message);
                 }
+                incoming_in_live_chat.then_some(conversation_id)
             }
             IpcEvent::MessageStatus {
                 conversation_id,
@@ -151,6 +168,7 @@ impl TuiState {
                 {
                     msg.status = status;
                 }
+                None
             }
             IpcEvent::ContactUpdated { conversation } => {
                 if let Some(existing) = self
@@ -163,6 +181,7 @@ impl TuiState {
                     self.conversations.push(conversation);
                 }
                 self.clamp_selection();
+                None
             }
             IpcEvent::DeviceAlert {
                 peer,
@@ -171,10 +190,11 @@ impl TuiState {
                 fingerprint,
             } => {
                 self.notice = Some(format!(
-                    "ALERT ({peer}): {reason} for device {} (fp: {}…) — inspect with `ochat verify {peer} {device_id}`",
+                    "ALERT ({peer}): {reason} for device {} (fp: {}…) — inspect with `/verify {peer}` or `ochat verify {peer} {device_id}`",
                     &device_id.to_string()[..8],
                     &fingerprint.as_str()[..12]
                 ));
+                None
             }
             IpcEvent::ConnectionChanged { state, detail } => {
                 if let Some(ref mut st) = self.status {
@@ -183,6 +203,7 @@ impl TuiState {
                 if let Some(d) = detail {
                     self.notice = Some(format!("Connection: {d}"));
                 }
+                None
             }
         }
     }
@@ -256,12 +277,41 @@ impl TuiState {
                 };
                 Ok(ComposerAction::Ipc(IpcCommand::RemoveContact { peer }))
             }
+            "/verify" => {
+                let mut tokens = arg.split_whitespace();
+                match (tokens.next(), tokens.next()) {
+                    (None, _) => {
+                        let peer = self.active_dm_peer()?;
+                        Ok(ComposerAction::Ipc(IpcCommand::ListPeerDevices { peer }))
+                    }
+                    (Some(peer_str), None) => {
+                        let peer = ProfileName::parse(peer_str).map_err(|e| e.to_string())?;
+                        Ok(ComposerAction::Ipc(IpcCommand::ListPeerDevices { peer }))
+                    }
+                    (Some(peer_str), Some(dev_str)) => {
+                        let peer = ProfileName::parse(peer_str).map_err(|e| e.to_string())?;
+                        let device_id = dev_str
+                            .parse()
+                            .map_err(|_| format!("Invalid device UUID '{dev_str}'"))?;
+                        Ok(ComposerAction::Ipc(IpcCommand::VerifyDevice {
+                            peer,
+                            device_id,
+                        }))
+                    }
+                }
+            }
             "/help" => Ok(ComposerAction::Notice(
-                "Commands: /invite [email]  /accept <token>  /email <addr>  /approve  /remove  /quit"
+                "Commands: /invite [email]  /accept <token>  /email <addr>  /approve  /remove  /verify [peer] [device_id]  /quit"
                     .into(),
             )),
             other => Err(format!("Unknown command '{other}'. Type /help for commands.")),
         }
+    }
+
+    /// Switches focus from Picker to Composer (works even when the conversation list is empty
+    /// so fresh accounts can immediately run `/accept`, `/approve`, or `/invite`).
+    pub fn enter_composer(&mut self) {
+        self.focus = FocusPane::Composer;
     }
 
     fn active_dm_peer(&self) -> Result<ProfileName, String> {
@@ -269,7 +319,24 @@ impl TuiState {
             .active_conversation
             .and_then(|cid| self.conversations.iter().find(|c| c.conversation_id == cid))
             .ok_or_else(|| "Select a DM conversation first".to_owned())?;
+        if conv.kind != ConversationKind::Dm {
+            return Err("Active conversation is a group, not a DM".to_owned());
+        }
         ProfileName::parse(&conv.title).map_err(|_| "Active conversation is not a DM".to_owned())
+    }
+}
+
+/// RAII guard restoring cooked mode, normal screen, and cursor even on early return or panic.
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            std::io::stdout(),
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
     }
 }
 
@@ -297,35 +364,31 @@ pub async fn run_tui(socket_path: &Path, initial_target: Option<&str>) -> anyhow
 
     if let Some(target) = initial_target {
         if let Some(cid) = state.select_by_target(target) {
-            load_conversation(&ipc, &mut state, cid).await;
+            open_conversation(&ipc, &mut state, cid).await;
         }
     } else if let Some(first) = state.selected_conversation() {
         let cid = first.conversation_id;
-        state.active_conversation = Some(cid);
-        load_conversation(&ipc, &mut state, cid).await;
+        load_conversation_preview(&ipc, &mut state, cid).await;
     }
 
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    let _terminal_guard = TerminalGuard;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let run_res = run_event_loop(&mut terminal, &mut ipc, &mut state).await;
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-
-    run_res
+    run_event_loop(&mut terminal, &mut ipc, &mut state).await
 }
 
-async fn load_conversation(
+/// Loads messages into the right pane for preview WITHOUT clearing unread counters.
+async fn load_conversation_preview(
     ipc: &LiveIpcSession,
     state: &mut TuiState,
     cid: ConversationId,
 ) {
     state.active_conversation = Some(cid);
+    state.scroll_from_bottom = 0;
     if let Ok(IpcResponseData::Messages { messages }) = ipc
         .request(IpcCommand::GetMessages {
             conversation_id: cid,
@@ -336,6 +399,15 @@ async fn load_conversation(
     {
         state.messages = messages;
     }
+}
+
+/// Explicitly opens a conversation for reading/replying and marks it read in `ocd`.
+async fn open_conversation(
+    ipc: &LiveIpcSession,
+    state: &mut TuiState,
+    cid: ConversationId,
+) {
+    load_conversation_preview(ipc, state, cid).await;
     let _ = ipc
         .request(IpcCommand::MarkRead {
             conversation_id: cid,
@@ -357,7 +429,13 @@ async fn run_event_loop(
 ) -> anyhow::Result<()> {
     while !state.should_quit {
         while let Ok(ev) = ipc.events_rx.try_recv() {
-            state.apply_event(ev);
+            if let Some(cid_to_mark) = state.apply_event(ev) {
+                let _ = ipc
+                    .request(IpcCommand::MarkRead {
+                        conversation_id: cid_to_mark,
+                    })
+                    .await;
+            }
         }
 
         terminal.draw(|f| render_ui(f, state))?;
@@ -374,6 +452,18 @@ async fn run_event_loop(
                     continue;
                 }
 
+                match key.code {
+                    KeyCode::PageUp => {
+                        state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(5);
+                        continue;
+                    }
+                    KeyCode::PageDown => {
+                        state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(5);
+                        continue;
+                    }
+                    _ => {}
+                }
+
                 match state.focus {
                     FocusPane::Picker => match key.code {
                         KeyCode::Esc => {
@@ -382,6 +472,10 @@ async fn run_event_loop(
                             } else {
                                 state.filter.clear();
                                 state.clamp_selection();
+                                if let Some(c) = state.selected_conversation() {
+                                    let cid = c.conversation_id;
+                                    load_conversation_preview(ipc, state, cid).await;
+                                }
                             }
                         }
                         KeyCode::Up => {
@@ -389,7 +483,7 @@ async fn run_event_loop(
                                 state.selected_idx -= 1;
                                 if let Some(c) = state.selected_conversation() {
                                     let cid = c.conversation_id;
-                                    load_conversation(ipc, state, cid).await;
+                                    load_conversation_preview(ipc, state, cid).await;
                                 }
                             }
                         }
@@ -399,27 +493,35 @@ async fn run_event_loop(
                                 state.selected_idx += 1;
                                 if let Some(c) = state.selected_conversation() {
                                     let cid = c.conversation_id;
-                                    load_conversation(ipc, state, cid).await;
+                                    load_conversation_preview(ipc, state, cid).await;
                                 }
                             }
                         }
                         KeyCode::Enter | KeyCode::Tab => {
                             if let Some(c) = state.selected_conversation() {
                                 let cid = c.conversation_id;
-                                load_conversation(ipc, state, cid).await;
-                                state.focus = FocusPane::Composer;
+                                open_conversation(ipc, state, cid).await;
                             }
+                            state.enter_composer();
                         }
                         KeyCode::Backspace => {
                             state.filter.pop();
                             state.clamp_selection();
+                            if let Some(c) = state.selected_conversation() {
+                                let cid = c.conversation_id;
+                                load_conversation_preview(ipc, state, cid).await;
+                            }
+                        }
+                        KeyCode::Char('/') if state.filter.is_empty() => {
+                            state.enter_composer();
+                            state.composer.push('/');
                         }
                         KeyCode::Char(ch) => {
                             state.filter.push(ch);
                             state.clamp_selection();
                             if let Some(c) = state.selected_conversation() {
                                 let cid = c.conversation_id;
-                                load_conversation(ipc, state, cid).await;
+                                load_conversation_preview(ipc, state, cid).await;
                             }
                         }
                         _ => {}
@@ -440,10 +542,53 @@ async fn run_event_loop(
                                 Ok(ComposerAction::Ipc(cmd)) => {
                                     let reload_cid = state.active_conversation;
                                     match ipc.request(cmd).await {
+                                        Ok(IpcResponseData::PeerDevices {
+                                            peer,
+                                            roster_seq,
+                                            devices,
+                                        }) => {
+                                            if devices.is_empty() {
+                                                state.notice =
+                                                    Some(format!("No devices recorded for {peer}."));
+                                            } else {
+                                                let summary = devices
+                                                    .iter()
+                                                    .map(|d| {
+                                                        let tag = if d.trusted {
+                                                            "TRUSTED"
+                                                        } else {
+                                                            "UNVERIFIED"
+                                                        };
+                                                        format!(
+                                                            "{} [{tag}] {}",
+                                                            &d.device_id.to_string()[..8],
+                                                            format_safety_blocks(&d.fingerprint)
+                                                        )
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join(" | ");
+                                                state.notice = Some(format!(
+                                                    "{peer} (roster #{roster_seq}): {summary}"
+                                                ));
+                                            }
+                                        }
+                                        Ok(IpcResponseData::DeviceFingerprint {
+                                            peer,
+                                            device_id,
+                                            fingerprint,
+                                            trusted,
+                                        }) => {
+                                            state.notice = Some(format!(
+                                                "Verified {peer} {} (trusted={trusted}): {}",
+                                                &device_id.to_string()[..8],
+                                                format_safety_blocks(&fingerprint)
+                                            ));
+                                        }
                                         Ok(_) => {
                                             state.notice = None;
+                                            state.scroll_from_bottom = 0;
                                             if let Some(cid) = reload_cid {
-                                                load_conversation(ipc, state, cid).await;
+                                                open_conversation(ipc, state, cid).await;
                                             }
                                         }
                                         Err(err) => {
@@ -587,47 +732,64 @@ fn render_ui(f: &mut Frame<'_>, state: &TuiState) {
         })
         .unwrap_or_else(|| "No conversation selected".into());
 
-    let msg_lines: Vec<Line<'_>> = state
-        .messages
-        .iter()
-        .map(|m| {
-            let who = if m.outgoing {
-                "you".to_owned()
-            } else {
-                m.sender.to_string()
+    let mut msg_lines: Vec<Line<'_>> = Vec::new();
+    for m in &state.messages {
+        let who = if m.outgoing {
+            "you".to_owned()
+        } else {
+            m.sender.to_string()
+        };
+        let status_tag = if m.outgoing {
+            let lbl = match m.status {
+                DeliveryStatus::Queued => "Queued",
+                DeliveryStatus::Sent => "At mailbox",
+                DeliveryStatus::Delivered => "Delivered",
+                DeliveryStatus::Rejected => "Rejected",
+                DeliveryStatus::Cancelled => "Cancelled",
+                DeliveryStatus::Expired => "Expired",
             };
-            let status_tag = if m.outgoing {
-                let lbl = match m.status {
-                    DeliveryStatus::Queued => "Queued",
-                    DeliveryStatus::Sent => "At mailbox",
-                    DeliveryStatus::Delivered => "Delivered",
-                    DeliveryStatus::Rejected => "Rejected",
-                    DeliveryStatus::Cancelled => "Cancelled",
-                    DeliveryStatus::Expired => "Expired",
-                };
-                format!("  [{lbl} {}]", &m.id.to_string()[..8])
-            } else {
-                String::new()
-            };
-            Line::from(vec![
-                Span::styled(
+            format!("  [{lbl} {}]", &m.id.to_string()[..8])
+        } else {
+            String::new()
+        };
+        let body_lines: Vec<&str> = m.body.split('\n').collect();
+        let last_idx = body_lines.len().saturating_sub(1);
+        for (i, part) in body_lines.into_iter().enumerate() {
+            let mut spans = Vec::new();
+            if i == 0 {
+                spans.push(Span::styled(
                     format!("{who}: "),
                     Style::default()
                         .fg(if m.outgoing { Color::Green } else { Color::Yellow })
                         .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(m.body.clone()),
-                Span::styled(status_tag, Style::default().fg(Color::DarkGray)),
-            ])
-        })
-        .collect();
+                ));
+            } else {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(Span::raw(part.to_owned()));
+            if i == last_idx && !status_tag.is_empty() {
+                spans.push(Span::styled(
+                    status_tag.clone(),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            msg_lines.push(Line::from(spans));
+        }
+    }
 
-    f.render_widget(
-        Paragraph::new(msg_lines)
-            .wrap(Wrap { trim: false })
-            .block(Block::default().borders(Borders::ALL).title(conv_title)),
-        right_chunks[0],
-    );
+    let inner_width = right_chunks[0].width.saturating_sub(2).max(1) as usize;
+    let inner_height = right_chunks[0].height.saturating_sub(2);
+    let total_lines: u16 = msg_lines
+        .iter()
+        .map(|l| l.width().max(1).div_ceil(inner_width))
+        .sum::<usize>()
+        .min(u16::MAX as usize) as u16;
+    let max_scroll = total_lines.saturating_sub(inner_height);
+    let scroll_y = max_scroll.saturating_sub(state.scroll_from_bottom);
+    let msg_paragraph = Paragraph::new(msg_lines)
+        .wrap(Wrap { trim: false })
+        .block(Block::default().borders(Borders::ALL).title(conv_title));
+    f.render_widget(msg_paragraph.scroll((scroll_y, 0)), right_chunks[0]);
 
     let comp_border = if state.focus == FocusPane::Composer {
         Style::default().fg(Color::Green)
