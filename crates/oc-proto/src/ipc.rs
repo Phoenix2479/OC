@@ -1,0 +1,183 @@
+use serde::{Deserialize, Serialize};
+
+use crate::id::{
+    Address, ConversationId, DeviceId, EmailAddress, MailboxId, MessageId, ProfileName, Sha256Hex,
+};
+use crate::validate::{ConversationKind, DeliveryStatus, MessageKind};
+
+/// Maximum single NDJSON line accepted over `$XDG_RUNTIME_DIR/oc/daemon.sock` (1 MiB).
+pub const IPC_MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// Client-to-daemon NDJSON request wrapper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcRequest {
+    pub id: u64,
+    #[serde(flatten)]
+    pub command: IpcCommand,
+}
+
+/// Commands exposed by `ocd` over the local same-user Unix socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum IpcCommand {
+    Status,
+    ListConversations,
+    GetMessages {
+        conversation_id: ConversationId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_seq: Option<i64>,
+        #[serde(default = "default_page_limit")]
+        limit: u32,
+    },
+    SendText {
+        conversation_id: ConversationId,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<MessageId>,
+    },
+    MarkRead {
+        conversation_id: ConversationId,
+    },
+    CreateGroup {
+        name: String,
+        members: Vec<ProfileName>,
+    },
+    ApproveContact {
+        peer: ProfileName,
+    },
+    RemoveContact {
+        peer: ProfileName,
+    },
+    InviteEmail {
+        email: EmailAddress,
+    },
+    AcceptInvite {
+        token: String,
+    },
+    SetContactEmail {
+        peer: ProfileName,
+        email: EmailAddress,
+    },
+    VerifyDevice {
+        peer: ProfileName,
+        device_id: DeviceId,
+    },
+    Subscribe,
+}
+
+fn default_page_limit() -> u32 {
+    50
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionState {
+    Connected,
+    Reconnecting,
+    Offline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusSnapshot {
+    pub mailbox_id: MailboxId,
+    pub profile: ProfileName,
+    pub device_id: DeviceId,
+    pub mailbox_url: String,
+    pub connection: ConnectionState,
+    pub total_unread: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationView {
+    pub mailbox_id: MailboxId,
+    pub conversation_id: ConversationId,
+    pub kind: ConversationKind,
+    pub title: String,
+    pub members: Vec<Address>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<EmailAddress>,
+    pub active: bool,
+    pub verified: bool,
+    pub unread_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageView {
+    pub seq: i64,
+    pub id: MessageId,
+    pub conversation_id: ConversationId,
+    pub sender: Address,
+    pub outgoing: bool,
+    pub kind: MessageKind,
+    pub body: String,
+    pub status: DeliveryStatus,
+    pub timestamp_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<MessageId>,
+}
+
+/// Daemon-to-client NDJSON response wrapper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcResponse {
+    pub id: u64,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<IpcResponseData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcResponseData {
+    Status(StatusSnapshot),
+    Conversations {
+        conversations: Vec<ConversationView>,
+    },
+    Messages {
+        messages: Vec<MessageView>,
+    },
+    Queued {
+        id: MessageId,
+    },
+    Ok,
+    DeviceFingerprint {
+        peer: ProfileName,
+        device_id: DeviceId,
+        fingerprint: Sha256Hex,
+        trusted: bool,
+    },
+}
+
+/// Live push events emitted by `ocd` to subscribed clients (`oc` TUI & future Qt Quick GUI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum IpcEvent {
+    MessageReceived {
+        conversation_id: ConversationId,
+        message: MessageView,
+    },
+    MessageStatus {
+        conversation_id: ConversationId,
+        id: MessageId,
+        status: DeliveryStatus,
+    },
+    ContactUpdated {
+        conversation: ConversationView,
+    },
+    DeviceAlert {
+        peer: ProfileName,
+        reason: String,
+        device_id: DeviceId,
+        fingerprint: Sha256Hex,
+    },
+    ConnectionChanged {
+        state: ConnectionState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+}

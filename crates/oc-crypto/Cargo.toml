@@ -1,0 +1,14 @@
+[package]
+name = "oc-crypto"
+description = "Hybrid PQC (PQXDH + Signal Double Ratchet) and signed roster verification for OC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oc-proto.workspace = true
+thiserror.workspace = true

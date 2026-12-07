@@ -1,0 +1,31 @@
+//! Shared protocol types, boundary validation, signed roster schemas, wire DTOs,
+//! and local daemon NDJSON IPC contracts for `OC`.
+
+pub mod error;
+pub mod id;
+pub mod ipc;
+pub mod roster;
+pub mod validate;
+pub mod wire;
+
+pub use error::ProtoError;
+pub use id::{
+    Address, ClaimId, ConversationId, DeviceId, EmailAddress, EnrollUri, EpochId, MailboxId,
+    MessageId, PermitId, ProfileName, Sha256Hex, validate_mailbox_origin,
+};
+pub use ipc::{
+    ConnectionState, ConversationView, IPC_MAX_LINE_BYTES, IpcCommand, IpcEvent, IpcRequest,
+    IpcResponse, IpcResponseData, MessageView, StatusSnapshot,
+};
+pub use roster::{DeviceRoster, GroupRoster, OneTimePrekey, PrekeyBundle, RosterDeviceEntry};
+pub use validate::{
+    ConversationKind, DeliveryStatus, MAX_GROUP_MEMBERS, MAX_TEXT_BYTES, MAX_WRAPPED_KEYS,
+    MessageKind, SuiteId, validate_chat_text,
+};
+pub use wire::{
+    AcceptInviteRequest, AcceptInviteResponse, BodyAadContext, ContactsResponse,
+    ConversationSummaryWire, DeviceBundlesResponse, EnrollClaimRequest, EnrollClaimResponse,
+    InboxEnvelope, InboxResponse, InviteRequest, PlaintextFrame, PqxdhInitHeader, RatchetHeader,
+    ReceiptItem, ReceiptsRequest, ReceiptsResponse, SendMessageRequest, SendMessageResponse,
+    ServerStreamEvent, StaleDevicesError, WrappedKeyEntry, WrapperAadContext,
+};
