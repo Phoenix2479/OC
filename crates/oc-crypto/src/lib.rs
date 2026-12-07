@@ -1,12 +1,36 @@
-//! Cryptographic engine for `OC` (implemented in Phase 1B).
+//! Cryptographic engine for `OC` (`suite_id = 1`).
 //!
-//! Planned `suite_id = 1` construction (pending final review before Phase 1B):
-//! - Signal PQXDH (`X25519` + `ML-KEM-768` + `Ed25519` + `HKDF-SHA256`)
-//! - Signal Double Ratchet (`X25519` + `ChaCha20-Poly1305`)
-//! - Two-layer authenticated envelope (`BodyAAD` + `WrapperAAD` with `body_hash`)
-//! - Signed `DeviceRoster` and `GroupRoster` verification
+//! Implements:
+//! - Device identity (`Ed25519` + `X25519`), signed prekeys (`X25519` + `ML-KEM-768`),
+//!   and signed one-time prekeys (`OPK_dh` + `OPK_pq`).
+//! - Cryptographically signed `DeviceRoster` and `GroupRoster` verification (zero server trust).
+//! - Exact Signal PQXDH offline hybrid post-quantum handshake (`X25519` + `ML-KEM-768` + `HKDF-SHA256`).
+//! - Exact Signal Double Ratchet (`X25519` + `ChaCha20-Poly1305`) with transactional decryption.
+//! - Two-layer authenticated envelope (`BodyAAD` + `WrapperAAD` + constant-time `body_hash` binding).
 
-use oc_proto::SuiteId;
+pub mod encoding;
+pub mod envelope;
+pub mod error;
+pub mod identity;
+pub mod pqxdh;
+pub mod ratchet;
+pub mod roster;
+
+pub use envelope::{
+    EncryptedBody, WrapContext, decrypt_inbox_envelope, decrypt_shared_body, encrypt_shared_body,
+    sha256_digest_hex, unwrap_content_key, wrap_content_key,
+};
+pub use error::CryptoError;
+pub use identity::{
+    DeviceSecrets, OneTimePrekeySecret, SignedPrekeySecret, VerifiedOneTimePrekey,
+    VerifiedPrekeyBundle, format_safety_blocks, safety_fingerprint, verify_prekey_bundle,
+};
+pub use oc_proto::SuiteId;
+pub use pqxdh::{accept_session, accept_session_and_decrypt, initiate_session};
+pub use ratchet::{MAX_SKIP, RatchetSession};
+pub use roster::{
+    sign_device_roster, sign_group_roster, verify_device_roster_update, verify_group_roster_update,
+};
 
 /// Returns the default cipher suite targeted by Milestone 1.
 pub fn default_suite() -> SuiteId {

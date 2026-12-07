@@ -7,12 +7,14 @@ use crate::id::{ConversationId, DeviceId, ProfileName};
 use crate::validate::MAX_GROUP_MEMBERS;
 
 /// Single-use prekey pair (classical X25519 + post-quantum ML-KEM-768),
-/// base64url-encoded without padding on the wire.
+/// base64url-encoded without padding on the wire, signed by `IK_sign` so a
+/// compromised mailbox server cannot substitute an attacker's ML-KEM key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OneTimePrekey {
     pub opk_id: u32,
     pub opk_dh_pub: String,
     pub opk_pq_pub: String,
+    pub sig: String,
 }
 
 /// Public key material uploaded by a device and fetched by peers before initiating PQXDH.
