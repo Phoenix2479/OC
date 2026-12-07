@@ -19,19 +19,35 @@ oc-proto = { path = "crates/oc-proto" }
 oc-crypto = { path = "crates/oc-crypto" }
 
 anyhow = "1"
+axum = { version = "0.8", features = ["ws", "json"] }
 base64 = "0.22"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = { version = "3.0", features = ["zeroize"] }
+futures-util = "0.3"
 getrandom = "0.4"
 hkdf = "0.13"
 hmac = "0.13"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
+rcgen = "0.14"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+socket2 = { version = "0.6", features = ["all"] }
 subtle = "2"
 thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "signal", "time", "fs", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 x25519-dalek = { version = "3.0", features = ["static_secrets", "getrandom", "zeroize"] }
