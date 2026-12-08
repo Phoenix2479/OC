@@ -664,3 +664,183 @@ async fn phase_2_review_regression_host_setup_second_mailbox_preserves_primary()
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[test]
+fn tui_erase_confirmation_guard_and_ocbackup_and_ochat_erase_binaries() {
+    use ocd::LocalStore;
+
+    // 1. TUI `/erase` and `/erase-all` require explicit `confirm` word to prevent accidental wipes!
+    let mut state = TuiState::new();
+    let cid = ConversationId::new_v4();
+    state.conversations = vec![ConversationView {
+        mailbox_id: MailboxId::primary(),
+        conversation_id: cid,
+        kind: ConversationKind::Dm,
+        title: "bob".into(),
+        members: vec![Address::parse("alice").unwrap(), Address::parse("bob").unwrap()],
+        email: None,
+        active: true,
+        verified: true,
+        unread_count: 1,
+        last_message_preview: Some("secret".into()),
+        last_event_at_ms: Some(1_000),
+    }];
+    state.active_mailbox = Some(MailboxId::primary());
+    state.active_conversation = Some(cid);
+    state.messages = vec![MessageView {
+        seq: 1,
+        id: MessageId::new_v4(),
+        conversation_id: cid,
+        sender: Address::parse("bob").unwrap(),
+        outgoing: false,
+        kind: MessageKind::Text,
+        body: "secret".into(),
+        status: DeliveryStatus::Delivered,
+        timestamp_ms: 1_000,
+        reply_to: None,
+    }];
+
+    assert!(matches!(
+        state.parse_composer_action("/erase").unwrap(),
+        ComposerAction::Notice(ref s) if s.contains("/erase confirm")
+    ));
+    assert_eq!(
+        state.parse_composer_action("/erase confirm").unwrap(),
+        ComposerAction::Ipc(IpcCommand::EraseConversation {
+            conversation_id: cid,
+        })
+    );
+    assert!(matches!(
+        state.parse_composer_action("/erase-all").unwrap(),
+        ComposerAction::Notice(ref s) if s.contains("/erase-all confirm")
+    ));
+    assert_eq!(
+        state.parse_composer_action("/erase-all confirm").unwrap(),
+        ComposerAction::Ipc(IpcCommand::EraseAll)
+    );
+
+    // Live ConversationErased clears state.messages & unread preview cleanly!
+    state.apply_event(IpcEvent::ConversationErased {
+        mailbox_id: Some(MailboxId::primary()),
+        conversation_id: cid,
+    });
+    assert!(state.messages.is_empty());
+    assert_eq!(state.conversations[0].unread_count, 0);
+    assert!(state.conversations[0].last_message_preview.is_none());
+
+    // 2. End-to-end `ocbackup` CLI binary (`export` to directory, `inspect`, `import`) + `ochat erase`!
+    let work_dir = std::env::temp_dir().join(format!("oc-cli-backup-{}", uuid::Uuid::new_v4()));
+    let src_state = work_dir.join("src_state");
+    let backup_dir = work_dir.join("usb_drive");
+    let restored_state = work_dir.join("restored_state");
+    std::fs::create_dir_all(&src_state).unwrap();
+    std::fs::create_dir_all(&backup_dir).unwrap();
+
+    let store = LocalStore::open(src_state.join("client.db")).unwrap();
+    store
+        .set_contact_email(
+            &MailboxId::primary(),
+            &ProfileName::parse("bob").unwrap(),
+            &EmailAddress::parse("bob@example.com").unwrap(),
+        )
+        .unwrap();
+    store
+        .sync_conversations(
+            &MailboxId::primary(),
+            &ProfileName::parse("alice").unwrap(),
+            &[ConversationSummaryWire {
+                conversation_id: cid,
+                kind: ConversationKind::Dm,
+                epoch: EpochId::new_v4(),
+                peer: Some(ProfileName::parse("bob").unwrap()),
+                group_roster: None,
+            }],
+        )
+        .unwrap();
+
+    let ocbackup_bin = env!("CARGO_BIN_EXE_ocbackup");
+    let ochat_bin = env!("CARGO_BIN_EXE_ochat");
+
+    let exp = std::process::Command::new(ocbackup_bin)
+        .env("OC_TEST_PASS", "super-secret-passphrase")
+        .args([
+            "--state",
+            src_state.to_str().unwrap(),
+            "--passphrase-env",
+            "OC_TEST_PASS",
+            "export",
+            backup_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exp.status.success(),
+        "ocbackup export failed: {}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    let archive = std::fs::read_dir(&backup_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("ocbackup"))
+        .expect("timestamped .ocbackup file created in destination directory");
+
+    let insp = std::process::Command::new(ocbackup_bin)
+        .env("OC_TEST_PASS", "super-secret-passphrase")
+        .args([
+            "--passphrase-env",
+            "OC_TEST_PASS",
+            "inspect",
+            archive.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_out = String::from_utf8_lossy(&insp.stdout);
+    assert!(insp_out.contains("Contacts: 1") && insp_out.contains("Conversations: 1"));
+
+    let imp = std::process::Command::new(ocbackup_bin)
+        .env("OC_TEST_PASS", "super-secret-passphrase")
+        .args([
+            "--state",
+            restored_state.to_str().unwrap(),
+            "--passphrase-env",
+            "OC_TEST_PASS",
+            "import",
+            archive.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        imp.status.success(),
+        "ocbackup import failed: {}",
+        String::from_utf8_lossy(&imp.stderr)
+    );
+    let restored_store = LocalStore::open(restored_state.join("client.db")).unwrap();
+    assert_eq!(restored_store.list_conversation_views().unwrap().len(), 1);
+
+    // Panic wipe (`ochat erase --all --nuke-identity --yes`) shreds `restored_state/client.db`!
+    let sock_none = work_dir.join("none.sock");
+    let nuke = std::process::Command::new(ochat_bin)
+        .args([
+            "--state",
+            restored_state.to_str().unwrap(),
+            "--socket",
+            sock_none.to_str().unwrap(),
+            "--file-keystore",
+            "erase",
+            "--all",
+            "--nuke-identity",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        nuke.status.success(),
+        "ochat erase --all --nuke-identity failed: {}",
+        String::from_utf8_lossy(&nuke.stderr)
+    );
+    assert!(!restored_state.join("client.db").exists());
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

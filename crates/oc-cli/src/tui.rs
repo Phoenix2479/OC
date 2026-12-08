@@ -262,6 +262,49 @@ impl TuiState {
                 }
                 None
             }
+            IpcEvent::ConversationErased {
+                mailbox_id,
+                conversation_id,
+            } => {
+                if let Some(conv) = self.conversations.iter_mut().find(|c| {
+                    c.conversation_id == conversation_id
+                        && mailbox_id
+                            .as_ref()
+                            .map(|m| &c.mailbox_id == m)
+                            .unwrap_or(true)
+                }) {
+                    conv.unread_count = 0;
+                    conv.last_message_preview = None;
+                    conv.last_event_at_ms = None;
+                }
+                if self.matches_active_conv(mailbox_id.as_ref(), conversation_id) {
+                    self.messages.clear();
+                    self.scroll_from_bottom = 0;
+                }
+                None
+            }
+            IpcEvent::AllHistoryErased { mailbox_id } => {
+                for conv in &mut self.conversations {
+                    if mailbox_id
+                        .as_ref()
+                        .map(|m| &conv.mailbox_id == m)
+                        .unwrap_or(true)
+                    {
+                        conv.unread_count = 0;
+                        conv.last_message_preview = None;
+                        conv.last_event_at_ms = None;
+                    }
+                }
+                if mailbox_id
+                    .as_ref()
+                    .map(|m| self.active_mailbox.as_ref() == Some(m))
+                    .unwrap_or(true)
+                {
+                    self.messages.clear();
+                    self.scroll_from_bottom = 0;
+                }
+                None
+            }
         }
     }
 
@@ -570,8 +613,33 @@ impl TuiState {
                     Ok(ComposerAction::SetMailbox(mid))
                 }
             }
+            "/erase" => {
+                let conv_id = self
+                    .active_conversation
+                    .ok_or_else(|| "Select a conversation first.".to_owned())?;
+                if arg.eq_ignore_ascii_case("confirm") {
+                    Ok(ComposerAction::Ipc(IpcCommand::EraseConversation {
+                        conversation_id: conv_id,
+                    }))
+                } else {
+                    Ok(ComposerAction::Notice(
+                        "Confirm local erase: type `/erase confirm` to permanently wipe this chat & its downloads on THIS device."
+                            .into(),
+                    ))
+                }
+            }
+            "/erase-all" => {
+                if arg.eq_ignore_ascii_case("confirm") {
+                    Ok(ComposerAction::Ipc(IpcCommand::EraseAll))
+                } else {
+                    Ok(ComposerAction::Notice(
+                        "Confirm FULL erase: type `/erase-all confirm` to permanently wipe ALL local chat history & downloads on THIS device."
+                            .into(),
+                    ))
+                }
+            }
             "/help" => Ok(ComposerAction::Notice(
-                "Commands: /invite-code  /accept <tok>  /approve  /remove  /verify  /group <create|add|remove|info>  /permit <grant|revoke|list>  /send-file <path>  /send-voice <path>  /save [id] [dir]  /mailbox [id]  /quit"
+                "Commands: /invite-code  /accept <tok>  /approve  /remove  /verify  /group <create|add|remove|info>  /permit <grant|revoke|list>  /send-file <path>  /send-voice <path>  /save [id] [dir]  /erase  /erase-all  /mailbox [id]  /quit"
                     .into(),
             )),
             other => Err(format!("Unknown command '{other}'. Type /help for commands.")),
@@ -1106,6 +1174,7 @@ async fn run_event_loop(
                                 Ok(ComposerAction::Ipc(cmd)) => {
                                     let reload_cid = state.active_conversation;
                                     let target_mb = match &cmd {
+                                        IpcCommand::EraseAll => None,
                                         IpcCommand::AcceptInvite { .. }
                                         | IpcCommand::IssueInviteCode
                                         | IpcCommand::CreateGroup { .. } => state
@@ -1174,6 +1243,16 @@ async fn run_event_loop(
                                         }) => {
                                             state.notice = Some(format!(
                                                 "Saved '{filename}' ({size_bytes}B, mode 0600) to {path}"
+                                            ));
+                                        }
+                                        Ok(IpcResponseData::Erased {
+                                            messages_deleted,
+                                            files_shredded,
+                                        }) => {
+                                            state.messages.clear();
+                                            state.scroll_from_bottom = 0;
+                                            state.notice = Some(format!(
+                                                "Erased locally: {messages_deleted} message(s) wiped, {files_shredded} file(s) shredded."
                                             ));
                                         }
                                         Ok(_) => {

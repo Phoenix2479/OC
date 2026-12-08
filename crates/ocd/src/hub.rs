@@ -228,6 +228,11 @@ impl DaemonHub {
         }
         Ok(())
     }
+
+    /// Broadcasts a hub-level IPC event to all connected TUI/GUI subscribers.
+    pub fn emit_event(&self, event: IpcEvent) {
+        let _ = self.events_tx.send(event);
+    }
 }
 
 fn spawn_event_forwarder(

@@ -2017,6 +2017,142 @@ impl LocalStore {
         tx.commit()?;
         Ok(())
     }
+
+    /// Permanently erases all local messages, drafts, outbox entries, and media attachment rows
+    /// for `(mailbox_id, conversation_id)`, shreds any locally downloaded files belonging to that
+    /// conversation, and overwrites freed SQLite pages via `PRAGMA secure_delete = ON; VACUUM;`.
+    /// Leaves the conversation's active encrypted session intact so chatting can continue cleanly.
+    pub fn erase_conversation(
+        &self,
+        mailbox_id: &MailboxId,
+        conversation_id: ConversationId,
+    ) -> anyhow::Result<(u64, u64)> {
+        let mut conn = self.connect()?;
+        conn.pragma_update(None, "secure_delete", "ON")?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let local_paths: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT local_path FROM media_attachments
+                 WHERE mailbox_id = ?1 AND conversation_id = ?2 AND local_path IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(
+                params![mailbox_id.as_str(), conversation_id.to_string()],
+                |r| r.get(0),
+            )?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let messages_deleted = tx.execute(
+            "DELETE FROM messages WHERE mailbox_id = ?1 AND conversation_id = ?2",
+            params![mailbox_id.as_str(), conversation_id.to_string()],
+        )? as u64;
+        tx.execute(
+            "DELETE FROM outbox WHERE mailbox_id = ?1 AND conversation_id = ?2",
+            params![mailbox_id.as_str(), conversation_id.to_string()],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_drafts WHERE mailbox_id = ?1 AND conversation_id = ?2",
+            params![mailbox_id.as_str(), conversation_id.to_string()],
+        )?;
+        tx.execute(
+            "DELETE FROM media_attachments WHERE mailbox_id = ?1 AND conversation_id = ?2",
+            params![mailbox_id.as_str(), conversation_id.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE conversations SET unread_count = 0
+             WHERE mailbox_id = ?1 AND conversation_id = ?2",
+            params![mailbox_id.as_str(), conversation_id.to_string()],
+        )?;
+        tx.commit()?;
+
+        let _ = conn.execute_batch("VACUUM;");
+
+        let mut files_shredded = 0u64;
+        for p in local_paths {
+            if crate::backup::shred_file(Path::new(&p)) {
+                files_shredded += 1;
+            }
+        }
+        Ok((messages_deleted, files_shredded))
+    }
+
+    /// Permanently erases ALL local chat messages, drafts, outbox entries, pending envelopes,
+    /// and media metadata across all mailboxes (or scoped to `mailbox_id` when provided), shreds
+    /// downloaded files, and runs `PRAGMA secure_delete = ON; VACUUM;` on `client.db`.
+    pub fn erase_all_history(
+        &self,
+        mailbox_id: Option<&MailboxId>,
+    ) -> anyhow::Result<(u64, u64)> {
+        let mut conn = self.connect()?;
+        conn.pragma_update(None, "secure_delete", "ON")?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let (messages_deleted, local_paths): (u64, Vec<String>) = if let Some(mb) = mailbox_id {
+            let paths: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT local_path FROM media_attachments
+                     WHERE mailbox_id = ?1 AND local_path IS NOT NULL",
+                )?;
+                let rows = stmt.query_map(params![mb.as_str()], |r| r.get(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let deleted = tx.execute(
+                "DELETE FROM messages WHERE mailbox_id = ?1",
+                params![mb.as_str()],
+            )? as u64;
+            tx.execute("DELETE FROM outbox WHERE mailbox_id = ?1", params![mb.as_str()])?;
+            tx.execute(
+                "DELETE FROM pending_drafts WHERE mailbox_id = ?1",
+                params![mb.as_str()],
+            )?;
+            tx.execute(
+                "DELETE FROM pending_envelopes WHERE mailbox_id = ?1",
+                params![mb.as_str()],
+            )?;
+            tx.execute(
+                "DELETE FROM media_attachments WHERE mailbox_id = ?1",
+                params![mb.as_str()],
+            )?;
+            tx.execute(
+                "UPDATE conversations SET unread_count = 0 WHERE mailbox_id = ?1",
+                params![mb.as_str()],
+            )?;
+            (deleted, paths)
+        } else {
+            let paths: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT local_path FROM media_attachments WHERE local_path IS NOT NULL",
+                )?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let deleted = tx.execute("DELETE FROM messages", [])? as u64;
+            tx.execute("DELETE FROM outbox", [])?;
+            tx.execute("DELETE FROM pending_drafts", [])?;
+            tx.execute("DELETE FROM pending_envelopes", [])?;
+            tx.execute("DELETE FROM media_attachments", [])?;
+            tx.execute("UPDATE conversations SET unread_count = 0", [])?;
+            (deleted, paths)
+        };
+        tx.commit()?;
+
+        let _ = conn.execute_batch("VACUUM;");
+
+        let mut files_shredded = 0u64;
+        for p in local_paths {
+            if crate::backup::shred_file(Path::new(&p)) {
+                files_shredded += 1;
+            }
+        }
+        // On full erase (all mailboxes), also shred any remaining files in `<state_dir>/downloads/`.
+        if mailbox_id.is_none()
+            && let Some(state_dir) = self.db_path.parent()
+        {
+            files_shredded += crate::backup::shred_directory_files(&state_dir.join("downloads"));
+        }
+        Ok((messages_deleted, files_shredded))
+    }
 }
 
 fn parse_local_conversation(

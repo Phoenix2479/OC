@@ -17,6 +17,10 @@ path = "src/bin/oc.rs"
 name = "ochat"
 path = "src/bin/ochat.rs"
 
+[[bin]]
+name = "ocbackup"
+path = "src/bin/ocbackup.rs"
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

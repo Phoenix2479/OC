@@ -242,6 +242,31 @@ impl KeyStore {
         }
         Ok(out)
     }
+
+    /// Permanently deletes secrets for `mailbox_ids` from the OS keyring (`oo7`) and shreds all
+    /// local fallback/marker/pending files. Returns `(files_shredded, keyring_entries_deleted)`.
+    pub async fn wipe_mailboxes(&self, mailbox_ids: &[MailboxId]) -> (u64, u64) {
+        let mut files = 0u64;
+        let mut keyring_deleted = 0u64;
+        for mid in mailbox_ids {
+            if self.mode == KeyStoreMode::AutoKeyring
+                && let Ok(deleted) = delete_oo7(mid).await
+            {
+                keyring_deleted += deleted;
+            }
+            for p in [
+                self.fallback_path(mid),
+                self.backend_marker_path(mid),
+                self.pending_enrollment_path(mid),
+                self.pending_cert_rotation_path(mid),
+            ] {
+                if crate::backup::shred_file(&p) {
+                    files += 1;
+                }
+            }
+        }
+        (files, keyring_deleted)
+    }
 }
 
 const OO7_B64U_PREFIX: &str = "oc-b64u:";
@@ -292,6 +317,23 @@ async fn load_oo7(mailbox_id: &MailboxId) -> anyhow::Result<Option<Vec<u8>>> {
     })
     .await
     .map_err(|_| anyhow::anyhow!("oo7 keyring load timed out"))?
+}
+
+async fn delete_oo7(mailbox_id: &MailboxId) -> anyhow::Result<u64> {
+    let attrs = KeyStore::keyring_attrs(mailbox_id);
+    tokio::time::timeout(Duration::from_secs(2), async move {
+        let keyring = oo7::Keyring::new().await?;
+        let _ = keyring.unlock().await;
+        let attr_refs: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let items = keyring.search_items(&attr_refs).await?;
+        let count = items.len() as u64;
+        if count > 0 {
+            keyring.delete(&attr_refs).await?;
+        }
+        Ok::<u64, anyhow::Error>(count)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("oo7 keyring delete timed out"))?
 }
 
 /// Atomically writes `bytes` to `path` creating the temporary file strictly with mode `0600`

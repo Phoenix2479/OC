@@ -81,23 +81,40 @@ sudo rm -f /var/lib/oc-server/mailbox.db-wal /var/lib/oc-server/mailbox.db-shm
 sudo systemctl start oc-server.service
 ```
 
-### Backing Up Client History (`ocd`)
+### Backing Up & Restoring Client History (`ocbackup`)
+
+Use `ocbackup` (or `ochat backup`) to export a **passphrase-encrypted** (`PBKDF2-HMAC-SHA256` 600,000 rounds + `ChaCha20-Poly1305`, mode `0600`) archive of your readable chat history, conversations, contact emails, and optionally saved downloads to any destination (USB drive, external disk, Syncthing folder, etc.):
 
 ```bash
-BACKUP_DIR="$HOME/.local/share/oc-backups/$(date +%F)"
-install -d -m 0700 "$BACKUP_DIR"
-sqlite3 "$HOME/.local/state/oc/client.db" ".backup '${BACKUP_DIR}/client.db'"
-chmod 0600 "${BACKUP_DIR}/client.db"
+# Export to a destination folder (creates a timestamped .ocbackup file) or explicit path:
+ocbackup export ~/Backups/
+ocbackup export /run/media/$USER/USB/my-chats.ocbackup --include-downloads
+
+# Verify an archive without touching local state:
+ocbackup inspect /run/media/$USER/USB/my-chats.ocbackup
+
+# After reinstalling Omarchy or switching laptops:
+# 1. Pair a brand-new device first (`ochat pair ...` or `ochat setup`)
+# 2. Import your encrypted history idempotently:
+ocbackup import /run/media/$USER/USB/my-chats.ocbackup
 ```
 
-> **Important (Double Ratchet safety):** Never restore an *old* `client.db` on an actively running device while keeping the same `device_id`, or your Double Ratchet counters will fall behind your peers' ratchets. To recover a lost machine cleanly, **pair it as a new device** (`ochat pair`) and revoke the lost device from another trusted device (`ochat device revoke <old-device-id>`).
+> **Important (Double Ratchet safety):** `ocbackup` intentionally **never** exports device private keys or live Double Ratchet sessions. Restoring after an OS reinstall always pairs a fresh device identity and merges your readable history cleanly without ratchet-clone hazards.
+
+### Local Secure Erase (`ochat erase` & TUI `/erase`)
+
+- **Single chat (in TUI):** Type `/erase` then `/erase confirm` inside `oc` (or `ochat erase --chat <target>`) to wipe all local messages and shred downloaded attachments for that chat (`PRAGMA secure_delete = ON; VACUUM;`) while keeping the encrypted session active.
+- **All local chat history:** Type `/erase-all` then `/erase-all confirm` inside `oc` (or `ochat erase --all`) to wipe all local messages and shred `<state>/downloads/`.
+- **Full panic wipe (history + keys + database):** Run `ochat erase --all --nuke-identity` to also delete device keys from the OS keyring (`oo7`) and shred `secrets.*.json` and `client.db`.
+
+> Note: Local erase affects **your device only**—it cannot delete messages already decrypted on another participant's machine. On modern SSDs / copy-on-write filesystems, pair local erase with full-disk encryption (LUKS, Omarchy's default).
 
 ---
 
 ## 4. Arch Linux / Omarchy Packaging (`x86_64` & `aarch64`)
 
 See [packaging/arch/PKGBUILD](../packaging/arch/PKGBUILD) for the native Arch package installing:
-- `/usr/bin/{oc,ochat,ocd,oc-server}`
+- `/usr/bin/{oc,ochat,ocbackup,ocd,oc-server}`
 - `/usr/lib/systemd/user/ocd.service`
 - `/usr/lib/systemd/system/oc-server.service`
 - `/usr/share/doc/oc/*.md`
