@@ -120,6 +120,15 @@ enum Command {
     },
     /// Request an email invitation to an enrolled profile's email address.
     Invite { email: String },
+    /// Generate a single-use copy-paste contact invite token (`/accept <token>`) — works without SMTP or Overlook.
+    InviteCode {
+        /// Optional recipient email address to open a prefilled draft in Overlook or your default mail client.
+        #[arg(long)]
+        email: Option<String>,
+        /// Always print the ready-to-copy invite message without launching a desktop mail client.
+        #[arg(long)]
+        print: bool,
+    },
     /// Redeem an email invitation token (`/accept`).
     Accept { token: String },
     /// Open a pickup invitation .eml in Overlook (if installed), xdg-open mailto:, or print it.
@@ -201,6 +210,9 @@ enum ServerAction {
         profile: String,
         #[arg(long)]
         url: String,
+        /// Emit a public HTTPS (`pin=webpki`) enrollment URI for servers behind nginx + Let's Encrypt.
+        #[arg(long)]
+        webpki: bool,
     },
     /// Explicitly enroll a device from a prekey bundle JSON file.
     Enroll {
@@ -481,7 +493,7 @@ async fn main() -> anyhow::Result<()> {
                     let secret_bundle = AccountSecretBundle {
                         mailbox_id: mailbox_id.clone(),
                         mailbox_url: advertise_url.trim_end_matches('/').to_owned(),
-                        server_cert_pin: server_cert.fingerprint.clone(),
+                        server_cert_pin: Some(server_cert.fingerprint.clone()),
                         server_cert_pem: server_cert.cert_pem,
                         device_secrets: device_secrets.clone(),
                         client_tls_cert_pem: client_cert_pem,
@@ -845,6 +857,50 @@ async fn main() -> anyhow::Result<()> {
             .await?;
             println!("Invitation requested.");
         }
+        Command::InviteCode { email, print } => {
+            let mut ipc = IpcClient::connect(&socket_path).await?;
+            let own_profile = match ipc.request(IpcCommand::Status).await? {
+                IpcResponseData::Status(st) => st.profile.to_string(),
+                _ => "your contact".to_owned(),
+            };
+            let IpcResponseData::InviteCode { token, .. } =
+                ipc.request(IpcCommand::IssueInviteCode).await?
+            else {
+                anyhow::bail!("unexpected daemon response");
+            };
+            let body = format!(
+                "{own_profile} invited you to chat on OC.\n\nOpen `oc` and run:\n  /accept {token}\n\n(Single-use code; expires in 24 hours.)"
+            );
+            if let Some(addr_str) = email {
+                let to = EmailAddress::parse(&addr_str)?;
+                let parsed = oc_cli::invite_compose::ParsedInviteEmail {
+                    from: EmailAddress::parse("noreply@localhost")?,
+                    to,
+                    subject: format!("OC chat invite from {own_profile}"),
+                    body: body.clone(),
+                    token: token.clone(),
+                };
+                match handoff_invite(&parsed, print) {
+                    ComposeOutcome::OpenedOverlook => {
+                        println!(
+                            "Opened invite draft in Overlook (To: {}). Review before sending.",
+                            parsed.to
+                        );
+                    }
+                    ComposeOutcome::OpenedXdgMailto => {
+                        println!(
+                            "Opened invite draft in your default mail app (To: {}). Review before sending.",
+                            parsed.to
+                        );
+                    }
+                    ComposeOutcome::PrintedOnly => {
+                        println!("To:      {}\nSubject: {}\n\n{}", parsed.to, parsed.subject, parsed.body);
+                    }
+                }
+            } else {
+                println!("Copy and send this invite via email or any private channel:\n\n{body}");
+            }
+        }
         Command::Accept { token } => {
             let mut ipc = IpcClient::connect(&socket_path).await?;
             ipc.request(IpcCommand::AcceptInvite { token }).await?;
@@ -983,13 +1039,22 @@ async fn main() -> anyhow::Result<()> {
         Command::Server { action } => {
             let store = MailboxStore::open(server_state.join("mailbox.db"))?;
             match action {
-                ServerAction::InviteDevice { profile, url } => {
+                ServerAction::InviteDevice {
+                    profile,
+                    url,
+                    webpki,
+                } => {
                     let profile = ProfileName::parse(profile)?;
                     let parsed_url = Url::parse(&url)?;
-                    let cert_pem = std::fs::read_to_string(server_state.join("server-cert.pem"))?;
-                    let pin = cert_pem_fingerprint(&cert_pem)?;
                     let code = store.create_enroll_code(&profile)?;
-                    let uri = EnrollUri::new(parsed_url, pin, code)?;
+                    let uri = if webpki {
+                        EnrollUri::new_webpki(parsed_url, code)?
+                    } else {
+                        let cert_pem =
+                            std::fs::read_to_string(server_state.join("server-cert.pem"))?;
+                        let pin = cert_pem_fingerprint(&cert_pem)?;
+                        EnrollUri::new(parsed_url, pin, code)?
+                    };
                     println!("{uri}");
                 }
                 ServerAction::Enroll { bundle, ticket_out } => {

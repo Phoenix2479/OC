@@ -1,13 +1,18 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use oc_crypto::{DeviceRequestSigner, sha256_digest_hex};
 use oc_proto::{
     AcceptInviteRequest, AcceptInviteResponse, ContactsResponse, ConversationId,
     ConversationSummaryWire, DeviceBundlesResponse, DeviceId, DeviceRoster, EmailAddress,
-    EnrollClaimRequest, EnrollClaimResponse, GroupRoster, InboxEnvelope, InboxResponse,
-    InviteRequest, MessageId, PrekeyBundle, ProfileName, ReceiptsRequest, ReceiptsResponse,
-    SendMessageRequest, SendMessageResponse, Sha256Hex, StaleDevicesError,
+    EnrollClaimRequest, EnrollClaimResponse, GroupRoster, HTTP_AUTH_DEVICE_HEADER,
+    HTTP_AUTH_SIGNATURE_HEADER, HTTP_AUTH_TIMESTAMP_HEADER, InboxEnvelope, InboxResponse,
+    InviteRequest, IssueInviteCodeResponse, MessageId, PrekeyBundle, ProfileName, ReceiptsRequest,
+    ReceiptsResponse, SendMessageRequest, SendMessageResponse, Sha256Hex, StaleDevicesError,
+    canonical_http_auth_bytes,
 };
+use reqwest::Method;
+use serde::Serialize;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -23,25 +28,32 @@ pub enum SendOutcome {
     StaleDevices(StaleDevicesError),
 }
 
-/// Authenticated TLS 1.3 mTLS HTTP + WebSocket client for one `oc-server` mailbox.
+/// Authenticated TLS 1.3 HTTP + WebSocket client for one `oc-server` mailbox.
+///
+/// Supports both direct TLS 1.3 mTLS (`server_cert_pin = Some(..)`) and public WebPKI HTTPS
+/// (`server_cert_pin = None`, e.g. `nginx` + Let's Encrypt in front of `oc-server --proxy-mode`).
+/// Every authenticated HTTP and WebSocket request carries both `Authorization: Bearer` and an
+/// Ed25519 request proof (`X-OC-Device-Id`, `X-OC-Timestamp`, `X-OC-Signature`).
 #[derive(Clone)]
 pub struct MailboxClient {
     base_url: String,
     ws_url: String,
-    server_cert_pin: Sha256Hex,
+    server_cert_pin: Option<Sha256Hex>,
     client_tls_cert_pem: String,
     client_tls_key_pem: String,
     bearer_token: String,
+    signer: DeviceRequestSigner,
     http: reqwest::Client,
 }
 
 impl MailboxClient {
     pub fn new(
         base_url: String,
-        server_cert_pin: Sha256Hex,
+        server_cert_pin: Option<Sha256Hex>,
         client_tls_cert_pem: String,
         client_tls_key_pem: String,
         bearer_token: String,
+        signer: DeviceRequestSigner,
     ) -> anyhow::Result<Self> {
         let base_url = base_url.trim_end_matches('/').to_owned();
         let ws_url = if let Some(rest) = base_url.strip_prefix("https://") {
@@ -67,17 +79,18 @@ impl MailboxClient {
             client_tls_cert_pem,
             client_tls_key_pem,
             bearer_token,
+            signer,
             http,
         })
     }
 
-    /// Unauthenticated, server-cert-pinned bootstrap claim (`POST /v1/enroll/claim`).
+    /// Unauthenticated, TLS 1.3 bootstrap claim (`POST /v1/enroll/claim`).
     pub async fn claim_enrollment(
         base_url: &str,
-        server_cert_pin: &Sha256Hex,
+        server_cert_pin: Option<&Sha256Hex>,
         req: &EnrollClaimRequest,
     ) -> anyhow::Result<EnrollClaimResponse> {
-        let tls_cfg = build_client_tls_config(server_cert_pin.clone(), None)?;
+        let tls_cfg = build_client_tls_config(server_cert_pin.cloned(), None)?;
         let http = reqwest::Client::builder()
             .tls_backend_preconfigured(tls_cfg)
             .no_proxy()
@@ -94,13 +107,88 @@ impl MailboxClient {
         Ok(resp.json().await?)
     }
 
+    fn sign_request_headers(
+        &self,
+        method: &str,
+        full_url: &str,
+        body: &[u8],
+    ) -> anyhow::Result<(String, String, String)> {
+        let path_and_query = path_and_query_from_url(full_url)?;
+        let ts = now_unix();
+        let body_sha256 = sha256_digest_hex(body);
+        let canonical = canonical_http_auth_bytes(
+            self.signer.device_id(),
+            method,
+            &path_and_query,
+            ts,
+            body_sha256.as_str(),
+        );
+        let sig = self.signer.sign(&canonical);
+        Ok((self.signer.device_id().to_string(), ts.to_string(), sig))
+    }
+
+    async fn send_authed_empty(
+        &self,
+        method: Method,
+        path_and_query: &str,
+    ) -> anyhow::Result<reqwest::Response> {
+        let url = format!("{}{path_and_query}", self.base_url);
+        let (dev_id, ts, sig) = self.sign_request_headers(method.as_str(), &url, &[])?;
+        let resp = self
+            .http
+            .request(method, &url)
+            .bearer_auth(&self.bearer_token)
+            .header(HTTP_AUTH_DEVICE_HEADER, dev_id)
+            .header(HTTP_AUTH_TIMESTAMP_HEADER, ts)
+            .header(HTTP_AUTH_SIGNATURE_HEADER, sig)
+            .send()
+            .await?;
+        Ok(resp)
+    }
+
+    async fn send_authed_json<T: Serialize>(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        payload: &T,
+    ) -> anyhow::Result<reqwest::Response> {
+        let url = format!("{}{path_and_query}", self.base_url);
+        let body = serde_json::to_vec(payload)?;
+        let (dev_id, ts, sig) = self.sign_request_headers(method.as_str(), &url, &body)?;
+        let resp = self
+            .http
+            .request(method, &url)
+            .bearer_auth(&self.bearer_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(HTTP_AUTH_DEVICE_HEADER, dev_id)
+            .header(HTTP_AUTH_TIMESTAMP_HEADER, ts)
+            .header(HTTP_AUTH_SIGNATURE_HEADER, sig)
+            .body(body)
+            .send()
+            .await?;
+        Ok(resp)
+    }
+
     pub async fn connect_stream(
         &self,
     ) -> anyhow::Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+        let (dev_id, ts, sig) = self.sign_request_headers("GET", &self.ws_url, &[])?;
         let mut req = self.ws_url.as_str().into_client_request()?;
         req.headers_mut().insert(
             "Authorization",
             HeaderValue::from_str(&format!("Bearer {}", self.bearer_token))?,
+        );
+        req.headers_mut().insert(
+            HTTP_AUTH_DEVICE_HEADER,
+            HeaderValue::from_str(&dev_id)?,
+        );
+        req.headers_mut().insert(
+            HTTP_AUTH_TIMESTAMP_HEADER,
+            HeaderValue::from_str(&ts)?,
+        );
+        req.headers_mut().insert(
+            HTTP_AUTH_SIGNATURE_HEADER,
+            HeaderValue::from_str(&sig)?,
         );
         let tls_cfg = build_client_tls_config(
             self.server_cert_pin.clone(),
@@ -114,11 +202,7 @@ impl MailboxClient {
 
     pub async fn put_prekey_bundle(&self, bundle: &PrekeyBundle) -> anyhow::Result<i64> {
         let resp = self
-            .http
-            .put(format!("{}/v1/keys/bundle", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .json(bundle)
-            .send()
+            .send_authed_json(Method::PUT, "/v1/keys/bundle", bundle)
             .await?;
         let resp = ensure_ok(resp, "PUT /v1/keys/bundle").await?;
         let val: serde_json::Value = resp.json().await?;
@@ -127,11 +211,7 @@ impl MailboxClient {
 
     pub async fn put_device_roster(&self, roster: &DeviceRoster) -> anyhow::Result<()> {
         let resp = self
-            .http
-            .put(format!("{}/v1/roster", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .json(roster)
-            .send()
+            .send_authed_json(Method::PUT, "/v1/roster", roster)
             .await?;
         ensure_ok(resp, "PUT /v1/roster").await?;
         Ok(())
@@ -139,10 +219,7 @@ impl MailboxClient {
 
     pub async fn revoke_own_device(&self, device_id: DeviceId) -> anyhow::Result<()> {
         let resp = self
-            .http
-            .post(format!("{}/v1/devices/{device_id}/revoke", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .send()
+            .send_authed_empty(Method::POST, &format!("/v1/devices/{device_id}/revoke"))
             .await?;
         ensure_ok(resp, "POST /v1/devices/revoke").await?;
         Ok(())
@@ -155,35 +232,24 @@ impl MailboxClient {
     ) -> anyhow::Result<DeviceBundlesResponse> {
         let pop = if pop_opk { 1 } else { 0 };
         let resp = self
-            .http
-            .get(format!(
-                "{}/v1/keys/devices/{profile}?pop_opk={pop}",
-                self.base_url
-            ))
-            .bearer_auth(&self.bearer_token)
-            .send()
+            .send_authed_empty(
+                Method::GET,
+                &format!("/v1/keys/devices/{profile}?pop_opk={pop}"),
+            )
             .await?;
         let resp = ensure_ok(resp, "GET /v1/keys/devices").await?;
         Ok(resp.json().await?)
     }
 
     pub async fn get_contacts(&self) -> anyhow::Result<ContactsResponse> {
-        let resp = self
-            .http
-            .get(format!("{}/v1/contacts", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .send()
-            .await?;
+        let resp = self.send_authed_empty(Method::GET, "/v1/contacts").await?;
         let resp = ensure_ok(resp, "GET /v1/contacts").await?;
         Ok(resp.json().await?)
     }
 
     pub async fn approve_contact(&self, peer: &ProfileName) -> anyhow::Result<ContactsResponse> {
         let resp = self
-            .http
-            .post(format!("{}/v1/contacts/{peer}/approve", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .send()
+            .send_authed_empty(Method::POST, &format!("/v1/contacts/{peer}/approve"))
             .await?;
         let resp = ensure_ok(resp, "POST /v1/contacts/approve").await?;
         Ok(resp.json().await?)
@@ -191,10 +257,7 @@ impl MailboxClient {
 
     pub async fn remove_contact(&self, peer: &ProfileName) -> anyhow::Result<ContactsResponse> {
         let resp = self
-            .http
-            .post(format!("{}/v1/contacts/{peer}/remove", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .send()
+            .send_authed_empty(Method::POST, &format!("/v1/contacts/{peer}/remove"))
             .await?;
         let resp = ensure_ok(resp, "POST /v1/contacts/remove").await?;
         Ok(resp.json().await?)
@@ -202,23 +265,28 @@ impl MailboxClient {
 
     pub async fn send_invite(&self, email: EmailAddress) -> anyhow::Result<()> {
         let resp = self
-            .http
-            .post(format!("{}/v1/invites", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .json(&InviteRequest { email })
-            .send()
+            .send_authed_json(Method::POST, "/v1/invites", &InviteRequest { email })
             .await?;
         ensure_ok(resp, "POST /v1/invites").await?;
         Ok(())
     }
 
+    /// Generates a zero-SMTP single-use copy-paste contact invite token (`POST /v1/invites/code`).
+    pub async fn issue_invite_code(&self) -> anyhow::Result<IssueInviteCodeResponse> {
+        let resp = self
+            .send_authed_empty(Method::POST, "/v1/invites/code")
+            .await?;
+        let resp = ensure_ok(resp, "POST /v1/invites/code").await?;
+        Ok(resp.json().await?)
+    }
+
     pub async fn accept_invite(&self, token: String) -> anyhow::Result<AcceptInviteResponse> {
         let resp = self
-            .http
-            .post(format!("{}/v1/invites/accept", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .json(&AcceptInviteRequest { token })
-            .send()
+            .send_authed_json(
+                Method::POST,
+                "/v1/invites/accept",
+                &AcceptInviteRequest { token },
+            )
             .await?;
         let resp = ensure_ok(resp, "POST /v1/invites/accept").await?;
         Ok(resp.json().await?)
@@ -226,10 +294,7 @@ impl MailboxClient {
 
     pub async fn list_conversations(&self) -> anyhow::Result<Vec<ConversationSummaryWire>> {
         let resp = self
-            .http
-            .get(format!("{}/v1/conversations", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .send()
+            .send_authed_empty(Method::GET, "/v1/conversations")
             .await?;
         let resp = ensure_ok(resp, "GET /v1/conversations").await?;
         let val: serde_json::Value = resp.json().await?;
@@ -238,11 +303,7 @@ impl MailboxClient {
 
     pub async fn create_group(&self, roster: &GroupRoster) -> anyhow::Result<ConversationSummaryWire> {
         let resp = self
-            .http
-            .post(format!("{}/v1/conversations", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .json(roster)
-            .send()
+            .send_authed_json(Method::POST, "/v1/conversations", roster)
             .await?;
         let resp = ensure_ok(resp, "POST /v1/conversations").await?;
         Ok(resp.json().await?)
@@ -254,11 +315,11 @@ impl MailboxClient {
         roster: &GroupRoster,
     ) -> anyhow::Result<ConversationSummaryWire> {
         let resp = self
-            .http
-            .put(format!("{}/v1/conversations/{group_id}/roster", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .json(roster)
-            .send()
+            .send_authed_json(
+                Method::PUT,
+                &format!("/v1/conversations/{group_id}/roster"),
+                roster,
+            )
             .await?;
         let resp = ensure_ok(resp, "PUT /v1/conversations/roster").await?;
         Ok(resp.json().await?)
@@ -266,11 +327,7 @@ impl MailboxClient {
 
     pub async fn post_message(&self, req: &SendMessageRequest) -> anyhow::Result<SendOutcome> {
         let resp = self
-            .http
-            .post(format!("{}/v1/messages", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .json(req)
-            .send()
+            .send_authed_json(Method::POST, "/v1/messages", req)
             .await?;
         let status = resp.status();
         if status == reqwest::StatusCode::CONFLICT {
@@ -291,13 +348,7 @@ impl MailboxClient {
 
     pub async fn fetch_inbox(&self, after: i64, limit: i64) -> anyhow::Result<Vec<InboxEnvelope>> {
         let resp = self
-            .http
-            .get(format!(
-                "{}/v1/inbox?after={after}&limit={limit}",
-                self.base_url
-            ))
-            .bearer_auth(&self.bearer_token)
-            .send()
+            .send_authed_empty(Method::GET, &format!("/v1/inbox?after={after}&limit={limit}"))
             .await?;
         let resp = ensure_ok(resp, "GET /v1/inbox").await?;
         let body: InboxResponse = resp.json().await?;
@@ -310,13 +361,10 @@ impl MailboxClient {
         message_id: MessageId,
     ) -> anyhow::Result<()> {
         let resp = self
-            .http
-            .post(format!(
-                "{}/v1/deliveries/{sender}/{message_id}/ack",
-                self.base_url
-            ))
-            .bearer_auth(&self.bearer_token)
-            .send()
+            .send_authed_empty(
+                Method::POST,
+                &format!("/v1/deliveries/{sender}/{message_id}/ack"),
+            )
             .await?;
         ensure_ok(resp, "POST /v1/deliveries/ack").await?;
         Ok(())
@@ -328,13 +376,10 @@ impl MailboxClient {
         message_id: MessageId,
     ) -> anyhow::Result<()> {
         let resp = self
-            .http
-            .post(format!(
-                "{}/v1/deliveries/{sender}/{message_id}/reject",
-                self.base_url
-            ))
-            .bearer_auth(&self.bearer_token)
-            .send()
+            .send_authed_empty(
+                Method::POST,
+                &format!("/v1/deliveries/{sender}/{message_id}/reject"),
+            )
             .await?;
         ensure_ok(resp, "POST /v1/deliveries/reject").await?;
         Ok(())
@@ -342,15 +387,28 @@ impl MailboxClient {
 
     pub async fn post_receipts(&self, ids: Vec<MessageId>) -> anyhow::Result<ReceiptsResponse> {
         let resp = self
-            .http
-            .post(format!("{}/v1/receipts", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .json(&ReceiptsRequest { ids })
-            .send()
+            .send_authed_json(Method::POST, "/v1/receipts", &ReceiptsRequest { ids })
             .await?;
         let resp = ensure_ok(resp, "POST /v1/receipts").await?;
         Ok(resp.json().await?)
     }
+}
+
+fn path_and_query_from_url(raw_url: &str) -> anyhow::Result<String> {
+    let parsed = url::Url::parse(raw_url)?;
+    let mut pq = parsed.path().to_owned();
+    if let Some(q) = parsed.query() {
+        pq.push('?');
+        pq.push_str(q);
+    }
+    Ok(pq)
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 async fn ensure_ok(resp: reqwest::Response, op: &str) -> anyhow::Result<reqwest::Response> {

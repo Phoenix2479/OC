@@ -252,12 +252,13 @@ impl TuiState {
                         .and_then(|cid| self.conversations.iter().find(|c| c.conversation_id == cid))
                         .and_then(|c| c.email.clone())
                         .ok_or_else(|| {
-                            "Usage: /invite <email> (or set a contact email with /email <addr>)"
+                            "Usage: /invite <email> (or use /invite-code for a copy-paste code)"
                                 .to_owned()
                         })?
                 };
                 Ok(ComposerAction::Ipc(IpcCommand::InviteEmail { email }))
             }
+            "/invite-code" => Ok(ComposerAction::Ipc(IpcCommand::IssueInviteCode)),
             "/accept" => {
                 if arg.is_empty() {
                     return Err("Usage: /accept <token>".into());
@@ -385,7 +386,7 @@ impl TuiState {
                 }
             }
             "/help" => Ok(ComposerAction::Notice(
-                "Commands: /invite [email]  /accept <token>  /email <addr>  /approve  /remove  /verify [peer] [id|prefix|#n]  /group <create|add|remove|info>  /quit"
+                "Commands: /invite-code  /invite [email]  /accept <token>  /email <addr>  /approve  /remove  /verify [peer] [id|prefix|#n]  /group <create|add|remove|info>  /quit"
                     .into(),
             )),
             other => Err(format!("Unknown command '{other}'. Type /help for commands.")),
@@ -836,6 +837,11 @@ async fn run_event_loop(
                                             state.notice = Some(format!(
                                                 "Verified {peer} {device_id} (trusted={trusted}): {}",
                                                 format_safety_blocks(&fingerprint)
+                                            ));
+                                        }
+                                        Ok(IpcResponseData::InviteCode { token, .. }) => {
+                                            state.notice = Some(format!(
+                                                "Copy & share within 24h: /accept {token}"
                                             ));
                                         }
                                         Ok(_) => {

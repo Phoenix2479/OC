@@ -6,16 +6,17 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use oc_crypto::{
-    DeviceSecrets, WrapContext, accept_session_and_decrypt_staged, decrypt_inbox_envelope,
-    encrypt_shared_body, initiate_session, safety_fingerprint, sign_device_roster,
-    sign_group_roster, validate_roster_entry_keys, verify_device_roster_update,
+    DeviceRequestSigner, DeviceSecrets, WrapContext, accept_session_and_decrypt_staged,
+    decrypt_inbox_envelope, encrypt_shared_body, initiate_session, safety_fingerprint,
+    sign_device_roster, sign_group_roster, validate_roster_entry_keys, verify_device_roster_update,
     verify_group_roster_update, verify_prekey_bundle, wrap_content_key,
 };
 use oc_proto::{
     Address, BodyAadContext, ClaimId, ConnectionState, ConversationId, ConversationKind,
     DeliveryStatus, DeviceId, EmailAddress, EnrollClaimRequest, EnrollUri, EpochId, InboxEnvelope,
-    IpcEvent, MailboxId, MessageId, PeerDeviceStatus, PlaintextFrame, PrekeyBundle, ProfileName,
-    RosterDeviceEntry, SendMessageRequest, ServerStreamEvent, Sha256Hex, StatusSnapshot, SuiteId,
+    IpcEvent, IssueInviteCodeResponse, MailboxId, MessageId, PeerDeviceStatus, PlaintextFrame,
+    PrekeyBundle, ProfileName, RosterDeviceEntry, SendMessageRequest, ServerStreamEvent, Sha256Hex,
+    StatusSnapshot, SuiteId,
 };
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -124,7 +125,7 @@ impl DaemonEngine {
         };
         let claimed = MailboxClient::claim_enrollment(
             enroll_uri.url.as_str(),
-            &enroll_uri.server_cert_pin,
+            enroll_uri.server_cert_pin.as_ref(),
             &claim_req,
         )
         .await?;
@@ -169,12 +170,17 @@ impl DaemonEngine {
             anyhow::anyhow!("no enrolled account found for mailbox '{}'", cfg.mailbox_id)
         })?;
 
+        let signer = DeviceRequestSigner::new(
+            bundle.device_secrets.device_id,
+            bundle.device_secrets.ik_sign_seed,
+        );
         let client = MailboxClient::new(
             bundle.mailbox_url.clone(),
             bundle.server_cert_pin.clone(),
             bundle.client_tls_cert_pem.clone(),
             bundle.client_tls_key_pem.clone(),
             bundle.bearer_token.clone(),
+            signer,
         )?;
 
         let (events_tx, _) = broadcast::channel(256);
@@ -460,6 +466,10 @@ impl DaemonEngine {
 
     pub async fn invite_email(&self, email: EmailAddress) -> anyhow::Result<()> {
         self.client.send_invite(email).await
+    }
+
+    pub async fn issue_invite_code(&self) -> anyhow::Result<IssueInviteCodeResponse> {
+        self.client.issue_invite_code().await
     }
 
     pub async fn accept_invite(&self, token: String) -> anyhow::Result<ProfileName> {

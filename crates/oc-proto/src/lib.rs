@@ -25,8 +25,10 @@ pub use validate::{
 pub use wire::{
     AcceptInviteRequest, AcceptInviteResponse, BodyAadContext, ContactsResponse,
     ConversationSummaryWire, DeviceBundlesResponse, EnrollClaimRequest, EnrollClaimResponse,
-    InboxEnvelope, InboxResponse, InviteRequest, MAX_RECEIPT_BATCH, ML_KEM_768_CT_BYTES,
-    PlaintextFrame, PqxdhInitHeader, RatchetHeader, ReceiptItem, ReceiptsRequest, ReceiptsResponse,
+    HTTP_AUTH_DEVICE_HEADER, HTTP_AUTH_MAX_SKEW_SECS, HTTP_AUTH_SIGNATURE_HEADER,
+    HTTP_AUTH_TIMESTAMP_HEADER, InboxEnvelope, InboxResponse, InviteRequest,
+    IssueInviteCodeResponse, MAX_RECEIPT_BATCH, ML_KEM_768_CT_BYTES, PlaintextFrame,
+    PqxdhInitHeader, RatchetHeader, ReceiptItem, ReceiptsRequest, ReceiptsResponse,
     SendMessageRequest, SendMessageResponse, ServerStreamEvent, StaleDevicesError,
-    WRAPPED_KEY_CT_BYTES, WrappedKeyEntry, WrapperAadContext,
+    WRAPPED_KEY_CT_BYTES, WrappedKeyEntry, WrapperAadContext, canonical_http_auth_bytes,
 };

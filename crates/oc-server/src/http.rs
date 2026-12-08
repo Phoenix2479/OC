@@ -1,11 +1,13 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{Extensions, HeaderMap, Request};
-use axum::response::IntoResponse;
+use axum::http::{Extensions, HeaderMap, Method, Request};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
@@ -14,8 +16,10 @@ use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use oc_proto::{
     AcceptInviteRequest, ConversationId, DeviceId, DeviceRoster, EnrollClaimRequest, GroupRoster,
-    InboxResponse, InviteRequest, MessageId, PrekeyBundle, ProfileName, ReceiptsRequest,
-    ReceiptsResponse, SendMessageRequest, ServerStreamEvent, Sha256Hex,
+    HTTP_AUTH_DEVICE_HEADER, HTTP_AUTH_MAX_SKEW_SECS, HTTP_AUTH_SIGNATURE_HEADER,
+    HTTP_AUTH_TIMESTAMP_HEADER, InboxResponse, InviteRequest, MessageId, PrekeyBundle, ProfileName,
+    ReceiptsRequest, ReceiptsResponse, SendMessageRequest, ServerStreamEvent, Sha256Hex,
+    canonical_http_auth_bytes,
 };
 use rustls::ServerConfig;
 use serde::Deserialize;
@@ -29,15 +33,29 @@ use tower::Service;
 use crate::db::{AuthenticatedDevice, MailboxStore, now_unix};
 use crate::error::ServerError;
 use crate::hub::StreamHub;
+use crate::ratelimit::RateLimiter;
 
-/// Maximum JSON request body size accepted by `oc-server` in Milestone 1 (2 MiB).
+/// Maximum JSON request body size accepted by `oc-server` in Milestone 1/2A (2 MiB).
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum simultaneous TCP/TLS connections handled by `oc-server`.
 const MAX_CONCURRENT_CONNS: usize = 256;
+const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// Verified client TLS certificate SHA-256 fingerprint extracted from the TLS 1.3 session.
 #[derive(Debug, Clone)]
 pub struct ClientCertFingerprint(pub Option<Sha256Hex>);
+
+/// Remote TCP peer IP attached by the listener (used for per-IP rate limiting).
+#[derive(Debug, Clone, Copy)]
+pub struct PeerIp(pub IpAddr);
+
+/// Canonical HTTP request metadata + SHA-256 body hash for Ed25519 request-proof verification.
+#[derive(Debug, Clone)]
+struct RequestAuthMeta {
+    method: String,
+    path_and_query: String,
+    body_sha256: String,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -45,6 +63,11 @@ pub struct AppState {
     pub hub: Arc<StreamHub>,
     pub mail_wake: Arc<Notify>,
     pub server_cert_pem: String,
+    /// When `true`, `oc-server` runs behind a local TLS reverse proxy (`nginx` on `:443`) and
+    /// authenticates devices via `Authorization: Bearer` + Ed25519 `X-OC-Signature` headers
+    /// instead of TLS client certificates.
+    pub proxy_mode: bool,
+    pub rate_limiter: Arc<RateLimiter>,
 }
 
 /// Builds the complete `/v1/*` Axum router.
@@ -60,6 +83,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/contacts/{peer}/approve", post(approve_contact))
         .route("/v1/contacts/{peer}/remove", post(remove_contact))
         .route("/v1/invites", post(create_invite))
+        .route("/v1/invites/code", post(create_invite_code))
         .route("/v1/invites/accept", post(accept_invite))
         .route(
             "/v1/conversations",
@@ -72,8 +96,42 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/deliveries/{sender}/{id}/reject", post(reject_delivery))
         .route("/v1/receipts", post(post_receipts))
         .route("/v1/stream", get(ws_stream))
+        .layer(middleware::from_fn(capture_request_auth_meta))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
+}
+
+async fn capture_request_auth_meta(req: Request<Body>, next: Next) -> Result<Response, ServerError> {
+    let method = req.method().as_str().to_owned();
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_owned())
+        .unwrap_or_else(|| "/".to_owned());
+
+    if *req.method() == Method::GET || *req.method() == Method::HEAD {
+        // Keep GET/WebSocket upgrade extensions completely untouched.
+        let mut req = req;
+        req.extensions_mut().insert(RequestAuthMeta {
+            method,
+            path_and_query,
+            body_sha256: EMPTY_SHA256_HEX.to_owned(),
+        });
+        return Ok(next.run(req).await);
+    }
+
+    let (mut parts, body) = req.into_parts();
+    let bytes = axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES)
+        .await
+        .map_err(|_| ServerError::PayloadTooLarge("request body exceeds 2 MiB limit".into()))?;
+    let body_sha256 = oc_crypto::sha256_digest_hex(&bytes).as_str().to_owned();
+    parts.extensions.insert(RequestAuthMeta {
+        method,
+        path_and_query,
+        body_sha256,
+    });
+    let req = Request::from_parts(parts, Body::from(bytes));
+    Ok(next.run(req).await)
 }
 
 /// Binds a TCP listener using `socket2`, supporting optional Linux interface restriction
@@ -117,7 +175,7 @@ pub async fn serve_tls(
                 break;
             }
             accept_res = listener.accept() => {
-                let (tcp_stream, _peer_addr) = match accept_res {
+                let (tcp_stream, peer_addr) = match accept_res {
                     Ok(pair) => pair,
                     Err(err) => {
                         tracing::warn!(error = %err, "TCP accept failed");
@@ -132,6 +190,7 @@ pub async fn serve_tls(
                 let acceptor = acceptor.clone();
                 let router = router.clone();
                 let mut stop_rx = conn_stop_rx.clone();
+                let peer_ip = peer_addr.ip();
 
                 tokio::spawn(async move {
                     let _permit = permit;
@@ -165,6 +224,7 @@ pub async fn serve_tls(
                         let fp = client_fp.clone();
                         async move {
                             req.extensions_mut().insert(ClientCertFingerprint(fp));
+                            req.extensions_mut().insert(PeerIp(peer_ip));
                             let req = req.map(axum::body::Body::new);
                             router.call(req).await
                         }
@@ -191,6 +251,80 @@ pub async fn serve_tls(
     Ok(())
 }
 
+/// Runs the loopback-only HTTP/1.1 + WebSocket listener for `--proxy-mode` behind a TLS 1.3
+/// reverse proxy (`nginx` with Let's Encrypt on `:443`). Refuses non-loopback bind addresses!
+pub async fn serve_proxy_http(
+    listener: TcpListener,
+    router: Router,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) -> anyhow::Result<()> {
+    let local_ip = listener.local_addr()?.ip();
+    if !local_ip.is_loopback() {
+        anyhow::bail!(
+            "--proxy-mode may ONLY bind a loopback address (127.0.0.1 or ::1), got {local_ip}"
+        );
+    }
+
+    let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+    let (conn_stop_tx, conn_stop_rx) = tokio::sync::watch::channel(false);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown_rx => {
+                let _ = conn_stop_tx.send(true);
+                break;
+            }
+            accept_res = listener.accept() => {
+                let (tcp_stream, peer_addr) = match accept_res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "TCP accept failed");
+                        continue;
+                    }
+                };
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    tracing::warn!("max concurrent connections reached; dropping incoming TCP");
+                    drop(tcp_stream);
+                    continue;
+                };
+                let router = router.clone();
+                let mut stop_rx = conn_stop_rx.clone();
+                let peer_ip = peer_addr.ip();
+
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let io = TokioIo::new(tcp_stream);
+                    let service = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+                        let mut router = router.clone();
+                        async move {
+                            req.extensions_mut().insert(ClientCertFingerprint(None));
+                            req.extensions_mut().insert(PeerIp(peer_ip));
+                            let req = req.map(axum::body::Body::new);
+                            router.call(req).await
+                        }
+                    });
+
+                    let conn_fut = http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(15))
+                        .serve_connection(io, service)
+                        .with_upgrades();
+
+                    tokio::select! {
+                        res = conn_fut => {
+                            if let Err(err) = res {
+                                tracing::debug!(error = %err, "proxy connection closed");
+                            }
+                        }
+                        _ = stop_rx.changed() => {}
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Spawns a periodic background task sweeping expired 30-day envelopes and old tombstones.
 pub fn spawn_expiry_worker(store: Arc<MailboxStore>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -201,6 +335,19 @@ pub fn spawn_expiry_worker(store: Arc<MailboxStore>) -> tokio::task::JoinHandle<
             let _ = tokio::task::spawn_blocking(move || s.run_expiry_sweep(now_unix())).await;
         }
     })
+}
+
+fn extract_client_ip(state: &AppState, headers: &HeaderMap, extensions: &Extensions) -> IpAddr {
+    if state.proxy_mode
+        && let Some(raw) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+        && let Ok(ip) = raw.trim().parse::<IpAddr>()
+    {
+        return ip;
+    }
+    extensions
+        .get::<PeerIp>()
+        .map(|p| p.0)
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
 async fn authenticate(
@@ -217,15 +364,66 @@ async fn authenticate(
         .ok_or_else(|| ServerError::Forbidden("invalid or revoked device credentials".into()))?
         .to_owned();
 
-    let cert_fp = extensions
-        .get::<ClientCertFingerprint>()
-        .and_then(|c| c.0.clone())
-        .ok_or_else(|| ServerError::Forbidden("client TLS certificate required".into()))?;
-
-    let store = Arc::clone(&state.store);
-    tokio::task::spawn_blocking(move || store.authenticate_device(&token, &cert_fp))
+    let auth = if state.proxy_mode {
+        let dev_str = headers
+            .get(HTTP_AUTH_DEVICE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| ServerError::Forbidden("invalid or revoked device credentials".into()))?;
+        let device_id: DeviceId = dev_str
+            .parse()
+            .map_err(|_| ServerError::Forbidden("invalid or revoked device credentials".into()))?;
+        let ts_str = headers
+            .get(HTTP_AUTH_TIMESTAMP_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| ServerError::Forbidden("invalid or revoked device credentials".into()))?;
+        let ts: i64 = ts_str
+            .parse()
+            .map_err(|_| ServerError::Forbidden("invalid or revoked device credentials".into()))?;
+        let now = now_unix();
+        if (now - ts).abs() > HTTP_AUTH_MAX_SKEW_SECS {
+            return Err(ServerError::Forbidden(
+                "request signature timestamp expired or skewed".into(),
+            ));
+        }
+        let sig_b64 = headers
+            .get(HTTP_AUTH_SIGNATURE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| ServerError::Forbidden("invalid or revoked device credentials".into()))?
+            .to_owned();
+        let meta = extensions
+            .get::<RequestAuthMeta>()
+            .ok_or_else(|| ServerError::Storage("missing request auth metadata".into()))?;
+        let signed_bytes = canonical_http_auth_bytes(
+            device_id,
+            &meta.method,
+            &meta.path_and_query,
+            ts,
+            &meta.body_sha256,
+        );
+        let store = Arc::clone(&state.store);
+        tokio::task::spawn_blocking(move || {
+            store.authenticate_device_proxy(&token, device_id, &signed_bytes, &sig_b64)
+        })
         .await
-        .map_err(|e| ServerError::Storage(e.to_string()))?
+        .map_err(|e| ServerError::Storage(e.to_string()))??
+    } else {
+        let cert_fp = extensions
+            .get::<ClientCertFingerprint>()
+            .and_then(|c| c.0.clone())
+            .ok_or_else(|| ServerError::Forbidden("client TLS certificate required".into()))?;
+
+        let store = Arc::clone(&state.store);
+        tokio::task::spawn_blocking(move || store.authenticate_device(&token, &cert_fp))
+            .await
+            .map_err(|e| ServerError::Storage(e.to_string()))??
+    };
+
+    if !state.rate_limiter.check_device(auth.device_id) {
+        return Err(ServerError::RateLimited(
+            "device request rate limit exceeded; retry shortly".into(),
+        ));
+    }
+    Ok(auth)
 }
 
 async fn health() -> impl IntoResponse {
@@ -234,8 +432,18 @@ async fn health() -> impl IntoResponse {
 
 async fn enroll_claim(
     State(state): State<AppState>,
-    Json(req): Json<EnrollClaimRequest>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, ServerError> {
+    let client_ip = extract_client_ip(&state, &headers, &extensions);
+    if !state.rate_limiter.check_enroll_ip(client_ip) {
+        return Err(ServerError::RateLimited(
+            "too many enrollment attempts from this IP; retry later".into(),
+        ));
+    }
+    let req: EnrollClaimRequest = serde_json::from_slice(&body)
+        .map_err(|e| ServerError::BadRequest(format!("invalid enrollment claim payload: {e}")))?;
     let store = Arc::clone(&state.store);
     let cert_pem = state.server_cert_pem.clone();
     let res = tokio::task::spawn_blocking(move || store.claim_enroll_code(&req, &cert_pem))
@@ -423,6 +631,19 @@ async fn create_invite(
         state.mail_wake.notify_one();
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn create_invite_code(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+) -> Result<impl IntoResponse, ServerError> {
+    let auth = authenticate(&state, &headers, &extensions).await?;
+    let store = Arc::clone(&state.store);
+    let res = tokio::task::spawn_blocking(move || store.issue_invite_code(&auth.profile))
+        .await
+        .map_err(|e| ServerError::Storage(e.to_string()))??;
+    Ok(Json(res))
 }
 
 async fn accept_invite(

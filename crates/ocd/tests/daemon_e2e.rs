@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use oc_proto::*;
 use oc_server::{
-    AppState, MailboxStore, StreamHub, bind_tcp_listener, build_router, build_server_tls_config,
-    generate_server_cert, serve_tls,
+    AppState, MailboxStore, RateLimiter, StreamHub, bind_tcp_listener, build_router,
+    build_server_tls_config, generate_server_cert, serve_tls,
 };
 use ocd::{DaemonConfig, DaemonEngine, KeyStoreMode, serve_ipc_socket};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -62,6 +62,8 @@ impl HarnessServer {
             hub: Arc::new(StreamHub::new()),
             mail_wake: Arc::new(Notify::new()),
             server_cert_pem: self.cert_pem.clone(),
+            proxy_mode: false,
+            rate_limiter: Arc::new(RateLimiter::default()),
         });
         let (tx, rx) = oneshot::channel();
         self.shutdown_tx = Some(tx);
@@ -1128,5 +1130,77 @@ async fn phase_1g_five_member_encrypted_group_lifecycle_and_rogue_injection_reje
         "removed member Eve must receive zero messages after epoch rotation"
     );
 
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn phase_2a_daemon_copy_paste_invite_code_and_ipc_roundtrip() {
+    let srv = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-e2e-2a-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let alice = enroll_daemon(&srv, &work_dir, "alice", "alice").await;
+    let bob = enroll_daemon(&srv, &work_dir, "bob", "bob").await;
+
+    let alice_profile = ProfileName::parse("alice").unwrap();
+    let bob_profile = ProfileName::parse("bob").unwrap();
+
+    // Serve Alice's IPC socket and request a copy-paste invite code through IPC!
+    let sock_path = work_dir.join("alice.sock");
+    let (ipc_stop_tx, ipc_stop_rx) = oneshot::channel();
+    let alice_for_ipc = Arc::clone(&alice);
+    let sock_for_srv = sock_path.clone();
+    tokio::spawn(async move {
+        let _ = serve_ipc_socket(&sock_for_srv, alice_for_ipc, ipc_stop_rx).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    let req = serde_json::to_string(&IpcRequest {
+        id: 1,
+        command: IpcCommand::IssueInviteCode,
+    })
+    .unwrap();
+    w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let resp: IpcResponse = serde_json::from_str(&line).unwrap();
+    assert!(resp.ok, "IssueInviteCode failed: {:?}", resp.error);
+    let Some(IpcResponseData::InviteCode { token, expires_at }) = resp.data else {
+        panic!("expected InviteCode response, got {:?}", resp.data);
+    };
+    assert_eq!(token.len(), 43);
+    assert!(expires_at > 0);
+
+    // Bob redeems the copy-paste code (zero SMTP!) -> mutual encrypted DM activates!
+    let peer = bob.accept_invite(token).await.unwrap();
+    assert_eq!(peer, alice_profile);
+    alice.sync_once().await.unwrap();
+
+    alice.pin_trusted_device_sync(&bob_profile, bob.own_roster_entry().await).unwrap();
+    bob.pin_trusted_device_sync(&alice_profile, alice.own_roster_entry().await).unwrap();
+
+    let conv = alice
+        .store()
+        .list_conversation_views()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.title == "bob" && c.active)
+        .expect("active DM with bob");
+    alice
+        .send_text(conv.conversation_id, "Zero-SMTP invite works!".into(), None)
+        .await
+        .unwrap();
+    bob.sync_once().await.unwrap();
+    let msgs = bob
+        .store()
+        .get_messages(conv.conversation_id, None, 10)
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].body, "Zero-SMTP invite works!");
+
+    let _ = ipc_stop_tx.send(());
     let _ = std::fs::remove_dir_all(&work_dir);
 }

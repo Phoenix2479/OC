@@ -109,6 +109,27 @@ fn enroll_uri_roundtrip_and_strict_pinning() {
     assert!(EnrollUri::parse(&with_path).is_err());
     let with_port = rendered.replace("oc-enroll://v1?", "oc-enroll://v1:8443?");
     assert!(EnrollUri::parse(&with_port).is_err());
+
+    // Phase 2A: public HTTPS WebPKI mode (`pin=webpki`) round-trips cleanly.
+    let webpki_uri = EnrollUri::new_webpki(
+        Url::parse("https://chat.example.com").unwrap(),
+        sample_code(),
+    )
+    .unwrap();
+    assert!(webpki_uri.is_webpki());
+    let webpki_rendered = webpki_uri.to_uri_string();
+    assert!(webpki_rendered.contains("pin=webpki"));
+    let webpki_parsed = EnrollUri::parse(&webpki_rendered).unwrap();
+    assert_eq!(webpki_parsed, webpki_uri);
+    assert!(webpki_parsed.is_webpki());
+
+    // Phase 2A: canonical HTTP request-proof signing bytes are deterministic and bind all fields.
+    let dev = DeviceId::new_v4();
+    let a = canonical_http_auth_bytes(dev, "POST", "/v1/invites/code", 1_800_000_000, "abc");
+    let b = canonical_http_auth_bytes(dev, "POST", "/v1/invites/code", 1_800_000_000, "abc");
+    let c = canonical_http_auth_bytes(dev, "POST", "/v1/invites/code", 1_800_000_001, "abc");
+    assert_eq!(a, b);
+    assert_ne!(a, c);
 }
 
 #[test]

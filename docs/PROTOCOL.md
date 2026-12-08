@@ -123,8 +123,9 @@ Every message—whether a 1-on-1 DM (multi-device + self-sync) or a 5–50 membe
 Device enrollment (**mailbox owner granting a device access to `oc-server`**) is strictly separate from contact email invitations (**Alice inviting already-enrolled Bob to chat**).
 
 ### How `oc-server` handles TLS on `/v1/enroll/claim` vs. authenticated `/v1/*`
-- `oc-server` runs TLS 1.3 (`rustls`) with **optional client-certificate presentation at the TLS handshake** and enforces **mandatory enrolled client-cert fingerprint + Bearer token checks in HTTP auth middleware** on every route *except* `GET /v1/health` and `POST /v1/enroll/claim`.
-- This cleanly solves **three things at once**: (1) zero-device startup without crashing, (2) dynamic trust reload when new devices enroll without restarting `oc-server`, and (3) a clean first-time enrollment route on the exact same port.
+- **Direct TLS 1.3 mTLS mode (default):** `oc-server` runs TLS 1.3 (`rustls`) with optional client-certificate presentation at the TLS handshake and enforces **mandatory enrolled client-cert fingerprint + Bearer token checks** in HTTP auth middleware on every route *except* `GET /v1/health` and `POST /v1/enroll/claim`. Enrollment URIs pin the exact server cert SHA-256 (`pin=sha256:<64-hex>`).
+- **Reverse-Proxy Public HTTPS mode (`--proxy-mode`, Phase 2A):** Designed for public VPS deployments behind `nginx` `:443` + Let's Encrypt. `oc-server` refuses to bind non-loopback addresses (`127.0.0.1` / `::1` only). Enrollment URIs use `pin=webpki` (verifying the public HTTPS certificate against the OS CA bundle over TLS 1.3 only). Because TLS terminates at `nginx`, `oc-server --proxy-mode` authenticates every `/v1/*` HTTP and WebSocket request using **both** `Authorization: Bearer <token>` **and** a live Ed25519 request-proof signature (`X-OC-Device-Id`, `X-OC-Timestamp`, `X-OC-Signature` over canonical `("OC-v1-HTTP-AUTH", device_id, method, path_and_query, timestamp, sha256(body))` with a ±60s anti-replay window) verified against the device's enrolled `IK_sign` key.
+- Both modes cleanly solve: (1) zero-device startup, (2) dynamic trust reload when new devices enroll without restarting `oc-server`, and (3) a clean first-time enrollment route on the exact same port.
 
 ### Step-by-Step Walkthrough (Blank `dinki-mb` Joining `dinki`)
 
@@ -183,7 +184,8 @@ All routes except `/v1/health` and `/v1/enroll/claim` require **both** `Authoriz
 | `/v1/contacts/{peer}/approve` | `POST` | Device | Approve a contact; when both approve, creates shared `epoch` UUID |
 | `/v1/contacts/{peer}/remove` | `POST` | Device | Delete both directions, pending invitations, & permits; cancels undelivered mail for that `epoch` |
 | `/v1/invites` | `POST` | Device | Queue a 24h single-use email invitation (anti-enumeration; 60s cooldown; async mail worker) |
-| `/v1/invites/accept` | `POST` | Device | Redeem single-use invite token on intended signed-in profile → fresh mutual `epoch` |
+| `/v1/invites/code` | `POST` | Device | Issue a zero-SMTP, single-use 24h copy-paste contact invite token (`/accept <token>`, Phase 2A) |
+| `/v1/invites/accept` | `POST` | Device | Redeem single-use invite token (email or copy-paste code) on signed-in profile → fresh mutual `epoch` |
 | `/v1/conversations` | `GET` / `POST` | Device | List active conversations (DMs & groups) or create group with signed `GroupRoster` (Phase 1G) |
 | `/v1/conversations/{id}/roster` | `PUT` | Device | Publish signed `GroupRoster` update (`group_epoch + 1`) for member add/remove (Phase 1G) |
 | `/v1/messages` | `POST` | Device | Submit message (`encrypted_body` + per-target `wrapped_keys[]`; idempotent by `(sender, id)`) |
@@ -242,6 +244,7 @@ We do **not** allow silent partial acceptance on `/v1/messages`:
 - **Mail transport (Overlook-optional):** A background async mail worker (outside any SQLite lock) delivers via:
   1. **Pickup / portable handoff (default, zero external app required):** Writes a clean plain-text `.eml` to `<host_state>/outgoing/`. `ochat compose-invite` opens it in `overlook` *if installed*, otherwise falls back to `xdg-open mailto:...` or prints the copyable plain-text email for manual/agent sending.
   2. **Direct send (optional):** Uses `/usr/sbin/sendmail` when `OC_MAIL_FROM` is configured.
+- **Copy-paste invite codes (Phase 2A, zero-SMTP default for public users):** Any enrolled user can run `ochat invite-code` (or `/invite-code` inside `oc`) to request a 24-hour, single-use invite token from `POST /v1/invites/code` without configuring SMTP or installing Overlook. They paste the generated message into their own email client (or pass `--email <addr>` for optional Overlook/`mailto:` draft handoff), and the recipient redeems it with `/accept <token>` (self-redemption rejected; burned atomically on first use).
 - **Redemption:** No auto-accept URL (immune to email link scanners). Recipient enters `/accept <token>` inside their authenticated `oc`/`ochat` client to redeem atomically and create a fresh mutual `epoch`. Contact removal deletes pending invitations.
 
 ---
@@ -263,7 +266,7 @@ Messages are **NDJSON** (one JSON object per line, max 1 MiB per line).
 - `{"id": 6a, "cmd": "add_group_member", "group_id": "...", "member": "frank"}` → admin-signed `group_epoch + 1` adding a mutually approved contact (Phase 1G)
 - `{"id": 6b, "cmd": "remove_group_member", "group_id": "...", "member": "eve"}` → admin-signed `group_epoch + 1` rotating `EpochId` so removed member cannot read or send new messages (Phase 1G)
 - `{"id": 7, "cmd": "approve_contact", "peer": "bob"}` / `{"id": 8, "cmd": "remove_contact", "peer": "bob"}`
-- `{"id": 9, "cmd": "invite_email", "email": "bob@example.com"}` / `{"id": 10, "cmd": "accept_invite", "token": "..."}`
+- `{"id": 9, "cmd": "invite_email", "email": "bob@example.com"}` / `{"id": 9a, "cmd": "issue_invite_code"}` / `{"id": 10, "cmd": "accept_invite", "token": "..."}`
 - `{"id": 11, "cmd": "set_contact_email", "peer": "bob", "email": "bob@example.com"}`
 - `{"id": 12, "cmd": "verify_device", "peer": "bob", "device_id": "..."}` → inspect or explicitly trust a peer's device fingerprint (also drains any held pending envelopes from that device)
 - `{"id": 13, "cmd": "list_peer_devices", "peer": "bob"}` → list trusted & unverified devices + Safety Fingerprints for a peer

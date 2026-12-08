@@ -356,6 +356,35 @@ pub struct InviteRequest {
     pub email: EmailAddress,
 }
 
+/// `POST /v1/invites/code` response: recipient-agnostic 24h single-use contact invite token
+/// for copy-paste sharing over any channel (zero SMTP required, zero email enumeration).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueInviteCodeResponse {
+    pub token: String,
+    pub expires_at: i64,
+}
+
+pub const HTTP_AUTH_DEVICE_HEADER: &str = "x-oc-device-id";
+pub const HTTP_AUTH_TIMESTAMP_HEADER: &str = "x-oc-timestamp";
+pub const HTTP_AUTH_SIGNATURE_HEADER: &str = "x-oc-signature";
+pub const HTTP_AUTH_MAX_SKEW_SECS: i64 = 60;
+
+/// Canonical bytes signed by a device's `IK_sign` (Ed25519) for authenticated HTTP/WS requests
+/// (enforced in `--proxy-mode` behind nginx where TLS terminates at the reverse proxy).
+pub fn canonical_http_auth_bytes(
+    device_id: DeviceId,
+    method: &str,
+    path_and_query: &str,
+    timestamp_unix: i64,
+    body_sha256_hex: &str,
+) -> Vec<u8> {
+    format!(
+        "OC-v1-HTTP\n{device_id}\n{}\n{path_and_query}\n{timestamp_unix}\n{body_sha256_hex}",
+        method.to_ascii_uppercase()
+    )
+    .into_bytes()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptInviteRequest {
     pub token: String,

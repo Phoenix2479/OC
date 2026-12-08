@@ -6,9 +6,9 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use oc_proto::{DeviceId, EmailAddress, EnrollUri, PrekeyBundle, ProfileName};
 use oc_server::{
-    AppState, MailTransport, MailboxStore, StreamHub, bind_tcp_listener, build_router,
-    build_server_tls_config, load_or_create_server_cert, serve_tls, spawn_expiry_worker,
-    spawn_mail_worker,
+    AppState, MailTransport, MailboxStore, RateLimiter, StreamHub, bind_tcp_listener, build_router,
+    build_server_tls_config, load_or_create_server_cert, serve_proxy_http, serve_tls,
+    spawn_expiry_worker, spawn_mail_worker,
 };
 use serde_json::json;
 use tokio::sync::{Notify, oneshot};
@@ -38,6 +38,10 @@ enum Command {
         /// Optional DNS name to include in the auto-generated server certificate SANs.
         #[arg(long)]
         dns_name: Option<String>,
+        /// Run loopback-only HTTP/1.1 + WS behind a TLS 1.3 reverse proxy (nginx + Let's Encrypt on :443).
+        /// Refuses non-loopback --bind addresses and authenticates via Bearer + Ed25519 request signatures.
+        #[arg(long)]
+        proxy_mode: bool,
         /// Sender From address for outgoing invitation emails.
         #[arg(long, env = "OC_MAIL_FROM", default_value = "oc-mailbox@localhost.localdomain")]
         mail_from: String,
@@ -48,9 +52,12 @@ enum Command {
     /// Generate a 15-minute single-use oc-enroll:// URI for a profile's new device.
     InviteDevice {
         profile: String,
-        /// Public or Tailscale HTTPS origin clients will connect to (e.g. https://dinki.ts.net:8443).
+        /// Public or Tailscale HTTPS origin clients will connect to (e.g. https://oc.example.com).
         #[arg(long)]
         url: String,
+        /// Emit `pin=webpki` (for public HTTPS domains behind nginx / Let's Encrypt instead of a pinned self-signed cert).
+        #[arg(long)]
+        webpki: bool,
     },
     /// Explicitly enroll a device from a prekey bundle file and write its private ticket JSON.
     Enroll {
@@ -114,34 +121,17 @@ async fn main() -> anyhow::Result<()> {
             bind,
             interface,
             dns_name,
+            proxy_mode,
             mail_from,
             sendmail,
         } => {
-            let mut dns_names = Vec::new();
-            let cn = if let Some(dns) = dns_name {
-                dns_names.push(dns.clone());
-                dns
-            } else if !bind.ip().is_unspecified() {
-                bind.ip().to_string()
-            } else {
-                "localhost".to_owned()
-            };
-
-            let mut ips: Vec<IpAddr> = Vec::new();
-            if bind.ip().is_unspecified() {
-                if bind.is_ipv4() {
-                    ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
-                } else {
-                    ips.push(IpAddr::V6(Ipv6Addr::LOCALHOST));
-                }
-            } else {
-                ips.push(bind.ip());
+            if proxy_mode && !bind.ip().is_loopback() {
+                anyhow::bail!(
+                    "--proxy-mode may ONLY bind loopback (127.0.0.1 or ::1) behind nginx; refusing {bind}"
+                );
             }
 
-            let cert = load_or_create_server_cert(&state_dir, &cn, &dns_names, &ips)?;
-            let tls_cfg = build_server_tls_config(&cert.cert_pem, &cert.key_pem)?;
             let listener = bind_tcp_listener(bind, interface.as_deref())?;
-
             let from_addr = EmailAddress::parse(&mail_from)?;
             let transport = if sendmail {
                 MailTransport::Sendmail { from: from_addr }
@@ -157,40 +147,91 @@ async fn main() -> anyhow::Result<()> {
                 spawn_mail_worker(Arc::clone(&store), transport, Arc::clone(&mail_wake));
             let _expiry_handle = spawn_expiry_worker(Arc::clone(&store));
 
-            let app_state = AppState {
-                store,
-                hub: Arc::new(StreamHub::new()),
-                mail_wake,
-                server_cert_pem: cert.cert_pem,
-            };
-            let router = build_router(app_state);
-
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
             tokio::spawn(async move {
                 wait_for_shutdown_signal().await;
                 let _ = shutdown_tx.send(());
             });
 
-            tracing::info!(
-                %bind,
-                cert_pin = %cert.fingerprint,
-                "oc-server TLS 1.3 mailbox listening"
-            );
-            serve_tls(listener, tls_cfg, router, shutdown_rx).await?;
+            if proxy_mode {
+                let app_state = AppState {
+                    store,
+                    hub: Arc::new(StreamHub::new()),
+                    mail_wake,
+                    server_cert_pem: String::new(),
+                    proxy_mode: true,
+                    rate_limiter: Arc::new(RateLimiter::default()),
+                };
+                let router = build_router(app_state);
+                tracing::info!(
+                    %bind,
+                    "oc-server listening in loopback --proxy-mode (Bearer + Ed25519 request-proof auth)"
+                );
+                serve_proxy_http(listener, router, shutdown_rx).await?;
+            } else {
+                let mut dns_names = Vec::new();
+                let cn = if let Some(dns) = dns_name {
+                    dns_names.push(dns.clone());
+                    dns
+                } else if !bind.ip().is_unspecified() {
+                    bind.ip().to_string()
+                } else {
+                    "localhost".to_owned()
+                };
+
+                let mut ips: Vec<IpAddr> = Vec::new();
+                if bind.ip().is_unspecified() {
+                    if bind.is_ipv4() {
+                        ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                    } else {
+                        ips.push(IpAddr::V6(Ipv6Addr::LOCALHOST));
+                    }
+                } else {
+                    ips.push(bind.ip());
+                }
+
+                let cert = load_or_create_server_cert(&state_dir, &cn, &dns_names, &ips)?;
+                let tls_cfg = build_server_tls_config(&cert.cert_pem, &cert.key_pem)?;
+
+                let app_state = AppState {
+                    store,
+                    hub: Arc::new(StreamHub::new()),
+                    mail_wake,
+                    server_cert_pem: cert.cert_pem,
+                    proxy_mode: false,
+                    rate_limiter: Arc::new(RateLimiter::default()),
+                };
+                let router = build_router(app_state);
+
+                tracing::info!(
+                    %bind,
+                    cert_pin = %cert.fingerprint,
+                    "oc-server TLS 1.3 mailbox listening"
+                );
+                serve_tls(listener, tls_cfg, router, shutdown_rx).await?;
+            }
         }
-        Command::InviteDevice { profile, url } => {
+        Command::InviteDevice {
+            profile,
+            url,
+            webpki,
+        } => {
             let profile = ProfileName::parse(profile)?;
             let parsed_url = Url::parse(&url)?;
-            let cert_path = state_dir.join("server-cert.pem");
-            let cert_pem = std::fs::read_to_string(&cert_path).map_err(|_| {
-                anyhow::anyhow!(
-                    "server-cert.pem not found in {}; run `oc-server serve` once first",
-                    state_dir.display()
-                )
-            })?;
-            let pin = oc_server::cert_pem_fingerprint(&cert_pem)?;
             let code = store.create_enroll_code(&profile)?;
-            let uri = EnrollUri::new(parsed_url, pin, code)?;
+            let uri = if webpki {
+                EnrollUri::new_webpki(parsed_url, code)?
+            } else {
+                let cert_path = state_dir.join("server-cert.pem");
+                let cert_pem = std::fs::read_to_string(&cert_path).map_err(|_| {
+                    anyhow::anyhow!(
+                        "server-cert.pem not found in {}; run `oc-server serve` once first (or pass --webpki behind nginx)",
+                        state_dir.display()
+                    )
+                })?;
+                let pin = oc_server::cert_pem_fingerprint(&cert_pem)?;
+                EnrollUri::new(parsed_url, pin, code)?
+            };
             println!("{uri}");
         }
         Command::Enroll { bundle, ticket_out } => {

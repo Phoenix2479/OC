@@ -22,8 +22,9 @@ pub use envelope::{
 };
 pub use error::CryptoError;
 pub use identity::{
-    DeviceSecrets, OneTimePrekeySecret, SignedPrekeySecret, VerifiedOneTimePrekey,
-    VerifiedPrekeyBundle, format_safety_blocks, safety_fingerprint, verify_prekey_bundle,
+    DeviceRequestSigner, DeviceSecrets, OneTimePrekeySecret, SignedPrekeySecret,
+    VerifiedOneTimePrekey, VerifiedPrekeyBundle, format_safety_blocks, safety_fingerprint,
+    verify_prekey_bundle,
 };
 pub use oc_proto::SuiteId;
 pub use pqxdh::{

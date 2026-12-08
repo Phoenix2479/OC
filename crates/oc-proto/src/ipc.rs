@@ -60,6 +60,7 @@ pub enum IpcCommand {
     InviteEmail {
         email: EmailAddress,
     },
+    IssueInviteCode,
     AcceptInvite {
         token: String,
     },
@@ -190,6 +191,10 @@ pub enum IpcResponseData {
         peer: ProfileName,
         roster_seq: u64,
         devices: Vec<PeerDeviceStatus>,
+    },
+    InviteCode {
+        token: String,
+        expires_at: i64,
     },
 }
 
