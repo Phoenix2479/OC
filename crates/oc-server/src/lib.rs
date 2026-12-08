@@ -5,6 +5,7 @@ pub mod error;
 pub mod http;
 pub mod hub;
 pub mod mail;
+pub mod ratelimit;
 pub mod tls;
 
 pub const DEFAULT_PORT: u16 = 8443;
@@ -16,9 +17,12 @@ pub use db::{
     TOMBSTONE_RETENTION_SECS, now_unix,
 };
 pub use error::ServerError;
-pub use http::{AppState, bind_tcp_listener, build_router, serve_tls, spawn_expiry_worker};
+pub use http::{
+    AppState, bind_tcp_listener, build_router, serve_proxy_http, serve_tls, spawn_expiry_worker,
+};
 pub use hub::StreamHub;
 pub use mail::{MailTransport, drain_pending_jobs, format_eml, spawn_mail_worker};
+pub use ratelimit::{RateLimitConfig, RateLimiter};
 pub use tls::{
     GeneratedCert, PinnedServerCertVerifier, build_server_tls_config, cert_pem_fingerprint,
     generate_client_cert, generate_server_cert, load_or_create_server_cert, ring_provider,

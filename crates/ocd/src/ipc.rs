@@ -225,6 +225,13 @@ async fn dispatch_command(engine: &Arc<DaemonEngine>, req: IpcRequest) -> IpcRes
             .invite_email(email)
             .await
             .map(|()| IpcResponseData::Ok),
+        IpcCommand::IssueInviteCode => engine
+            .issue_invite_code()
+            .await
+            .map(|res| IpcResponseData::InviteCode {
+                token: res.token,
+                expires_at: res.expires_at,
+            }),
         IpcCommand::AcceptInvite { token } => engine
             .accept_invite(token)
             .await

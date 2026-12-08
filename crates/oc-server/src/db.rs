@@ -11,9 +11,9 @@ use oc_proto::{
     AcceptInviteResponse, Address, ContactsResponse, ConversationId, ConversationKind,
     ConversationSummaryWire, DeliveryStatus, DeviceBundlesResponse, DeviceId, DeviceRoster,
     EmailAddress, EnrollClaimRequest, EnrollClaimResponse, EpochId, GroupRoster, InboxEnvelope,
-    MAX_RECEIPT_BATCH, MessageId, MessageKind, OneTimePrekey, PermitId, PrekeyBundle, ProfileName,
-    ReceiptItem, SendMessageRequest, SendMessageResponse, Sha256Hex, StaleDevicesError, SuiteId,
-    WrappedKeyEntry,
+    IssueInviteCodeResponse, MAX_RECEIPT_BATCH, MessageId, MessageKind, OneTimePrekey, PermitId,
+    PrekeyBundle, ProfileName, ReceiptItem, SendMessageRequest, SendMessageResponse, Sha256Hex,
+    StaleDevicesError, SuiteId, WrappedKeyEntry,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use subtle::ConstantTimeEq;
@@ -235,6 +235,15 @@ impl MailboxStore {
                 expires_at INTEGER NOT NULL,
                 UNIQUE(sender, recipient)
             );
+
+            CREATE TABLE IF NOT EXISTS invite_codes (
+                token_hash TEXT PRIMARY KEY,
+                sender TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_invite_codes_sender
+                ON invite_codes(sender, expires_at);
 
             CREATE TABLE IF NOT EXISTS mail_jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -492,6 +501,52 @@ impl MailboxStore {
         let device_id = id_str
             .parse::<DeviceId>()
             .map_err(|_| ServerError::Storage("corrupt device UUID in db".into()))?;
+        let profile = ProfileName::parse(profile_str)?;
+        Ok(AuthenticatedDevice { device_id, profile })
+    }
+
+    /// Authenticates an active device in `--proxy-mode` (behind nginx HTTPS termination):
+    /// requires BOTH a valid Bearer token AND a fresh Ed25519 signature under that device's
+    /// registered `ik_sign_pub` over the canonical HTTP/WS request proof bytes.
+    pub fn authenticate_device_proxy(
+        &self,
+        token: &str,
+        claimed_device_id: DeviceId,
+        signed_bytes: &[u8],
+        signature_b64: &str,
+    ) -> Result<AuthenticatedDevice, ServerError> {
+        let token_hash = sha256_digest_hex(token.as_bytes());
+        let conn = self.connect()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT id, profile FROM devices WHERE token_hash = ?1 AND active = 1",
+                params![token_hash.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let Some((id_str, profile_str)) = row else {
+            return Err(ServerError::Forbidden(
+                "invalid or revoked device credentials".into(),
+            ));
+        };
+        let device_id = id_str
+            .parse::<DeviceId>()
+            .map_err(|_| ServerError::Storage("corrupt device UUID in db".into()))?;
+        if device_id != claimed_device_id {
+            return Err(ServerError::Forbidden(
+                "invalid or revoked device credentials".into(),
+            ));
+        }
+
+        let ik_sign_b64 = registered_ik_sign_pub(&conn, device_id)?.ok_or_else(|| {
+            ServerError::Forbidden("invalid or revoked device credentials".into())
+        })?;
+        let vk = decode_verifying_key(&ik_sign_b64)
+            .map_err(|_| ServerError::Forbidden("invalid or revoked device credentials".into()))?;
+        verify_ed25519(&vk, signed_bytes, signature_b64)
+            .map_err(|_| ServerError::Forbidden("invalid or revoked device credentials".into()))?;
+
         let profile = ProfileName::parse(profile_str)?;
         Ok(AuthenticatedDevice { device_id, profile })
     }
@@ -1001,6 +1056,44 @@ impl MailboxStore {
         Ok(true)
     }
 
+    /// Generates a 24-hour single-use, recipient-agnostic contact invite code (`POST /v1/invites/code`)
+    /// so users can copy-paste `/accept <token>` over any email client or channel with zero server
+    /// SMTP and zero email enumeration.
+    pub fn issue_invite_code(
+        &self,
+        sender: &ProfileName,
+    ) -> Result<IssueInviteCodeResponse, ServerError> {
+        let now = now_unix();
+        let expires_at = now + INVITE_TTL_SECS;
+        let token = URL_SAFE_NO_PAD.encode(random_bytes::<32>()?);
+        let token_hash = sha256_digest_hex(token.as_bytes());
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM invite_codes WHERE sender = ?1 AND expires_at <= ?2",
+            params![sender.as_str(), now],
+        )?;
+        let active_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM invite_codes WHERE sender = ?1 AND expires_at > ?2",
+            params![sender.as_str(), now],
+            |r| r.get(0),
+        )?;
+        if active_count >= 20 {
+            return Err(ServerError::RateLimited(
+                "too many active unredeemed invite codes (max 20)".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO invite_codes(token_hash, sender, created_at, expires_at)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![token_hash.as_str(), sender.as_str(), now, expires_at],
+        )?;
+        tx.commit()?;
+
+        Ok(IssueInviteCodeResponse { token, expires_at })
+    }
+
     pub fn redeem_invite(
         &self,
         recipient: &ProfileName,
@@ -1019,7 +1112,8 @@ impl MailboxStore {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let sender_str: Option<String> = tx
+        // 1. Check targeted email invitations first, then fall back to recipient-agnostic copy-paste codes.
+        let mut sender_str: Option<String> = tx
             .query_row(
                 "DELETE FROM invitations
                  WHERE token_hash = ?1 AND recipient = ?2 AND expires_at > ?3
@@ -1028,6 +1122,18 @@ impl MailboxStore {
                 |r| r.get(0),
             )
             .optional()?;
+
+        if sender_str.is_none() {
+            sender_str = tx
+                .query_row(
+                    "DELETE FROM invite_codes
+                     WHERE token_hash = ?1 AND sender != ?2 AND expires_at > ?3
+                     RETURNING sender",
+                    params![token_hash.as_str(), recipient.as_str(), now],
+                    |r| r.get(0),
+                )
+                .optional()?;
+        }
 
         let Some(sender_str) = sender_str else {
             return Err(ServerError::Forbidden(
@@ -1885,6 +1991,10 @@ impl MailboxStore {
         )?;
         tx.execute(
             "DELETE FROM invitations WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        tx.execute(
+            "DELETE FROM invite_codes WHERE expires_at <= ?1",
             params![now],
         )?;
         tx.execute(

@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 pub struct AccountSecretBundle {
     pub mailbox_id: MailboxId,
     pub mailbox_url: String,
-    pub server_cert_pin: Sha256Hex,
+    /// `Some(pin)` = direct TLS 1.3 cert-pinned mode (`pin=sha256:...`).
+    /// `None` = public WebPKI HTTPS mode (`pin=webpki`, e.g. nginx + Let's Encrypt).
+    #[serde(default)]
+    pub server_cert_pin: Option<Sha256Hex>,
     pub server_cert_pem: String,
     pub device_secrets: DeviceSecrets,
     pub client_tls_cert_pem: String,

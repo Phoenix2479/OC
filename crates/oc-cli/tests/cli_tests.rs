@@ -74,7 +74,11 @@ fn tui_type_to_filter_picker_slash_commands_and_live_events() {
         })
     );
 
-    // `/accept <token>`
+    // `/accept <token>` and `/invite-code`
+    assert_eq!(
+        state.parse_composer_action("/invite-code").unwrap(),
+        ComposerAction::Ipc(IpcCommand::IssueInviteCode)
+    );
     assert_eq!(
         state.parse_composer_action("/accept tok123").unwrap(),
         ComposerAction::Ipc(IpcCommand::AcceptInvite {

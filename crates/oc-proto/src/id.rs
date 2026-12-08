@@ -387,11 +387,13 @@ impl<'de> Deserialize<'de> for Sha256Hex {
 }
 
 /// Self-contained out-of-band pairing URI emitted by `ochat server invite-device`:
-/// `oc-enroll://v1?url=https%3A%2F%2F...&pin=sha256:<64-hex>&code=<base64url-256bit>`.
+/// - Direct pinned TLS 1.3 mTLS: `oc-enroll://v1?url=https%3A%2F%2F...&pin=sha256:<64-hex>&code=<base64url-256bit>`
+/// - Public HTTPS reverse proxy (`nginx` + Let's Encrypt): `oc-enroll://v1?url=https%3A%2F%2F...&pin=webpki&code=<base64url-256bit>`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnrollUri {
     pub url: Url,
-    pub server_cert_pin: Sha256Hex,
+    /// `Some(fp)` for strict leaf-cert SHA-256 pinning; `None` for standard WebPKI (`pin=webpki`).
+    pub server_cert_pin: Option<Sha256Hex>,
     pub code: String,
 }
 
@@ -401,9 +403,23 @@ impl EnrollUri {
         validate_enroll_code(&code)?;
         Ok(Self {
             url,
-            server_cert_pin,
+            server_cert_pin: Some(server_cert_pin),
             code,
         })
+    }
+
+    pub fn new_webpki(url: Url, code: String) -> Result<Self, ProtoError> {
+        validate_mailbox_origin(&url)?;
+        validate_enroll_code(&code)?;
+        Ok(Self {
+            url,
+            server_cert_pin: None,
+            code,
+        })
+    }
+
+    pub fn is_webpki(&self) -> bool {
+        self.server_cert_pin.is_none()
     }
 
     pub fn parse(input: &str) -> Result<Self, ProtoError> {
@@ -467,11 +483,19 @@ impl EnrollUri {
 
         let pin_str = raw_pin
             .ok_or_else(|| ProtoError::InvalidEnrollUri("missing 'pin' parameter".into()))?;
-        let hex = pin_str
-            .strip_prefix("sha256:")
-            .ok_or_else(|| ProtoError::InvalidEnrollUri("pin must start with 'sha256:'".into()))?;
-        let server_cert_pin = Sha256Hex::parse(hex)
-            .map_err(|_| ProtoError::InvalidEnrollUri("pin must be 64 lowercase hex chars".into()))?;
+        let server_cert_pin = if pin_str == "webpki" {
+            None
+        } else {
+            let hex = pin_str.strip_prefix("sha256:").ok_or_else(|| {
+                ProtoError::InvalidEnrollUri(
+                    "pin must be 'webpki' or start with 'sha256:'".into(),
+                )
+            })?;
+            let fp = Sha256Hex::parse(hex).map_err(|_| {
+                ProtoError::InvalidEnrollUri("pin must be 64 lowercase hex chars".into())
+            })?;
+            Some(fp)
+        };
 
         let code = raw_code
             .ok_or_else(|| ProtoError::InvalidEnrollUri("missing 'code' parameter".into()))?;
@@ -486,9 +510,13 @@ impl EnrollUri {
 
     pub fn to_uri_string(&self) -> String {
         let mut uri = Url::parse("oc-enroll://v1").expect("static URI is valid");
+        let pin_val = match &self.server_cert_pin {
+            Some(fp) => format!("sha256:{fp}"),
+            None => "webpki".to_owned(),
+        };
         uri.query_pairs_mut()
             .append_pair("url", self.url.as_str().trim_end_matches('/'))
-            .append_pair("pin", &format!("sha256:{}", self.server_cert_pin))
+            .append_pair("pin", &pin_val)
             .append_pair("code", &self.code);
         uri.into()
     }

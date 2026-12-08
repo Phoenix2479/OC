@@ -323,6 +323,33 @@ impl DeviceSecrets {
     }
 }
 
+/// Zeroizing Ed25519 HTTP/WebSocket request-proof signer used by `ocd` to prove device key
+/// possession on every request (mandatory in `oc-server --proxy-mode`).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct DeviceRequestSigner {
+    #[zeroize(skip)]
+    device_id: DeviceId,
+    ik_sign_seed: [u8; 32],
+}
+
+impl DeviceRequestSigner {
+    pub fn new(device_id: DeviceId, ik_sign_seed: [u8; 32]) -> Self {
+        Self {
+            device_id,
+            ik_sign_seed,
+        }
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    pub fn sign(&self, payload: &[u8]) -> String {
+        let sig = SigningKey::from_bytes(&self.ik_sign_seed).sign(payload);
+        b64url_encode(&sig.to_bytes())
+    }
+}
+
 /// Decoded and signature-verified representation of a remote device's `PrekeyBundle`.
 pub struct VerifiedPrekeyBundle {
     pub device_id: DeviceId,

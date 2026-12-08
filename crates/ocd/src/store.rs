@@ -18,7 +18,8 @@ pub struct AccountRow {
     pub profile: ProfileName,
     pub device_id: DeviceId,
     pub mailbox_url: String,
-    pub server_cert_pin: Sha256Hex,
+    /// `Some(pin)` = direct pinned TLS 1.3; `None` = public WebPKI HTTPS (`"webpki"` in SQLite).
+    pub server_cert_pin: Option<Sha256Hex>,
     pub own_email: Option<EmailAddress>,
 }
 
@@ -248,6 +249,11 @@ impl LocalStore {
     pub fn upsert_account(&self, acct: &AccountRow) -> anyhow::Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pin_str = acct
+            .server_cert_pin
+            .as_ref()
+            .map(|p| p.as_str())
+            .unwrap_or("webpki");
         tx.execute(
             "INSERT INTO accounts(mailbox_id, profile, device_id, mailbox_url, server_cert_pin, own_email)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6)
@@ -262,7 +268,7 @@ impl LocalStore {
                 acct.profile.as_str(),
                 acct.device_id.to_string(),
                 &acct.mailbox_url,
-                acct.server_cert_pin.as_str(),
+                pin_str,
                 acct.own_email.as_ref().map(|e| e.as_str())
             ],
         )?;
@@ -291,12 +297,17 @@ impl LocalStore {
             .optional()?;
 
         row.map(|(mid, prof, dev, url, pin, email)| {
+            let parsed_pin = if pin == "webpki" {
+                None
+            } else {
+                Some(Sha256Hex::parse(&pin)?)
+            };
             Ok(AccountRow {
                 mailbox_id: MailboxId::parse(mid)?,
                 profile: ProfileName::parse(prof)?,
                 device_id: dev.parse()?,
                 mailbox_url: url,
-                server_cert_pin: Sha256Hex::parse(&pin)?,
+                server_cert_pin: parsed_pin,
                 own_email: email.map(|e| EmailAddress::parse(&e)).transpose()?,
             })
         })

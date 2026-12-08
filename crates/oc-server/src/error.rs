@@ -25,6 +25,9 @@ pub enum ServerError {
     #[error("payload too large: {0}")]
     PayloadTooLarge(String),
 
+    #[error("rate limit exceeded: {0}")]
+    RateLimited(String),
+
     #[error("storage unavailable: {0}")]
     Storage(String),
 }
@@ -65,6 +68,9 @@ impl IntoResponse for ServerError {
             }
             Self::PayloadTooLarge(msg) => {
                 (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": msg }))).into_response()
+            }
+            Self::RateLimited(msg) => {
+                (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": msg }))).into_response()
             }
             Self::Storage(msg) => {
                 tracing::error!(error = %msg, "mailbox storage error");

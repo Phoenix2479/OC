@@ -64,6 +64,8 @@ async fn start_test_server() -> TestServer {
         hub,
         mail_wake,
         server_cert_pem: cert.cert_pem,
+        proxy_mode: false,
+        rate_limiter: Arc::new(RateLimiter::default()),
     });
 
     let listener = bind_tcp_listener(SocketAddr::from(([127, 0, 0, 1], 0)), None).unwrap();
@@ -1167,4 +1169,334 @@ async fn pre_1f_server_hardening_regressions() {
         .await
         .unwrap();
     assert_eq!(receipts.receipts[0].status, DeliveryStatus::Expired);
+}
+
+#[tokio::test]
+async fn phase_2a_proxy_mode_ed25519_auth_rate_limiting_and_copy_paste_invite_codes() {
+    let tmp_dir = std::env::temp_dir().join(format!("oc-proxy-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let store = Arc::new(MailboxStore::open(tmp_dir.join("mailbox.db")).unwrap());
+    let hub = Arc::new(StreamHub::new());
+    let mail_wake = Arc::new(Notify::new());
+
+    // 1. serve_proxy_http MUST refuse any non-loopback bind address (defense-in-depth).
+    let non_loopback = bind_tcp_listener(SocketAddr::from(([0, 0, 0, 0], 0)), None).unwrap();
+    let (_tx_bad, rx_bad) = oneshot::channel();
+    let dummy_router = build_router(AppState {
+        store: Arc::clone(&store),
+        hub: Arc::clone(&hub),
+        mail_wake: Arc::clone(&mail_wake),
+        server_cert_pem: String::new(),
+        proxy_mode: true,
+        rate_limiter: Arc::new(RateLimiter::default()),
+    });
+    assert!(
+        serve_proxy_http(non_loopback, dummy_router, rx_bad)
+            .await
+            .is_err(),
+        "proxy mode must refuse non-loopback bind"
+    );
+
+    // 2. Start loopback proxy-mode server with tight test rate limits.
+    let limiter = Arc::new(RateLimiter::new(RateLimitConfig {
+        enroll_burst: 3.0,
+        enroll_refill_per_sec: 0.01,
+        device_burst: 10.0,
+        device_refill_per_sec: 0.01,
+    }));
+    let router = build_router(AppState {
+        store: Arc::clone(&store),
+        hub: Arc::clone(&hub),
+        mail_wake: Arc::clone(&mail_wake),
+        server_cert_pem: String::new(),
+        proxy_mode: true,
+        rate_limiter: limiter,
+    });
+    let listener = bind_tcp_listener(SocketAddr::from(([127, 0, 0, 1], 0)), None).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let _ = serve_proxy_http(listener, router, shutdown_rx).await;
+    });
+
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let ws_url = format!("ws://127.0.0.1:{}/v1/stream", addr.port());
+    let plain_tls_cfg = ClientConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let http = reqwest::Client::builder()
+        .tls_backend_preconfigured(plain_tls_cfg)
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    // Helper to enroll a peer over proxy-mode HTTP.
+    let enroll_proxy = |profile: &'static str| {
+        let store = Arc::clone(&store);
+        let http = http.clone();
+        let base_url = base_url.clone();
+        async move {
+            let p = ProfileName::parse(profile).unwrap();
+            let code = store.create_enroll_code(&p).unwrap();
+            let secrets = DeviceSecrets::generate(p, 8).unwrap();
+            let tls = generate_client_cert(secrets.device_id).unwrap();
+            let bundle = secrets.prekey_bundle(Some(tls.cert_pem.clone()));
+            let resp = http
+                .post(format!("{base_url}/v1/enroll/claim"))
+                .json(&EnrollClaimRequest {
+                    code,
+                    claim_id: ClaimId::new_v4(),
+                    device_id: secrets.device_id,
+                    tls_cert_pem: tls.cert_pem.clone(),
+                    prekey_bundle: bundle,
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let claimed: EnrollClaimResponse = resp.json().await.unwrap();
+            (secrets, claimed.token)
+        }
+    };
+
+    let (alice_secrets, alice_token) = enroll_proxy("alice").await;
+    let (bob_secrets, bob_token) = enroll_proxy("bob").await;
+
+    // 3. Per-IP enrollment rate limit triggers 429 Too Many Requests after burst=3!
+    let mut got_429_enroll = false;
+    for _ in 0..4 {
+        let status = http
+            .post(format!("{base_url}/v1/enroll/claim"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            got_429_enroll = true;
+            break;
+        }
+    }
+    assert!(got_429_enroll, "expected HTTP 429 on /v1/enroll/claim burst");
+
+    let sign_req = |secrets: &DeviceSecrets, method: &str, path: &str, ts: i64, body: &[u8]| {
+        let body_hash = oc_crypto::sha256_digest_hex(body);
+        let canonical =
+            canonical_http_auth_bytes(secrets.device_id, method, path, ts, body_hash.as_str());
+        let sig = secrets.sign(&canonical);
+        (secrets.device_id.to_string(), ts.to_string(), sig)
+    };
+
+    // 4. Proxy-mode auth rejects missing signature, forged signature, expired timestamp, and body mismatch!
+    assert_eq!(
+        http.get(format!("{base_url}/v1/contacts"))
+            .bearer_auth(&alice_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403,
+        "Bearer-only without Ed25519 signature must be rejected in proxy mode"
+    );
+
+    let (dev_s, ts_s, _sig_s) = sign_req(&alice_secrets, "GET", "/v1/contacts", now_unix(), &[]);
+    assert_eq!(
+        http.get(format!("{base_url}/v1/contacts"))
+            .bearer_auth(&alice_token)
+            .header(HTTP_AUTH_DEVICE_HEADER, &dev_s)
+            .header(HTTP_AUTH_TIMESTAMP_HEADER, &ts_s)
+            .header(
+                HTTP_AUTH_SIGNATURE_HEADER,
+                oc_crypto::encoding::b64url_encode(&[0u8; 64]),
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403,
+        "forged Ed25519 signature must be rejected"
+    );
+
+    let (dev_old, ts_old, sig_old) = sign_req(
+        &alice_secrets,
+        "GET",
+        "/v1/contacts",
+        now_unix() - HTTP_AUTH_MAX_SKEW_SECS - 30,
+        &[],
+    );
+    assert_eq!(
+        http.get(format!("{base_url}/v1/contacts"))
+            .bearer_auth(&alice_token)
+            .header(HTTP_AUTH_DEVICE_HEADER, &dev_old)
+            .header(HTTP_AUTH_TIMESTAMP_HEADER, &ts_old)
+            .header(HTTP_AUTH_SIGNATURE_HEADER, &sig_old)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403,
+        "expired timestamp (>60s skew) must be rejected"
+    );
+
+    // Body tampering: sign over empty body, send non-empty JSON body -> 403!
+    let (dev_b, ts_b, sig_b) = sign_req(
+        &alice_secrets,
+        "POST",
+        "/v1/invites/accept",
+        now_unix(),
+        &[],
+    );
+    assert_eq!(
+        http.post(format!("{base_url}/v1/invites/accept"))
+            .bearer_auth(&alice_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(HTTP_AUTH_DEVICE_HEADER, &dev_b)
+            .header(HTTP_AUTH_TIMESTAMP_HEADER, &ts_b)
+            .header(HTTP_AUTH_SIGNATURE_HEADER, &sig_b)
+            .body(r#"{"token":"tampered"}"#)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403,
+        "signature over mismatched body hash must be rejected"
+    );
+
+    // 5. Valid Ed25519-signed POST /v1/invites/code generates a single-use copy-paste invite code!
+    let (dev_ic, ts_ic, sig_ic) =
+        sign_req(&alice_secrets, "POST", "/v1/invites/code", now_unix(), &[]);
+    let code_resp = http
+        .post(format!("{base_url}/v1/invites/code"))
+        .bearer_auth(&alice_token)
+        .header(HTTP_AUTH_DEVICE_HEADER, &dev_ic)
+        .header(HTTP_AUTH_TIMESTAMP_HEADER, &ts_ic)
+        .header(HTTP_AUTH_SIGNATURE_HEADER, &sig_ic)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(code_resp.status(), 200);
+    let issued: IssueInviteCodeResponse = code_resp.json().await.unwrap();
+    assert_eq!(issued.token.len(), 43);
+
+    // Self-redemption by Alice must fail (403)!
+    let accept_body = serde_json::to_vec(&AcceptInviteRequest {
+        token: issued.token.clone(),
+    })
+    .unwrap();
+    let (dev_self, ts_self, sig_self) = sign_req(
+        &alice_secrets,
+        "POST",
+        "/v1/invites/accept",
+        now_unix(),
+        &accept_body,
+    );
+    assert_eq!(
+        http.post(format!("{base_url}/v1/invites/accept"))
+            .bearer_auth(&alice_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(HTTP_AUTH_DEVICE_HEADER, &dev_self)
+            .header(HTTP_AUTH_TIMESTAMP_HEADER, &ts_self)
+            .header(HTTP_AUTH_SIGNATURE_HEADER, &sig_self)
+            .body(accept_body.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403,
+        "sender must not be able to redeem their own copy-paste invite code"
+    );
+
+    // Bob redeems cleanly -> mutual active epoch created!
+    let (dev_bob, ts_bob, sig_bob) = sign_req(
+        &bob_secrets,
+        "POST",
+        "/v1/invites/accept",
+        now_unix(),
+        &accept_body,
+    );
+    let bob_accept = http
+        .post(format!("{base_url}/v1/invites/accept"))
+        .bearer_auth(&bob_token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(HTTP_AUTH_DEVICE_HEADER, &dev_bob)
+        .header(HTTP_AUTH_TIMESTAMP_HEADER, &ts_bob)
+        .header(HTTP_AUTH_SIGNATURE_HEADER, &sig_bob)
+        .body(accept_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_accept.status(), 200);
+    let accepted: AcceptInviteResponse = bob_accept.json().await.unwrap();
+    assert_eq!(accepted.peer.as_str(), "alice");
+
+    // Replaying the burned invite code must fail (403)!
+    let (dev_rep, ts_rep, sig_rep) = sign_req(
+        &bob_secrets,
+        "POST",
+        "/v1/invites/accept",
+        now_unix(),
+        &accept_body,
+    );
+    assert_eq!(
+        http.post(format!("{base_url}/v1/invites/accept"))
+            .bearer_auth(&bob_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(HTTP_AUTH_DEVICE_HEADER, &dev_rep)
+            .header(HTTP_AUTH_TIMESTAMP_HEADER, &ts_rep)
+            .header(HTTP_AUTH_SIGNATURE_HEADER, &sig_rep)
+            .body(accept_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403,
+        "reused copy-paste invite code must be rejected"
+    );
+
+    // 6. Authenticated WebSocket /v1/stream works in proxy mode with signed GET headers!
+    let (dev_ws, ts_ws, sig_ws) = sign_req(&bob_secrets, "GET", "/v1/stream", now_unix(), &[]);
+    let mut ws_req = ws_url.as_str().into_client_request().unwrap();
+    ws_req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {bob_token}")).unwrap(),
+    );
+    ws_req
+        .headers_mut()
+        .insert(HTTP_AUTH_DEVICE_HEADER, HeaderValue::from_str(&dev_ws).unwrap());
+    ws_req.headers_mut().insert(
+        HTTP_AUTH_TIMESTAMP_HEADER,
+        HeaderValue::from_str(&ts_ws).unwrap(),
+    );
+    ws_req.headers_mut().insert(
+        HTTP_AUTH_SIGNATURE_HEADER,
+        HeaderValue::from_str(&sig_ws).unwrap(),
+    );
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    let _ = ws_stream.close(None).await;
+
+    // 7. Per-device rate limit triggers 429 Too Many Requests on burst!
+    let mut got_429_dev = false;
+    for _ in 0..15 {
+        let (d, t, s) = sign_req(&alice_secrets, "GET", "/v1/contacts", now_unix(), &[]);
+        let status = http
+            .get(format!("{base_url}/v1/contacts"))
+            .bearer_auth(&alice_token)
+            .header(HTTP_AUTH_DEVICE_HEADER, &d)
+            .header(HTTP_AUTH_TIMESTAMP_HEADER, &t)
+            .header(HTTP_AUTH_SIGNATURE_HEADER, &s)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            got_429_dev = true;
+            break;
+        }
+    }
+    assert!(got_429_dev, "expected HTTP 429 on per-device burst");
+
+    let _ = shutdown_tx.send(());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
