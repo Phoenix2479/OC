@@ -21,7 +21,7 @@ pub use roster::{DeviceRoster, GroupRoster, OneTimePrekey, PrekeyBundle, RosterD
 pub use validate::{
     ConversationKind, DeliveryStatus, MAX_GROUP_MEMBERS, MAX_MEDIA_BLOB_BYTES,
     MAX_MEDIA_FILENAME_BYTES, MAX_TEXT_BYTES, MAX_WRAPPED_KEYS, MessageKind, SuiteId,
-    sanitize_media_filename, validate_chat_text, validate_media_filename,
+    sanitize_media_filename, validate_chat_text, validate_media_filename, validate_ogg_opus_bytes,
 };
 pub use wire::{
     AcceptInviteRequest, AcceptInviteResponse, BodyAadContext, CERT_EXPIRY_WARN_DAYS,

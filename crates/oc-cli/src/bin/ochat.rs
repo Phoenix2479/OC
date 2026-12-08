@@ -4,12 +4,13 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use oc_cli::invite_compose::{ComposeOutcome, handoff_invite, parse_invite_eml};
+use oc_cli::invite_compose::{ComposeOutcome, handoff_invite, handoff_mailto_draft, parse_invite_eml};
 use oc_cli::ipc_client::IpcClient;
 use oc_cli::paths::{default_client_state_dir, default_server_state_dir, default_socket_path};
 use oc_cli::systemd::{
     install_and_enable_unit, is_linger_enabled, render_daemon_unit, render_server_unit,
 };
+use oc_cli::tui::resolve_unique_conversation;
 use oc_crypto::{DeviceSecrets, format_safety_blocks, validate_roster_entry_keys};
 use oc_proto::{
     DeviceId, EmailAddress, EnrollUri, IpcCommand, IpcResponseData, MailboxId, PrekeyBundle,
@@ -368,35 +369,79 @@ fn newest_outgoing_eml(server_state: &Path) -> anyhow::Result<PathBuf> {
 async fn resolve_active_group_id(
     ipc: &mut IpcClient,
     selector: &str,
-) -> anyhow::Result<oc_proto::ConversationId> {
-    if let Ok(cid) = selector.parse::<oc_proto::ConversationId>() {
-        return Ok(cid);
-    }
+    selected_mailbox: Option<&MailboxId>,
+) -> anyhow::Result<(MailboxId, oc_proto::ConversationId)> {
     let IpcResponseData::Conversations { conversations } =
         ipc.request(IpcCommand::ListConversations).await?
     else {
         anyhow::bail!("unexpected daemon response");
     };
+    if let Ok(cid) = selector.parse::<oc_proto::ConversationId>() {
+        let matches: Vec<_> = conversations
+            .into_iter()
+            .filter(|c| {
+                c.conversation_id == cid
+                    && selected_mailbox
+                        .map(|m| &c.mailbox_id == m)
+                        .unwrap_or(true)
+            })
+            .collect();
+        return match matches.len() {
+            0 => anyhow::bail!("no group matching UUID {cid}"),
+            1 => Ok((matches[0].mailbox_id.clone(), cid)),
+            _ => {
+                let mbs: Vec<String> = matches.iter().map(|c| c.mailbox_id.to_string()).collect();
+                anyhow::bail!(
+                    "group UUID {cid} exists in multiple mailboxes ({}) — pass --mailbox <id>",
+                    mbs.join(", ")
+                )
+            }
+        };
+    }
     let matches: Vec<_> = conversations
         .into_iter()
         .filter(|c| {
             c.kind == oc_proto::ConversationKind::Group
                 && c.active
                 && c.title.eq_ignore_ascii_case(selector)
+                && selected_mailbox
+                    .map(|m| &c.mailbox_id == m)
+                    .unwrap_or(true)
         })
         .collect();
     match matches.len() {
         0 => anyhow::bail!("no active group matching '{selector}'"),
-        1 => Ok(matches[0].conversation_id),
-        n => anyhow::bail!(
-            "multiple ({n}) active groups match '{selector}' — pass the group UUID from `ochat group list`"
-        ),
+        1 => Ok((matches[0].mailbox_id.clone(), matches[0].conversation_id)),
+        n => {
+            let mbs: Vec<String> = matches.iter().map(|c| c.mailbox_id.to_string()).collect();
+            anyhow::bail!(
+                "multiple ({n}) active groups match '{selector}' (mailboxes: {}) — pass `--mailbox <id>` or the group UUID from `ochat group list`",
+                mbs.join(", ")
+            )
+        }
     }
+}
+
+async fn notify_running_daemon_reload(should_notify: bool, socket_path: &Path) -> bool {
+    if !should_notify {
+        return false;
+    }
+    let fut = async {
+        let mut ipc = IpcClient::connect(socket_path).await.ok()?;
+        ipc.request(IpcCommand::ReloadMailboxes).await.ok()?;
+        Some(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), fut)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let should_notify_daemon = cli.state.is_none() || cli.socket.is_some();
     let client_state = cli.state.unwrap_or_else(default_client_state_dir);
     let server_state = cli.server_state.unwrap_or_else(default_server_state_dir);
     let socket_path = cli.socket.unwrap_or_else(default_socket_path);
@@ -561,7 +606,7 @@ async fn main() -> anyhow::Result<()> {
                     let bearer_token = srv_store.enroll_device_direct(&bundle)?;
                     device_secrets.uploaded_up_to_opk_id = uploaded_watermark;
 
-                    let mailbox_id = MailboxId::primary();
+                    let mailbox_id = active_mailbox.clone();
                     let secret_bundle = AccountSecretBundle {
                         mailbox_id: mailbox_id.clone(),
                         mailbox_url: advertise_url.trim_end_matches('/').to_owned(),
@@ -589,8 +634,13 @@ async fn main() -> anyhow::Result<()> {
                         &profile,
                         device_secrets.roster_entry(),
                     )?;
+                    let _ = notify_running_daemon_reload(should_notify_daemon, &socket_path).await;
 
-                    println!("Mailbox host initialized at {}", server_state.display());
+                    println!(
+                        "Mailbox host '{}' initialized at {}",
+                        mailbox_id,
+                        server_state.display()
+                    );
                     println!("Server TLS pin: sha256:{}", server_cert.fingerprint);
                     println!(
                         "Your device {} ({}) Safety Fingerprint:\n  {}",
@@ -655,9 +705,7 @@ async fn main() -> anyhow::Result<()> {
                         profile, active_mailbox, entry.device_id, uri.url
                     );
                     println!("Safety Fingerprint:\n  {}", format_safety_blocks(&fp));
-                    if let Ok(mut ipc) = IpcClient::connect(&socket_path).await {
-                        let _ = ipc.request(IpcCommand::ReloadMailboxes).await;
-                    }
+                    let _ = notify_running_daemon_reload(should_notify_daemon, &socket_path).await;
 
                     if !no_systemd {
                         let d_unit = render_daemon_unit(
@@ -690,10 +738,11 @@ async fn main() -> anyhow::Result<()> {
                 "Paired '{}' (mailbox '{}', device {}) to {}",
                 profile, active_mailbox, entry.device_id, uri.url
             );
-            if let Ok(mut ipc) = IpcClient::connect(&socket_path).await {
-                if ipc.request(IpcCommand::ReloadMailboxes).await.is_ok() {
-                    println!("Notified running ocd to start syncing mailbox '{}'.", active_mailbox);
-                }
+            if notify_running_daemon_reload(should_notify_daemon, &socket_path).await {
+                println!(
+                    "Notified running ocd to start syncing mailbox '{}'.",
+                    active_mailbox
+                );
             }
             if !no_systemd {
                 let d_unit = render_daemon_unit(
@@ -743,35 +792,25 @@ async fn main() -> anyhow::Result<()> {
             else {
                 anyhow::bail!("unexpected daemon response");
             };
-            let conv = conversations
-                .iter()
-                .find(|c| {
-                    c.active
-                        && c.title.eq_ignore_ascii_case(&target)
-                        && selected_mailbox
-                            .as_ref()
-                            .map(|m| &c.mailbox_id == m)
-                            .unwrap_or(true)
-                })
-                .or_else(|| {
-                    conversations.iter().find(|c| {
-                        c.title.eq_ignore_ascii_case(&target)
-                            && selected_mailbox
-                                .as_ref()
-                                .map(|m| &c.mailbox_id == m)
-                                .unwrap_or(true)
-                    })
-                })
-                .ok_or_else(|| anyhow::anyhow!("no conversation matching '{target}'"))?;
+            let conv = resolve_unique_conversation(
+                &conversations,
+                &target,
+                selected_mailbox.as_ref(),
+                false,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
             if let IpcResponseData::Queued { id } = ipc
-                .request(IpcCommand::SendText {
-                    conversation_id: conv.conversation_id,
-                    text: message,
-                    reply_to: None,
-                })
+                .request_for_mailbox(
+                    Some(conv.mailbox_id.clone()),
+                    IpcCommand::SendText {
+                        conversation_id: conv.conversation_id,
+                        text: message,
+                        reply_to: None,
+                    },
+                )
                 .await?
             {
-                println!("Queued {id}");
+                println!("Queued {id} (mailbox '{}')", conv.mailbox_id);
             }
         }
         Command::SendFile {
@@ -785,30 +824,29 @@ async fn main() -> anyhow::Result<()> {
             else {
                 anyhow::bail!("unexpected daemon response");
             };
-            let conv = conversations
-                .iter()
-                .find(|c| {
-                    c.active
-                        && c.title.eq_ignore_ascii_case(&target)
-                        && selected_mailbox
-                            .as_ref()
-                            .map(|m| &c.mailbox_id == m)
-                            .unwrap_or(true)
-                })
-                .ok_or_else(|| anyhow::anyhow!("no active conversation matching '{target}'"))?;
+            let conv = resolve_unique_conversation(
+                &conversations,
+                &target,
+                selected_mailbox.as_ref(),
+                true,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
             let abs = std::fs::canonicalize(&path)?;
             if let IpcResponseData::Queued { id } = ipc
-                .request(IpcCommand::SendMedia {
-                    conversation_id: conv.conversation_id,
-                    kind: oc_proto::MessageKind::File,
-                    path: abs.display().to_string(),
-                    duration_ms: None,
-                    caption,
-                    reply_to: None,
-                })
+                .request_for_mailbox(
+                    Some(conv.mailbox_id.clone()),
+                    IpcCommand::SendMedia {
+                        conversation_id: conv.conversation_id,
+                        kind: oc_proto::MessageKind::File,
+                        path: abs.display().to_string(),
+                        duration_ms: None,
+                        caption,
+                        reply_to: None,
+                    },
+                )
                 .await?
             {
-                println!("Sent encrypted file (message {id})");
+                println!("Sent encrypted file (message {id}, mailbox '{}')", conv.mailbox_id);
             }
         }
         Command::SendVoice {
@@ -823,30 +861,32 @@ async fn main() -> anyhow::Result<()> {
             else {
                 anyhow::bail!("unexpected daemon response");
             };
-            let conv = conversations
-                .iter()
-                .find(|c| {
-                    c.active
-                        && c.title.eq_ignore_ascii_case(&target)
-                        && selected_mailbox
-                            .as_ref()
-                            .map(|m| &c.mailbox_id == m)
-                            .unwrap_or(true)
-                })
-                .ok_or_else(|| anyhow::anyhow!("no active conversation matching '{target}'"))?;
+            let conv = resolve_unique_conversation(
+                &conversations,
+                &target,
+                selected_mailbox.as_ref(),
+                true,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
             let abs = std::fs::canonicalize(&path)?;
             if let IpcResponseData::Queued { id } = ipc
-                .request(IpcCommand::SendMedia {
-                    conversation_id: conv.conversation_id,
-                    kind: oc_proto::MessageKind::Voice,
-                    path: abs.display().to_string(),
-                    duration_ms,
-                    caption,
-                    reply_to: None,
-                })
+                .request_for_mailbox(
+                    Some(conv.mailbox_id.clone()),
+                    IpcCommand::SendMedia {
+                        conversation_id: conv.conversation_id,
+                        kind: oc_proto::MessageKind::Voice,
+                        path: abs.display().to_string(),
+                        duration_ms,
+                        caption,
+                        reply_to: None,
+                    },
+                )
                 .await?
             {
-                println!("Sent encrypted voice note (message {id})");
+                println!(
+                    "Sent encrypted voice note (message {id}, mailbox '{}')",
+                    conv.mailbox_id
+                );
             }
         }
         Command::Download {
@@ -862,10 +902,13 @@ async fn main() -> anyhow::Result<()> {
                 size_bytes,
                 ..
             } = ipc
-                .request(IpcCommand::DownloadMedia {
-                    message_id: mid,
-                    output_dir: out_dir.map(|p| p.display().to_string()),
-                })
+                .request_for_mailbox(
+                    selected_mailbox.clone(),
+                    IpcCommand::DownloadMedia {
+                        message_id: mid,
+                        output_dir: out_dir.map(|p| p.display().to_string()),
+                    },
+                )
                 .await?
             {
                 println!(
@@ -1193,28 +1236,20 @@ async fn main() -> anyhow::Result<()> {
             );
             if let Some(addr_str) = email {
                 let to = EmailAddress::parse(&addr_str)?;
-                let parsed = oc_cli::invite_compose::ParsedInviteEmail {
-                    from: EmailAddress::parse("noreply@localhost")?,
-                    to,
-                    subject: format!("OC chat invite from {own_profile}"),
-                    body: body.clone(),
-                    token: token.clone(),
-                };
-                match handoff_invite(&parsed, print) {
+                let subject = format!("OC chat invite from {own_profile}");
+                match handoff_mailto_draft(&to, &subject, &body, print) {
                     ComposeOutcome::OpenedOverlook => {
                         println!(
-                            "Opened invite draft in Overlook (To: {}). Review before sending.",
-                            parsed.to
+                            "Opened invite draft in Overlook (To: {to}). Review before sending."
                         );
                     }
                     ComposeOutcome::OpenedXdgMailto => {
                         println!(
-                            "Opened invite draft in your default mail app (To: {}). Review before sending.",
-                            parsed.to
+                            "Opened invite draft in your default mail app (To: {to}). Review before sending."
                         );
                     }
                     ComposeOutcome::PrintedOnly => {
-                        println!("To:      {}\nSubject: {}\n\n{}", parsed.to, parsed.subject, parsed.body);
+                        println!("To:      {to}\nSubject: {subject}\n\n{body}");
                     }
                 }
             } else {
@@ -1333,23 +1368,31 @@ async fn main() -> anyhow::Result<()> {
             }
             GroupAction::Add { group, member } => {
                 let mut ipc = IpcClient::connect(&socket_path).await?;
-                let group_id = resolve_active_group_id(&mut ipc, &group).await?;
+                let (mb, group_id) =
+                    resolve_active_group_id(&mut ipc, &group, selected_mailbox.as_ref()).await?;
                 let member = ProfileName::parse(member)?;
-                ipc.request(IpcCommand::AddGroupMember {
-                    group_id,
-                    member: member.clone(),
-                })
+                ipc.request_for_mailbox(
+                    Some(mb),
+                    IpcCommand::AddGroupMember {
+                        group_id,
+                        member: member.clone(),
+                    },
+                )
                 .await?;
                 println!("Added '{member}' to group {group_id} (new signed group_epoch published).");
             }
             GroupAction::Remove { group, member } => {
                 let mut ipc = IpcClient::connect(&socket_path).await?;
-                let group_id = resolve_active_group_id(&mut ipc, &group).await?;
+                let (mb, group_id) =
+                    resolve_active_group_id(&mut ipc, &group, selected_mailbox.as_ref()).await?;
                 let member = ProfileName::parse(member)?;
-                ipc.request(IpcCommand::RemoveGroupMember {
-                    group_id,
-                    member: member.clone(),
-                })
+                ipc.request_for_mailbox(
+                    Some(mb),
+                    IpcCommand::RemoveGroupMember {
+                        group_id,
+                        member: member.clone(),
+                    },
+                )
                 .await?;
                 println!(
                     "Removed '{member}' from group {group_id} (group_epoch and EpochId rotated)."

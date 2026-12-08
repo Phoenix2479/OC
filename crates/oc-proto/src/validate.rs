@@ -155,3 +155,56 @@ pub fn sanitize_media_filename(raw: &str) -> String {
         out
     }
 }
+
+/// Strictly validates that `bytes` begin with a well-formed RFC 7845 Ogg Opus stream
+/// (`OggS` v0 BOS page containing an `OpusHead` identification header with major version 0
+/// and >= 1 audio channel). Blocks disguised non-Opus payloads under voice-only permits.
+pub fn validate_ogg_opus_bytes(bytes: &[u8]) -> Result<(), ProtoError> {
+    if bytes.len() < 47 {
+        return Err(ProtoError::InvalidEnvelope(
+            "voice attachment is too short to be a valid Ogg Opus stream".into(),
+        ));
+    }
+    if &bytes[0..4] != b"OggS" || bytes[4] != 0 || (bytes[5] & 0x02) == 0 {
+        return Err(ProtoError::InvalidEnvelope(
+            "voice attachment is not a valid Ogg Opus container (missing OggS BOS header)".into(),
+        ));
+    }
+    let num_segments = bytes[26] as usize;
+    if num_segments == 0 {
+        return Err(ProtoError::InvalidEnvelope(
+            "voice attachment Ogg page has zero segments".into(),
+        ));
+    }
+    let header_end = 27 + num_segments;
+    if bytes.len() < header_end + 19 {
+        return Err(ProtoError::InvalidEnvelope(
+            "voice attachment is truncated before OpusHead identification header".into(),
+        ));
+    }
+    let mut first_packet_len = 0usize;
+    for &lace in &bytes[27..header_end] {
+        first_packet_len += lace as usize;
+        if lace < 255 {
+            break;
+        }
+    }
+    if first_packet_len < 19 || bytes.len() < header_end + first_packet_len {
+        return Err(ProtoError::InvalidEnvelope(
+            "voice attachment Ogg OpusHead packet length is invalid".into(),
+        ));
+    }
+    let opus_head = &bytes[header_end..header_end + 19];
+    if &opus_head[0..8] != b"OpusHead" {
+        return Err(ProtoError::InvalidEnvelope(
+            "voice attachment does not contain an OpusHead audio header".into(),
+        ));
+    }
+    // RFC 7845 §5.1: upper 4 bits of version MUST be 0 (major version 0; standard version is 1).
+    if (opus_head[8] & 0xF0) != 0 || opus_head[9] == 0 {
+        return Err(ProtoError::InvalidEnvelope(
+            "voice attachment has invalid OpusHead version or channel count".into(),
+        ));
+    }
+    Ok(())
+}

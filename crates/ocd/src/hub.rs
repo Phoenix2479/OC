@@ -104,16 +104,31 @@ impl DaemonHub {
             .ok_or_else(|| anyhow::anyhow!("no mailboxes configured"))
     }
 
-    /// Resolves whichever mailbox owns `conversation_id`.
+    /// Resolves whichever mailbox owns `conversation_id`, strictly respecting `mailbox_id` when
+    /// provided and refusing ambiguous `conversation_id`s shared across multiple mailboxes.
     pub async fn engine_for_conversation(
         &self,
+        mailbox_id: Option<&MailboxId>,
         conversation_id: ConversationId,
     ) -> anyhow::Result<Arc<DaemonEngine>> {
-        let conv = self
-            .store
-            .get_conversation(conversation_id)?
-            .ok_or_else(|| anyhow::anyhow!("unknown conversation {conversation_id}"))?;
-        self.engine_for(Some(&conv.mailbox_id)).await
+        if let Some(mb) = mailbox_id {
+            if self.store.get_conversation_in(mb, conversation_id)?.is_none() {
+                anyhow::bail!("unknown conversation {conversation_id} in mailbox '{mb}'");
+            }
+            return self.engine_for(Some(mb)).await;
+        }
+        let matches = self.store.find_conversations_by_id(conversation_id)?;
+        match matches.len() {
+            0 => anyhow::bail!("unknown conversation {conversation_id}"),
+            1 => self.engine_for(Some(&matches[0].mailbox_id)).await,
+            _ => {
+                let ids: Vec<String> = matches.iter().map(|c| c.mailbox_id.to_string()).collect();
+                anyhow::bail!(
+                    "ambiguous conversation {conversation_id} exists in multiple mailboxes ({}) — specify mailbox_id",
+                    ids.join(", ")
+                )
+            }
+        }
     }
 
     /// Returns status snapshots for every connected mailbox (`primary` first).

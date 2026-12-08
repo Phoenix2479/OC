@@ -858,10 +858,14 @@ async fn put_blob(
         .map_err(|_| ServerError::BadRequest("invalid X-OC-Permit UUID".into()))?;
 
     let store = Arc::clone(&state.store);
-    let res =
-        tokio::task::spawn_blocking(move || store.put_media_blob(&auth, blob_id, permit_id, &body))
-            .await
-            .map_err(|e| ServerError::Storage(e.to_string()))??;
+    let hub_check = Arc::clone(&state.hub);
+    let res = tokio::task::spawn_blocking(move || {
+        store.put_media_blob_with_presence(&auth, blob_id, permit_id, &body, move |devs| {
+            hub_check.is_any_device_online(devs)
+        })
+    })
+    .await
+    .map_err(|e| ServerError::Storage(e.to_string()))??;
     Ok(Json(res))
 }
 

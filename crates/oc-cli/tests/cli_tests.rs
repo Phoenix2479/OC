@@ -1,8 +1,11 @@
 use std::path::Path;
 
-use oc_cli::invite_compose::{ComposeOutcome, handoff_invite, mailto_uri, parse_invite_eml};
+use oc_cli::invite_compose::{
+    ComposeOutcome, handoff_invite, handoff_mailto_draft, mailto_uri, mailto_uri_parts,
+    parse_invite_eml,
+};
 use oc_cli::systemd::{render_daemon_unit, render_server_unit};
-use oc_cli::tui::{ComposerAction, FocusPane, TuiState};
+use oc_cli::tui::{ComposerAction, FocusPane, TuiState, resolve_unique_conversation};
 use oc_proto::*;
 
 #[test]
@@ -95,6 +98,7 @@ fn tui_type_to_filter_picker_slash_commands_and_live_events() {
     // Live events update messages, statuses, and DeviceAlert banner!
     let mid = MessageId::new_v4();
     state.apply_event(IpcEvent::MessageReceived {
+        mailbox_id: None,
         conversation_id: bob_cid,
         message: MessageView {
             seq: 1,
@@ -113,6 +117,7 @@ fn tui_type_to_filter_picker_slash_commands_and_live_events() {
     assert_eq!(state.messages[0].status, DeliveryStatus::Queued);
 
     state.apply_event(IpcEvent::MessageStatus {
+        mailbox_id: None,
         conversation_id: bob_cid,
         id: mid,
         status: DeliveryStatus::Delivered,
@@ -306,6 +311,7 @@ fn pre_1f_tui_empty_composer_verify_group_guard_and_active_dm_preference() {
 
     // Incoming message while viewing active_dm in Composer returns Some(active_dm) for MarkRead!
     let mark = state.apply_event(IpcEvent::MessageReceived {
+        mailbox_id: None,
         conversation_id: active_dm,
         message: MessageView {
             seq: 2,
@@ -392,4 +398,269 @@ fn pre_1f_tui_empty_composer_verify_group_guard_and_active_dm_preference() {
             output_dir: None,
         })
     );
+}
+
+#[test]
+fn phase_2_review_regressions_ambiguous_recipient_email_draft_and_tui_save() {
+    // 1. P1 #2: Ambiguous recipient across two mailboxes (`primary` and `work`) must be refused
+    //    unless explicitly qualified with `--mailbox <id>`!
+    let primary_mb = MailboxId::primary();
+    let work_mb = MailboxId::parse("work").unwrap();
+    let bob_primary_cid = ConversationId::new_v4();
+    let bob_work_cid = ConversationId::new_v4();
+
+    let convs = vec![
+        ConversationView {
+            mailbox_id: primary_mb.clone(),
+            conversation_id: bob_primary_cid,
+            kind: ConversationKind::Dm,
+            title: "bob".into(),
+            members: vec![Address::parse("alice").unwrap(), Address::parse("bob").unwrap()],
+            email: None,
+            active: true,
+            verified: true,
+            unread_count: 0,
+            last_message_preview: Some("home msg".into()),
+            last_event_at_ms: Some(1_000),
+        },
+        ConversationView {
+            mailbox_id: work_mb.clone(),
+            conversation_id: bob_work_cid,
+            kind: ConversationKind::Dm,
+            title: "bob".into(),
+            members: vec![Address::parse("alice").unwrap(), Address::parse("bob").unwrap()],
+            email: None,
+            active: true,
+            verified: true,
+            unread_count: 0,
+            last_message_preview: Some("work msg (more recent!)".into()),
+            last_event_at_ms: Some(9_999),
+        },
+    ];
+
+    let ambig_err = resolve_unique_conversation(&convs, "bob", None, true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        ambig_err.to_ascii_lowercase().contains("ambiguous")
+            && ambig_err.contains("primary")
+            && ambig_err.contains("work"),
+        "expected explicit ambiguity error listing both mailboxes, got: {ambig_err}"
+    );
+    assert_eq!(
+        resolve_unique_conversation(&convs, "bob", Some(&primary_mb), true)
+            .unwrap()
+            .conversation_id,
+        bob_primary_cid
+    );
+    assert_eq!(
+        resolve_unique_conversation(&convs, "bob", Some(&work_mb), true)
+            .unwrap()
+            .conversation_id,
+        bob_work_cid
+    );
+
+    // 2. Sister-test #1: `invite-code --email <addr>` draft handoff works WITHOUT `noreply@localhost`!
+    let to = EmailAddress::parse("sister@example.com").unwrap();
+    let uri = mailto_uri_parts(&to, "OC invite", "/accept abc123");
+    assert!(uri.starts_with("mailto:sister@example.com?subject=OC%20invite"));
+    assert!(!uri.contains("noreply@localhost"));
+    assert_eq!(
+        handoff_mailto_draft(&to, "OC invite", "/accept abc123", true),
+        ComposeOutcome::PrintedOnly
+    );
+
+    // 3. Sister-test #2: TUI `/save` works with no argument (latest media) AND with short 8-hex prefix!
+    let mut state = TuiState::new();
+    state.conversations = convs;
+    state.active_mailbox = Some(primary_mb.clone());
+    state.active_conversation = Some(bob_primary_cid);
+    let media_id_1: MessageId = "1111aaaa-1111-4111-8111-111111111111".parse().unwrap();
+    let media_id_2: MessageId = "2222bbbb-2222-4222-8222-222222222222".parse().unwrap();
+    state.messages = vec![
+        MessageView {
+            seq: 1,
+            id: media_id_1,
+            conversation_id: bob_primary_cid,
+            sender: Address::parse("bob").unwrap(),
+            outgoing: false,
+            kind: MessageKind::File,
+            body: "[Photo: pic1.jpg (1024 B)]".into(),
+            status: DeliveryStatus::Delivered,
+            timestamp_ms: 1_000,
+            reply_to: None,
+        },
+        MessageView {
+            seq: 2,
+            id: media_id_2,
+            conversation_id: bob_primary_cid,
+            sender: Address::parse("bob").unwrap(),
+            outgoing: false,
+            kind: MessageKind::Voice,
+            body: "[Voice: note.ogg (2048 B)]".into(),
+            status: DeliveryStatus::Delivered,
+            timestamp_ms: 2_000,
+            reply_to: None,
+        },
+    ];
+
+    // `/save` with no args picks the latest media message (media_id_2)!
+    assert_eq!(
+        state.parse_composer_action("/save").unwrap(),
+        ComposerAction::Ipc(IpcCommand::DownloadMedia {
+            message_id: media_id_2,
+            output_dir: None,
+        })
+    );
+    // `/save 1111aaaa` resolves the short prefix shown in the TUI!
+    assert_eq!(
+        state.parse_composer_action("/save 1111aaaa").unwrap(),
+        ComposerAction::Ipc(IpcCommand::DownloadMedia {
+            message_id: media_id_1,
+            output_dir: None,
+        })
+    );
+    // `/save 1111aaaa /tmp` preserves optional output directory!
+    assert_eq!(
+        state.parse_composer_action("/save 1111aaaa /tmp").unwrap(),
+        ComposerAction::Ipc(IpcCommand::DownloadMedia {
+            message_id: media_id_1,
+            output_dir: Some("/tmp".into()),
+        })
+    );
+}
+
+#[tokio::test]
+async fn phase_2_review_regression_host_setup_second_mailbox_preserves_primary() {
+    use ocd::{KeyStore, KeyStoreMode, LocalStore};
+
+    let work_dir = std::env::temp_dir().join(format!("oc-cli-host-mb-{}", uuid::Uuid::new_v4()));
+    let client_state = work_dir.join("client");
+    let srv_primary = work_dir.join("srv_primary");
+    let srv_work = work_dir.join("srv_work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let ochat_bin = env!("CARGO_BIN_EXE_ochat");
+    let sock_path = work_dir.join("test.sock");
+
+    // 1. Host setup for `primary`
+    let out1 = std::process::Command::new(ochat_bin)
+        .args([
+            "--state",
+            client_state.to_str().unwrap(),
+            "--server-state",
+            srv_primary.to_str().unwrap(),
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--mailbox",
+            "primary",
+            "--file-keystore",
+            "setup",
+            "--mode",
+            "host",
+            "--profile",
+            "alice",
+            "--bind",
+            "127.0.0.1:8443",
+            "--url",
+            "https://127.0.0.1:8443",
+            "--no-systemd",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "primary host setup failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let ks = KeyStore::new(&client_state, KeyStoreMode::FileOnly);
+    let primary_before = ks.load(&MailboxId::primary()).await.unwrap().unwrap();
+    assert_eq!(primary_before.device_secrets.profile.as_str(), "alice");
+
+    // 2. Host setup for `work` WITHOUT --force must succeed AND preserve `primary` untouched!
+    let out2 = std::process::Command::new(ochat_bin)
+        .args([
+            "--state",
+            client_state.to_str().unwrap(),
+            "--server-state",
+            srv_work.to_str().unwrap(),
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--mailbox",
+            "work",
+            "--file-keystore",
+            "setup",
+            "--mode",
+            "host",
+            "--profile",
+            "alice_work",
+            "--bind",
+            "127.0.0.1:8444",
+            "--url",
+            "https://127.0.0.1:8444",
+            "--no-systemd",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "work host setup failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    let primary_after = ks.load(&MailboxId::primary()).await.unwrap().unwrap();
+    let work_id = MailboxId::parse("work").unwrap();
+    let work_after = ks.load(&work_id).await.unwrap().unwrap();
+
+    assert_eq!(
+        primary_after.device_secrets.device_id, primary_before.device_secrets.device_id,
+        "setting up `work` MUST NEVER overwrite `primary`!"
+    );
+    assert_eq!(primary_after.device_secrets.profile.as_str(), "alice");
+    assert_eq!(work_after.device_secrets.profile.as_str(), "alice_work");
+    assert_ne!(
+        primary_after.device_secrets.device_id,
+        work_after.device_secrets.device_id
+    );
+
+    let store = LocalStore::open(&client_state.join("client.db")).unwrap();
+    let accounts = store.list_accounts().unwrap();
+    assert_eq!(accounts.len(), 2, "both primary and work must exist in client.db");
+    assert!(accounts.iter().any(|a| a.mailbox_id == MailboxId::primary() && a.profile.as_str() == "alice"));
+    assert!(accounts.iter().any(|a| a.mailbox_id == work_id && a.profile.as_str() == "alice_work"));
+
+    // 3. Running `work` host setup a second time WITHOUT --force must be refused!
+    let out3 = std::process::Command::new(ochat_bin)
+        .args([
+            "--state",
+            client_state.to_str().unwrap(),
+            "--server-state",
+            srv_work.to_str().unwrap(),
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--mailbox",
+            "work",
+            "--file-keystore",
+            "setup",
+            "--mode",
+            "host",
+            "--profile",
+            "alice_work2",
+            "--bind",
+            "127.0.0.1:8445",
+            "--url",
+            "https://127.0.0.1:8445",
+            "--no-systemd",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out3.status.success(),
+        "re-running host setup on existing `work` without --force must fail"
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
 }

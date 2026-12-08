@@ -15,6 +15,11 @@ pub use engine::{DaemonConfig, DaemonEngine};
 pub use hub::DaemonHub;
 pub use ipc::{serve_ipc_hub, serve_ipc_socket};
 pub use net::{MailboxClient, SendOutcome};
-pub use secrets::{AccountSecretBundle, KeyStore, KeyStoreMode, PendingEnrollment};
-pub use store::{AccountRow, DeviceAlertRow, LocalConversation, LocalStore, OutboxRow};
+pub use secrets::{
+    AccountSecretBundle, KeyStore, KeyStoreMode, PendingCertRotation, PendingEnrollment,
+};
+pub use store::{
+    AccountRow, DeviceAlertRow, LocalConversation, LocalGrantedPermit, LocalStore,
+    MediaAttachmentRow, OutboxRow,
+};
 pub use tls::{build_client_tls_config, generate_client_tls_cert};

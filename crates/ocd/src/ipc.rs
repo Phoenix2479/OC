@@ -209,25 +209,59 @@ async fn dispatch_command(hub: &Arc<DaemonHub>, req: IpcRequest) -> IpcResponse 
                 conversation_id,
                 before_seq,
                 limit,
-            } => hub
-                .store()
-                .get_messages(conversation_id, before_seq, limit)
-                .map(|messages| IpcResponseData::Messages { messages }),
+            } => {
+                let resolved_mb = match target_mailbox {
+                    Some(mb) => Some(mb),
+                    None => {
+                        let matches = hub.store().find_conversations_by_id(conversation_id)?;
+                        if matches.len() > 1 {
+                            let ids: Vec<String> =
+                                matches.iter().map(|c| c.mailbox_id.to_string()).collect();
+                            anyhow::bail!(
+                                "ambiguous conversation {conversation_id} exists in multiple mailboxes ({}) — specify mailbox_id",
+                                ids.join(", ")
+                            );
+                        }
+                        matches.into_iter().next().map(|c| c.mailbox_id)
+                    }
+                };
+                hub.store()
+                    .get_messages_in(resolved_mb.as_ref(), conversation_id, before_seq, limit)
+                    .map(|messages| IpcResponseData::Messages { messages })
+            }
             IpcCommand::SendText {
                 conversation_id,
                 text,
                 reply_to,
             } => {
-                let engine = hub.engine_for_conversation(conversation_id).await?;
+                let engine = hub
+                    .engine_for_conversation(target_mailbox.as_ref(), conversation_id)
+                    .await?;
                 engine
                     .queue_text_and_notify(conversation_id, text, reply_to)
                     .await
                     .map(|mid| IpcResponseData::Queued { id: mid })
             }
-            IpcCommand::MarkRead { conversation_id } => hub
-                .store()
-                .mark_read(conversation_id)
-                .map(|()| IpcResponseData::Ok),
+            IpcCommand::MarkRead { conversation_id } => {
+                let resolved_mb = match target_mailbox {
+                    Some(mb) => Some(mb),
+                    None => {
+                        let matches = hub.store().find_conversations_by_id(conversation_id)?;
+                        if matches.len() > 1 {
+                            let ids: Vec<String> =
+                                matches.iter().map(|c| c.mailbox_id.to_string()).collect();
+                            anyhow::bail!(
+                                "ambiguous conversation {conversation_id} exists in multiple mailboxes ({}) — specify mailbox_id",
+                                ids.join(", ")
+                            );
+                        }
+                        matches.into_iter().next().map(|c| c.mailbox_id)
+                    }
+                };
+                hub.store()
+                    .mark_read_in(resolved_mb.as_ref(), conversation_id)
+                    .map(|()| IpcResponseData::Ok)
+            }
             IpcCommand::CreateGroup { name, members } => {
                 let engine = hub.engine_for(target_mailbox.as_ref()).await?;
                 engine
@@ -236,14 +270,18 @@ async fn dispatch_command(hub: &Arc<DaemonHub>, req: IpcRequest) -> IpcResponse 
                     .map(|_| IpcResponseData::Ok)
             }
             IpcCommand::AddGroupMember { group_id, member } => {
-                let engine = hub.engine_for_conversation(group_id).await?;
+                let engine = hub
+                    .engine_for_conversation(target_mailbox.as_ref(), group_id)
+                    .await?;
                 engine
                     .add_group_member(group_id, member)
                     .await
                     .map(|()| IpcResponseData::Ok)
             }
             IpcCommand::RemoveGroupMember { group_id, member } => {
-                let engine = hub.engine_for_conversation(group_id).await?;
+                let engine = hub
+                    .engine_for_conversation(target_mailbox.as_ref(), group_id)
+                    .await?;
                 engine
                     .remove_group_member(group_id, member)
                     .await
@@ -385,7 +423,9 @@ async fn dispatch_command(hub: &Arc<DaemonHub>, req: IpcRequest) -> IpcResponse 
                 caption,
                 reply_to,
             } => {
-                let engine = hub.engine_for_conversation(conversation_id).await?;
+                let engine = hub
+                    .engine_for_conversation(target_mailbox.as_ref(), conversation_id)
+                    .await?;
                 engine
                     .send_media(
                         conversation_id,
@@ -402,10 +442,29 @@ async fn dispatch_command(hub: &Arc<DaemonHub>, req: IpcRequest) -> IpcResponse 
                 message_id,
                 output_dir,
             } => {
-                let row = hub
-                    .store()
-                    .get_media_attachment(message_id)?
-                    .ok_or_else(|| anyhow::anyhow!("no media attachment found for {message_id}"))?;
+                let row = if let Some(ref mb) = target_mailbox {
+                    hub.store()
+                        .get_media_attachment_in(mb, message_id)?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "no media attachment found for {message_id} in mailbox '{mb}'"
+                            )
+                        })?
+                } else {
+                    let matches = hub.store().find_media_attachments_by_id(message_id)?;
+                    match matches.len() {
+                        0 => anyhow::bail!("no media attachment found for {message_id}"),
+                        1 => matches.into_iter().next().expect("one match"),
+                        _ => {
+                            let ids: Vec<String> =
+                                matches.iter().map(|r| r.mailbox_id.to_string()).collect();
+                            anyhow::bail!(
+                                "ambiguous media attachment {message_id} exists in multiple mailboxes ({}) — specify mailbox_id",
+                                ids.join(", ")
+                            )
+                        }
+                    }
+                };
                 let engine = hub.engine_for(Some(&row.mailbox_id)).await?;
                 let out_path = output_dir.as_deref().map(Path::new);
                 let (saved, meta) = engine.download_media(message_id, out_path).await?;

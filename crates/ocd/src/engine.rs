@@ -20,6 +20,7 @@ use oc_proto::{
     PeerDeviceStatus, PermitId, PermitsResponse, PlaintextFrame, PrekeyBundle, ProfileName,
     RosterDeviceEntry, RotateCertRequest, SendMessageRequest, ServerStreamEvent, Sha256Hex,
     StatusSnapshot, SuiteId, canonical_rotate_cert_bytes, sanitize_media_filename,
+    validate_ogg_opus_bytes,
 };
 use rustls_pki_types::pem::PemObject as _;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
@@ -28,7 +29,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use crate::net::{MailboxClient, SendOutcome};
 use crate::notify::notify_new_message;
 use crate::secrets::{
-    AccountSecretBundle, KeyStore, KeyStoreMode, PendingEnrollment, write_private_atomic,
+    AccountSecretBundle, KeyStore, KeyStoreMode, PendingCertRotation, PendingEnrollment,
+    write_private_atomic,
 };
 use crate::store::{AccountRow, DeviceAlertRow, LocalStore, now_millis};
 use crate::tls::generate_client_tls_cert;
@@ -191,7 +193,7 @@ impl DaemonEngine {
 
         let (events_tx, _) = broadcast::channel(256);
 
-        Ok(Arc::new(Self {
+        let engine = Arc::new(Self {
             cfg,
             store,
             keystore,
@@ -201,7 +203,9 @@ impl DaemonEngine {
             connection: RwLock::new(ConnectionState::Offline),
             events_tx,
             flush_wake: Arc::new(Notify::new()),
-        }))
+        });
+        let _ = engine.recover_pending_cert_rotation().await;
+        Ok(engine)
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<IpcEvent> {
@@ -271,14 +275,94 @@ impl DaemonEngine {
         })
     }
 
-    /// Zero-downtime rotation of this device's client mTLS certificate AND signed prekeys
-    /// (`SPK_dh` + `SPK_pq`, keeping prior SPKs for in-flight offline handshakes).
+    /// Recovers cleanly if `ocd` crashed between `POST /v1/devices/rotate-cert` and updating
+    /// `KeyStore`, even after the server's 10-minute old-cert grace window has expired!
+    pub async fn recover_pending_cert_rotation(&self) -> anyhow::Result<bool> {
+        let Some(pending) = self
+            .keystore
+            .load_pending_cert_rotation(&self.cfg.mailbox_id)?
+        else {
+            return Ok(false);
+        };
+        let (base_url, server_pin, bearer, signer) = {
+            let guard = self.secrets.lock().await;
+            if pending.device_id != guard.device_secrets.device_id {
+                self.keystore
+                    .clear_pending_cert_rotation(&self.cfg.mailbox_id);
+                return Ok(false);
+            }
+            (
+                guard.mailbox_url.clone(),
+                guard.server_cert_pin.clone(),
+                guard.bearer_token.clone(),
+                DeviceRequestSigner::new(
+                    guard.device_secrets.device_id,
+                    guard.device_secrets.ik_sign_seed,
+                ),
+            )
+        };
+
+        let probe_client = MailboxClient::new(
+            base_url,
+            server_pin,
+            pending.new_tls_cert_pem.clone(),
+            pending.new_tls_key_pem.clone(),
+            bearer,
+            signer,
+        )?;
+        match probe_client.get_contacts().await {
+            Ok(_) => {
+                // Server already committed the new cert before the crash: promote it permanently!
+                let (updated_bundle, prekey_bundle) = {
+                    let mut guard = self.secrets.lock().await;
+                    guard.client_tls_cert_pem = pending.new_tls_cert_pem.clone();
+                    guard.client_tls_key_pem = pending.new_tls_key_pem.clone();
+                    guard.device_secrets.rotate_signed_prekey()?;
+                    let (pb, max_opk) = guard
+                        .device_secrets
+                        .prekey_bundle_new_opks(Some(pending.new_tls_cert_pem.clone()));
+                    guard.device_secrets.uploaded_up_to_opk_id = max_opk;
+                    (guard.clone(), pb)
+                };
+                self.keystore.save(&updated_bundle).await?;
+                self.keystore
+                    .clear_pending_cert_rotation(&self.cfg.mailbox_id);
+                self.client.swap_client_tls_cert(
+                    pending.new_tls_cert_pem,
+                    pending.new_tls_key_pem,
+                )?;
+                let _ = self.client.put_prekey_bundle(&prekey_bundle).await;
+                tracing::info!(
+                    mailbox = %self.cfg.mailbox_id,
+                    new_fp = %pending.new_tls_cert_fp,
+                    "recovered interrupted certificate rotation onto new client TLS cert"
+                );
+                Ok(true)
+            }
+            Err(err) => {
+                // If server explicitly rejected the new cert (403) and old cert still works,
+                // the crash occurred BEFORE server commit -> safely drop pending state.
+                if err.to_string().contains("HTTP 403")
+                    && self.client.get_contacts().await.is_ok()
+                {
+                    self.keystore
+                        .clear_pending_cert_rotation(&self.cfg.mailbox_id);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Crash-safe, zero-downtime rotation of this device's client mTLS certificate AND signed
+    /// prekeys (`SPK_dh` + `SPK_pq`, keeping prior SPKs for in-flight offline handshakes).
     ///
-    /// 1. Signs `canonical_rotate_cert_bytes(device_id, new_fp)` with `IK_sign` and calls
+    /// 1. Generates new cert/key and writes `PendingCertRotation` (`0600`, fsync'd) **BEFORE**
+    ///    touching the network so a mid-rotation crash can never lock out the device.
+    /// 2. Signs `canonical_rotate_cert_bytes(device_id, new_fp)` with `IK_sign` and calls
     ///    `POST /v1/devices/rotate-cert` (server keeps old cert accepted for 10 min grace).
-    /// 2. Hot-swaps the live `MailboxClient` TLS identity in-place (zero daemon restart).
-    /// 3. Rotates `SPK` and uploads the fresh signed `PrekeyBundle` over the NEW mTLS cert,
-    ///    proving live connectivity before persisting the updated secret bundle to `KeyStore`.
+    /// 3. Persists updated `AccountSecretBundle` to `KeyStore`, clears `PendingCertRotation`,
+    ///    hot-swaps `MailboxClient` in-place, and uploads the rotated `PrekeyBundle` over the
+    ///    new mTLS cert.
     pub async fn rotate_device_credentials(
         &self,
     ) -> anyhow::Result<(Sha256Hex, u32, Option<i64>)> {
@@ -294,21 +378,36 @@ impl DaemonEngine {
             (device_id, new_cert_pem, new_key_pem, new_fp, sig)
         };
 
-        let _rot = self
+        // Write-ahead persistence BEFORE contacting oc-server so a crash right after server
+        // commit can always recover the new private key on next startup!
+        self.keystore
+            .save_pending_cert_rotation(&PendingCertRotation {
+                mailbox_id: self.cfg.mailbox_id.clone(),
+                device_id,
+                new_tls_cert_pem: new_cert_pem.clone(),
+                new_tls_key_pem: new_key_pem.clone(),
+                new_tls_cert_fp: new_fp.clone(),
+            })?;
+
+        let rot_res = self
             .client
             .rotate_cert(&RotateCertRequest {
                 new_tls_cert_pem: new_cert_pem.clone(),
                 signature: sig,
             })
-            .await?;
-
-        self.client
-            .swap_client_tls_cert(new_cert_pem.clone(), new_key_pem.clone())?;
+            .await;
+        if let Err(err) = rot_res {
+            if err.to_string().contains("HTTP 400") || err.to_string().contains("HTTP 403") {
+                self.keystore
+                    .clear_pending_cert_rotation(&self.cfg.mailbox_id);
+            }
+            return Err(err);
+        }
 
         let (updated_bundle, prekey_bundle, new_spk_id) = {
             let mut guard = self.secrets.lock().await;
             guard.client_tls_cert_pem = new_cert_pem.clone();
-            guard.client_tls_key_pem = new_key_pem;
+            guard.client_tls_key_pem = new_key_pem.clone();
             guard.device_secrets.rotate_signed_prekey()?;
             let (pb, max_opk) = guard
                 .device_secrets
@@ -319,6 +418,10 @@ impl DaemonEngine {
         };
 
         self.keystore.save(&updated_bundle).await?;
+        self.keystore
+            .clear_pending_cert_rotation(&self.cfg.mailbox_id);
+        self.client
+            .swap_client_tls_cert(new_cert_pem.clone(), new_key_pem)?;
         // Upload fresh SPK bundle over the NEW mTLS client certificate!
         self.client.put_prekey_bundle(&prekey_bundle).await?;
 
@@ -328,7 +431,7 @@ impl DaemonEngine {
             new_tls_cert_fp = %new_fp,
             spk_id = new_spk_id,
             days_remaining = ?days,
-            "completed zero-downtime client TLS cert & signed prekey rotation"
+            "completed crash-safe zero-downtime client TLS cert & signed prekey rotation"
         );
         Ok((new_fp, new_spk_id, days))
     }
@@ -550,6 +653,7 @@ impl DaemonEngine {
             .mark_peer_removed_locally(&self.cfg.mailbox_id, peer)?;
         for (conversation_id, id) in cancelled {
             let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                mailbox_id: Some(self.cfg.mailbox_id.clone()),
                 conversation_id,
                 id,
                 status: DeliveryStatus::Cancelled,
@@ -577,7 +681,8 @@ impl DaemonEngine {
     }
 
     /// Grants a directional media permit allowing `sender` to send encrypted `File` and/or `Voice`
-    /// messages to us (optionally restricted to `online_only` or `max_bytes`).
+    /// messages to us (optionally restricted to `online_only` or `max_bytes`), persisting the
+    /// exact grant locally so recipient consent is enforced independently of `oc-server`.
     pub async fn grant_media_permit(
         &self,
         sender: &ProfileName,
@@ -586,7 +691,8 @@ impl DaemonEngine {
         online_only: bool,
         max_bytes: Option<u64>,
     ) -> anyhow::Result<MediaPermitWire> {
-        self.client
+        let permit = self
+            .client
             .grant_permit(
                 sender,
                 &GrantPermitRequest {
@@ -596,11 +702,17 @@ impl DaemonEngine {
                     max_bytes,
                 },
             )
-            .await
+            .await?;
+        self.store
+            .save_local_granted_permit(&self.cfg.mailbox_id, &permit)?;
+        Ok(permit)
     }
 
-    /// Revokes `sender`'s directional media permit (cancels undelivered media & purges server blobs).
+    /// Revokes `sender`'s directional media permit locally FIRST, then on `oc-server`
+    /// (cancels undelivered media & purges server blobs).
     pub async fn revoke_media_permit(&self, sender: &ProfileName) -> anyhow::Result<()> {
+        self.store
+            .delete_local_granted_permit(&self.cfg.mailbox_id, sender)?;
         self.client.revoke_permit(sender).await
     }
 
@@ -625,7 +737,7 @@ impl DaemonEngine {
         }
         let conv = self
             .store
-            .get_conversation(conversation_id)?
+            .get_conversation_in(&self.cfg.mailbox_id, conversation_id)?
             .ok_or_else(|| anyhow::anyhow!("unknown conversation {conversation_id}"))?;
         if !conv.active || conv.kind != ConversationKind::Dm {
             anyhow::bail!("directional media transfers require an active 1-on-1 conversation");
@@ -654,10 +766,13 @@ impl DaemonEngine {
             anyhow::bail!("'{peer}' has not enabled voice notes on your media permit");
         }
 
-        // 2. Read raw file bytes bit-for-bit (zero image downscaling!) and enforce caps.
+        // 2. Read raw file bytes bit-for-bit (zero image downscaling!) and enforce caps + Opus audio check.
         let raw_bytes = std::fs::read(file_path)?;
         if raw_bytes.is_empty() {
             anyhow::bail!("cannot send an empty media file");
+        }
+        if kind == MessageKind::Voice {
+            validate_ogg_opus_bytes(&raw_bytes)?;
         }
         let expected_ct_len = raw_bytes.len() + 16;
         if expected_ct_len > MAX_MEDIA_BLOB_BYTES {
@@ -758,6 +873,7 @@ impl DaemonEngine {
                 conversation_id,
                 msg_id,
                 permit.permit_id,
+                kind,
                 &meta,
                 file_path.to_str(),
             )?;
@@ -769,6 +885,7 @@ impl DaemonEngine {
             Ok(SendOutcome::Accepted(_)) => {
                 self.store.update_outbox_status(msg_id, DeliveryStatus::Sent)?;
                 let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                    mailbox_id: Some(self.cfg.mailbox_id.clone()),
                     conversation_id,
                     id: msg_id,
                     status: DeliveryStatus::Sent,
@@ -790,6 +907,7 @@ impl DaemonEngine {
                     self.store
                         .update_outbox_status(msg_id, DeliveryStatus::Cancelled)?;
                     let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                        mailbox_id: Some(self.cfg.mailbox_id.clone()),
                         conversation_id,
                         id: msg_id,
                         status: DeliveryStatus::Cancelled,
@@ -802,9 +920,9 @@ impl DaemonEngine {
         }
     }
 
-    /// Explicitly downloads, verifies (SHA-256 + AEAD), decrypts, and saves a received media
-    /// attachment with strict filename sanitization and non-executable `0600` permissions.
-    /// Never auto-opens or executes the saved file.
+    /// Explicitly downloads, verifies (SHA-256 + AEAD + Opus container for Voice), decrypts,
+    /// and saves a received media attachment with strict filename sanitization and non-executable
+    /// `0600` permissions. Never auto-opens or executes the saved file.
     pub async fn download_media(
         &self,
         message_id: MessageId,
@@ -812,7 +930,7 @@ impl DaemonEngine {
     ) -> anyhow::Result<(PathBuf, MediaAttachmentMeta)> {
         let row = self
             .store
-            .get_media_attachment(message_id)?
+            .get_media_attachment_in(&self.cfg.mailbox_id, message_id)?
             .ok_or_else(|| anyhow::anyhow!("no media attachment found for message {message_id}"))?;
 
         let ciphertext = self.client.get_media_blob(row.meta.blob_id).await?;
@@ -823,6 +941,9 @@ impl DaemonEngine {
             &row.meta.blob_sha256,
             &ciphertext,
         )?;
+        if row.kind == MessageKind::Voice {
+            validate_ogg_opus_bytes(&plaintext)?;
+        }
 
         let dir = output_dir
             .map(PathBuf::from)
@@ -833,7 +954,9 @@ impl DaemonEngine {
         // Atomic write with strict 0600 (non-executable!) permissions inside 0700 directory.
         write_private_atomic(&dir, &dest, &plaintext)?;
         if let Some(p) = dest.to_str() {
-            let _ = self.store.set_media_local_path(message_id, p);
+            let _ = self
+                .store
+                .set_media_local_path(&self.cfg.mailbox_id, message_id, p);
         }
         Ok((dest, row.meta))
     }
@@ -965,7 +1088,7 @@ impl DaemonEngine {
     ) -> anyhow::Result<()> {
         let conv = self
             .store
-            .get_conversation(group_id)?
+            .get_conversation_in(&self.cfg.mailbox_id, group_id)?
             .ok_or_else(|| anyhow::anyhow!("unknown group {group_id}"))?;
         if conv.kind != ConversationKind::Group || !conv.active {
             anyhow::bail!("conversation {group_id} is not an active group");
@@ -1009,7 +1132,7 @@ impl DaemonEngine {
     ) -> anyhow::Result<()> {
         let conv = self
             .store
-            .get_conversation(group_id)?
+            .get_conversation_in(&self.cfg.mailbox_id, group_id)?
             .ok_or_else(|| anyhow::anyhow!("unknown group {group_id}"))?;
         if conv.kind != ConversationKind::Group || !conv.active {
             anyhow::bail!("conversation {group_id} is not an active group");
@@ -1065,7 +1188,9 @@ impl DaemonEngine {
 
         for mut conv in server_convs {
             if conv.kind == ConversationKind::Group {
-                let prev_conv = self.store.get_conversation(conv.conversation_id)?;
+                let prev_conv = self
+                    .store
+                    .get_conversation_in(&self.cfg.mailbox_id, conv.conversation_id)?;
                 let prev_group = prev_conv.as_ref().and_then(|c| c.group_roster.clone());
 
                 if let Some(ref candidate) = conv.group_roster {
@@ -1163,7 +1288,7 @@ impl DaemonEngine {
     ) -> anyhow::Result<MessageId> {
         let conv = self
             .store
-            .get_conversation(conversation_id)?
+            .get_conversation_in(&self.cfg.mailbox_id, conversation_id)?
             .ok_or_else(|| anyhow::anyhow!("unknown conversation {conversation_id}"))?;
         if !conv.active {
             anyhow::bail!("conversation is no longer active");
@@ -1263,6 +1388,7 @@ impl DaemonEngine {
                         timestamp_ms,
                     )?;
                     let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                        mailbox_id: Some(self.cfg.mailbox_id.clone()),
                         conversation_id,
                         id: msg_id,
                         status: DeliveryStatus::Queued,
@@ -1293,10 +1419,12 @@ impl DaemonEngine {
             timestamp_ms,
         )?;
         let _ = self.events_tx.send(IpcEvent::MessageReceived {
+            mailbox_id: Some(self.cfg.mailbox_id.clone()),
             conversation_id,
             message: view,
         });
         let _ = self.events_tx.send(IpcEvent::MessageStatus {
+            mailbox_id: Some(self.cfg.mailbox_id.clone()),
             conversation_id,
             id: msg_id,
             status: DeliveryStatus::Queued,
@@ -1356,6 +1484,7 @@ impl DaemonEngine {
                     Ok(SendOutcome::Accepted(_)) => {
                         self.store.update_outbox_status(row.id, DeliveryStatus::Sent)?;
                         let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                            mailbox_id: Some(self.cfg.mailbox_id.clone()),
                             conversation_id: row.conversation_id,
                             id: row.id,
                             status: DeliveryStatus::Sent,
@@ -1366,6 +1495,7 @@ impl DaemonEngine {
                         self.store
                             .update_outbox_status(row.id, DeliveryStatus::Cancelled)?;
                         let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                            mailbox_id: Some(self.cfg.mailbox_id.clone()),
                             conversation_id: row.conversation_id,
                             id: row.id,
                             status: DeliveryStatus::Cancelled,
@@ -1378,7 +1508,10 @@ impl DaemonEngine {
                             revoked = ?stale.revoked,
                             "409 StaleDevices: fetching signed DeviceRosters to verify revocations"
                         );
-                        let Some(conv) = self.store.get_conversation(row.conversation_id)? else {
+                        let Some(conv) = self
+                            .store
+                            .get_conversation_in(&self.cfg.mailbox_id, row.conversation_id)?
+                        else {
                             break;
                         };
                         // 1. Refresh signed DeviceRosters for every member (pop_opk = false).
@@ -1435,6 +1568,7 @@ impl DaemonEngine {
                                 self.store
                                     .update_outbox_status(row.id, DeliveryStatus::Cancelled)?;
                                 let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                                    mailbox_id: Some(self.cfg.mailbox_id.clone()),
                                     conversation_id: row.conversation_id,
                                     id: row.id,
                                     status: DeliveryStatus::Cancelled,
@@ -1469,13 +1603,17 @@ impl DaemonEngine {
         let own_device = self.own_device_id().await;
 
         for draft in drafts {
-            let Some(conv) = self.store.get_conversation(draft.conversation_id)? else {
+            let Some(conv) = self
+                .store
+                .get_conversation_in(&self.cfg.mailbox_id, draft.conversation_id)?
+            else {
                 self.store.cancel_pending_draft(draft.id)?;
                 continue;
             };
             if !conv.active || conv.epoch != draft.epoch {
                 self.store.cancel_pending_draft(draft.id)?;
                 let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                    mailbox_id: Some(self.cfg.mailbox_id.clone()),
                     conversation_id: draft.conversation_id,
                     id: draft.id,
                     status: DeliveryStatus::Cancelled,
@@ -1879,6 +2017,35 @@ impl DaemonEngine {
             let (display_body, parsed_media) = if frame.kind != MessageKind::Text {
                 match (frame.parse_media(), env.permit) {
                     (Ok(Some(meta)), Some(pid)) => {
+                        // Zero-server-trust consent check: for incoming media from a peer, verify
+                        // THIS device actually granted `pid` for this epoch, kind, and size cap!
+                        if !outgoing_self_sync {
+                            let local_grant = self
+                                .store
+                                .get_local_granted_permit(&self.cfg.mailbox_id, &sender_profile)?;
+                            let allowed = match local_grant {
+                                Some(ref g) => {
+                                    g.permit_id == pid
+                                        && g.epoch == env.epoch
+                                        && ((frame.kind == MessageKind::File && g.allow_file)
+                                            || (frame.kind == MessageKind::Voice && g.allow_voice))
+                                        && g.max_bytes
+                                            .map(|cap| meta.size_bytes + 16 <= cap)
+                                            .unwrap_or(true)
+                                }
+                                None => false,
+                            };
+                            if !allowed {
+                                drop(_guard);
+                                self.quarantine_and_reject(
+                                    env.sender_device,
+                                    env.message_id,
+                                    "media rejected: does not match a locally granted directional permit",
+                                )
+                                .await;
+                                return Ok(());
+                            }
+                        }
                         let summary = format_media_display(frame.kind, &meta);
                         (summary, Some((pid, meta)))
                     }
@@ -1918,6 +2085,7 @@ impl DaemonEngine {
                     env.conversation_id,
                     env.message_id,
                     pid,
+                    frame.kind,
                     &meta,
                     None,
                 );
@@ -1944,6 +2112,7 @@ impl DaemonEngine {
         if let Some(view) = maybe_view {
             let is_incoming = !view.outgoing;
             let _ = self.events_tx.send(IpcEvent::MessageReceived {
+                mailbox_id: Some(self.cfg.mailbox_id.clone()),
                 conversation_id: env.conversation_id,
                 message: view,
             });
@@ -1975,6 +2144,7 @@ impl DaemonEngine {
     /// Runs a complete HTTP catch-up cycle, isolating each phase so one failing operation
     /// never blocks inbox catch-up or receipt polling.
     pub async fn sync_once(&self) -> anyhow::Result<()> {
+        let _ = self.recover_pending_cert_rotation().await;
         if let Err(err) = self.sync_conversations().await {
             tracing::warn!(error = %err, "sync_conversations failed");
         }
@@ -1984,7 +2154,10 @@ impl DaemonEngine {
         let own_profile = self.own_profile().await;
         let _ = self.sync_profile_devices(&own_profile, false).await;
         if let Ok(views) = self.store.list_conversation_views() {
-            for v in views.into_iter().filter(|c| c.active) {
+            for v in views
+                .into_iter()
+                .filter(|c| c.active && c.mailbox_id == self.cfg.mailbox_id)
+            {
                 for m in v.members {
                     let p = m.local_part();
                     if p != &own_profile {
@@ -2025,6 +2198,7 @@ impl DaemonEngine {
                             self.store.update_outbox_status(item.id, item.status)?
                     {
                         let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                            mailbox_id: Some(self.cfg.mailbox_id.clone()),
                             conversation_id: conv_id,
                             id: item.id,
                             status: item.status,
@@ -2045,6 +2219,7 @@ impl DaemonEngine {
 
         loop {
             self.set_connection(ConnectionState::Reconnecting, None).await;
+            let _ = self.recover_pending_cert_rotation().await;
             let connect_res = tokio::select! {
                 _ = &mut shutdown_rx => return,
                 res = self.client.connect_stream() => res,
@@ -2125,6 +2300,7 @@ impl DaemonEngine {
             ServerStreamEvent::Receipt { id, status } => {
                 if let Ok(Some(conv_id)) = self.store.update_outbox_status(id, status) {
                     let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                        mailbox_id: Some(self.cfg.mailbox_id.clone()),
                         conversation_id: conv_id,
                         id,
                         status,
