@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
-use oc_proto::{IpcCommand, IpcEvent, IpcRequest, IpcResponse, IpcResponseData};
+use oc_proto::{IpcCommand, IpcEvent, IpcRequest, IpcResponse, IpcResponseData, MailboxId};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
@@ -31,8 +31,16 @@ impl IpcClient {
     }
 
     pub async fn request(&mut self, command: IpcCommand) -> anyhow::Result<IpcResponseData> {
+        self.request_for_mailbox(None, command).await
+    }
+
+    pub async fn request_for_mailbox(
+        &mut self,
+        mailbox_id: Option<MailboxId>,
+        command: IpcCommand,
+    ) -> anyhow::Result<IpcResponseData> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req = IpcRequest { id, command };
+        let req = IpcRequest::for_mailbox(id, mailbox_id, command);
         let mut line = serde_json::to_string(&req)?;
         line.push('\n');
         self.writer.write_all(line.as_bytes()).await?;
@@ -66,7 +74,11 @@ impl IpcClient {
 /// Multiplexed IPC handle for the interactive `oc` TUI: sends commands AND receives live
 /// `IpcEvent` push updates simultaneously on one Unix socket connection.
 pub struct LiveIpcSession {
-    cmd_tx: mpsc::UnboundedSender<(IpcCommand, tokio::sync::oneshot::Sender<anyhow::Result<IpcResponseData>>)>,
+    cmd_tx: mpsc::UnboundedSender<(
+        Option<MailboxId>,
+        IpcCommand,
+        tokio::sync::oneshot::Sender<anyhow::Result<IpcResponseData>>,
+    )>,
     pub events_rx: mpsc::UnboundedReceiver<IpcEvent>,
     writer_task: tokio::task::JoinHandle<()>,
     reader_task: tokio::task::JoinHandle<()>,
@@ -89,6 +101,7 @@ impl LiveIpcSession {
         })?;
         let (read_half, mut write_half) = stream.into_split();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<(
+            Option<MailboxId>,
             IpcCommand,
             tokio::sync::oneshot::Sender<anyhow::Result<IpcResponseData>>,
         )>();
@@ -106,11 +119,11 @@ impl LiveIpcSession {
         let pending_writer = std::sync::Arc::clone(&pending);
         let writer_task = tokio::spawn(async move {
             let mut next_id = 1u64;
-            while let Some((command, reply_tx)) = cmd_rx.recv().await {
+            while let Some((mailbox_id, command, reply_tx)) = cmd_rx.recv().await {
                 let id = next_id;
                 next_id += 1;
                 pending_writer.lock().await.insert(id, reply_tx);
-                let req = IpcRequest { id, command };
+                let req = IpcRequest::for_mailbox(id, mailbox_id, command);
                 let Ok(mut line) = serde_json::to_string(&req) else {
                     pending_writer.lock().await.remove(&id);
                     continue;
@@ -172,9 +185,17 @@ impl LiveIpcSession {
     }
 
     pub async fn request(&self, command: IpcCommand) -> anyhow::Result<IpcResponseData> {
+        self.request_for_mailbox(None, command).await
+    }
+
+    pub async fn request_for_mailbox(
+        &self,
+        mailbox_id: Option<MailboxId>,
+        command: IpcCommand,
+    ) -> anyhow::Result<IpcResponseData> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.cmd_tx
-            .send((command, tx))
+            .send((mailbox_id, command, tx))
             .map_err(|_| anyhow::anyhow!("IPC writer closed"))?;
         rx.await
             .map_err(|_| anyhow::anyhow!("IPC connection closed before reply"))?

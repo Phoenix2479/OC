@@ -13,8 +13,28 @@ pub const IPC_MAX_LINE_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpcRequest {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<MailboxId>,
     #[serde(flatten)]
     pub command: IpcCommand,
+}
+
+impl IpcRequest {
+    pub fn new(id: u64, command: IpcCommand) -> Self {
+        Self {
+            id,
+            mailbox_id: None,
+            command,
+        }
+    }
+
+    pub fn for_mailbox(id: u64, mailbox_id: Option<MailboxId>, command: IpcCommand) -> Self {
+        Self {
+            id,
+            mailbox_id,
+            command,
+        }
+    }
 }
 
 /// Commands exposed by `ocd` over the local same-user Unix socket.
@@ -22,6 +42,8 @@ pub struct IpcRequest {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
     Status,
+    ListMailboxes,
+    ReloadMailboxes,
     ListConversations,
     GetMessages {
         conversation_id: ConversationId,
@@ -171,6 +193,9 @@ pub struct PeerDeviceStatus {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponseData {
     Status(StatusSnapshot),
+    Mailboxes {
+        mailboxes: Vec<StatusSnapshot>,
+    },
     Conversations {
         conversations: Vec<ConversationView>,
     },
@@ -221,6 +246,8 @@ pub enum IpcEvent {
         fingerprint: Sha256Hex,
     },
     ConnectionChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mailbox_id: Option<MailboxId>,
         state: ConnectionState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,

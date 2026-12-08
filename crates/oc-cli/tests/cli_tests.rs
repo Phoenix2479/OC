@@ -358,4 +358,10 @@ fn pre_1f_tui_empty_composer_verify_group_guard_and_active_dm_preference() {
         state.parse_composer_action("/group info").unwrap(),
         ComposerAction::Notice(ref s) if s.contains("family") && s.contains("2 members")
     ));
+
+    // Phase 2B `/mailbox <id>` switching
+    assert_eq!(
+        state.parse_composer_action("/mailbox work").unwrap(),
+        ComposerAction::SetMailbox(MailboxId::parse("work").unwrap())
+    );
 }

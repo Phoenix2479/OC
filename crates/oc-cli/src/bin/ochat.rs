@@ -41,6 +41,10 @@ struct Cli {
     #[arg(long, env = "OC_SOCKET")]
     socket: Option<PathBuf>,
 
+    /// Target mailbox namespace (default: `primary`; use e.g. `--mailbox work` for multi-mailbox).
+    #[arg(long, env = "OC_MAILBOX")]
+    mailbox: Option<String>,
+
     /// Use private 0600 file keystore instead of OS Secret Service (oo7).
     #[arg(long)]
     file_keystore: bool,
@@ -99,6 +103,8 @@ enum Command {
     },
     /// Show local daemon connection, profile, and unread status.
     Status,
+    /// List all paired mailboxes managed by `ocd` (multi-mailbox view).
+    Mailboxes,
     /// Send a single encrypted text message without opening the TUI.
     Send { target: String, message: String },
     /// Manage contacts, trust pinning, and contact email metadata.
@@ -257,17 +263,22 @@ fn detect_tailscale_ipv4() -> Option<IpAddr> {
     stdout.lines().next()?.trim().parse::<IpAddr>().ok()
 }
 
-fn ensure_not_already_setup(client_state: &Path, force: bool) -> anyhow::Result<()> {
+fn ensure_not_already_setup(
+    client_state: &Path,
+    mailbox_id: &MailboxId,
+    force: bool,
+) -> anyhow::Result<()> {
     if force {
         return Ok(());
     }
     let db_path = client_state.join("client.db");
     if db_path.is_file()
         && let Ok(store) = LocalStore::open(&db_path)
-        && let Ok(Some(acct)) = store.get_account(&MailboxId::primary())
+        && let Ok(Some(acct)) = store.get_account(mailbox_id)
     {
         anyhow::bail!(
-            "OC is already initialized in {} as '{}' (device {}). Pass `--force` to replace it (or `--resume` to finish an interrupted join).",
+            "OC mailbox '{}' is already initialized in {} as '{}' (device {}). Pass `--force` to replace it or `--mailbox <new-id>` to add another mailbox.",
+            mailbox_id,
             client_state.display(),
             acct.profile,
             acct.device_id
@@ -335,6 +346,12 @@ async fn main() -> anyhow::Result<()> {
     let client_state = cli.state.unwrap_or_else(default_client_state_dir);
     let server_state = cli.server_state.unwrap_or_else(default_server_state_dir);
     let socket_path = cli.socket.unwrap_or_else(default_socket_path);
+    let selected_mailbox: Option<MailboxId> = cli
+        .mailbox
+        .as_deref()
+        .map(MailboxId::parse)
+        .transpose()?;
+    let active_mailbox = selected_mailbox.clone().unwrap_or_else(MailboxId::primary);
     let keystore_mode = if cli.file_keystore {
         KeyStoreMode::FileOnly
     } else {
@@ -356,6 +373,7 @@ async fn main() -> anyhow::Result<()> {
             if resume {
                 let mut cfg = DaemonConfig::new(&client_state);
                 cfg.keystore_mode = keystore_mode;
+                cfg.mailbox_id = active_mailbox.clone();
                 let engine = DaemonEngine::resume_enrollment(cfg).await?;
                 let entry = engine.own_roster_entry().await;
                 let status = engine.status_snapshot().await?;
@@ -387,7 +405,7 @@ async fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
 
-            ensure_not_already_setup(&client_state, force)?;
+            ensure_not_already_setup(&client_state, &active_mailbox, force)?;
 
             let interactive = mode.is_none();
             let chosen_mode = match mode {
@@ -569,6 +587,7 @@ async fn main() -> anyhow::Result<()> {
                     let uri = EnrollUri::parse(&uri_str)?;
                     let mut cfg = DaemonConfig::new(&client_state);
                     cfg.keystore_mode = keystore_mode;
+                    cfg.mailbox_id = active_mailbox.clone();
                     let engine = DaemonEngine::enroll_with_uri(cfg, profile.clone(), &uri).await?;
                     let entry = engine.own_roster_entry().await;
                     let fp = oc_crypto::safety_fingerprint(
@@ -577,8 +596,14 @@ async fn main() -> anyhow::Result<()> {
                         &entry.ik_sign_pub,
                         &entry.ik_dh_pub,
                     );
-                    println!("Paired '{}' (device {}) to {}", profile, entry.device_id, uri.url);
+                    println!(
+                        "Paired '{}' (mailbox '{}', device {}) to {}",
+                        profile, active_mailbox, entry.device_id, uri.url
+                    );
                     println!("Safety Fingerprint:\n  {}", format_safety_blocks(&fp));
+                    if let Ok(mut ipc) = IpcClient::connect(&socket_path).await {
+                        let _ = ipc.request(IpcCommand::ReloadMailboxes).await;
+                    }
 
                     if !no_systemd {
                         let d_unit = render_daemon_unit(
@@ -599,14 +624,23 @@ async fn main() -> anyhow::Result<()> {
             force,
             no_systemd,
         } => {
-            ensure_not_already_setup(&client_state, force)?;
+            ensure_not_already_setup(&client_state, &active_mailbox, force)?;
             let profile = ProfileName::parse(profile)?;
             let uri = EnrollUri::parse(&enroll_uri)?;
             let mut cfg = DaemonConfig::new(&client_state);
             cfg.keystore_mode = keystore_mode;
+            cfg.mailbox_id = active_mailbox.clone();
             let engine = DaemonEngine::enroll_with_uri(cfg, profile.clone(), &uri).await?;
             let entry = engine.own_roster_entry().await;
-            println!("Paired '{}' (device {}) to {}", profile, entry.device_id, uri.url);
+            println!(
+                "Paired '{}' (mailbox '{}', device {}) to {}",
+                profile, active_mailbox, entry.device_id, uri.url
+            );
+            if let Ok(mut ipc) = IpcClient::connect(&socket_path).await {
+                if ipc.request(IpcCommand::ReloadMailboxes).await.is_ok() {
+                    println!("Notified running ocd to start syncing mailbox '{}'.", active_mailbox);
+                }
+            }
             if !no_systemd {
                 let d_unit = render_daemon_unit(
                     &sibling_binary("ocd"),
@@ -619,11 +653,27 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Status => {
             let mut ipc = IpcClient::connect(&socket_path).await?;
-            if let IpcResponseData::Status(st) = ipc.request(IpcCommand::Status).await? {
+            if let IpcResponseData::Status(st) = ipc
+                .request_for_mailbox(selected_mailbox.clone(), IpcCommand::Status)
+                .await?
+            {
                 println!(
-                    "Profile: {}  Device: {}\nMailbox: {} ({:?})\nUnread:  {}",
-                    st.profile, st.device_id, st.mailbox_url, st.connection, st.total_unread
+                    "Mailbox: [{}] {} ({:?})\nProfile: {}  Device: {}\nUnread:  {}",
+                    st.mailbox_id, st.mailbox_url, st.connection, st.profile, st.device_id, st.total_unread
                 );
+            }
+        }
+        Command::Mailboxes => {
+            let mut ipc = IpcClient::connect(&socket_path).await?;
+            if let IpcResponseData::Mailboxes { mailboxes } =
+                ipc.request(IpcCommand::ListMailboxes).await?
+            {
+                for m in mailboxes {
+                    println!(
+                        "[{}] {} @ {}  ({:?} | device: {} | unread: {})",
+                        m.mailbox_id, m.profile, m.mailbox_url, m.connection, m.device_id, m.total_unread
+                    );
+                }
             }
         }
         Command::Send { target, message } => {
@@ -635,11 +685,22 @@ async fn main() -> anyhow::Result<()> {
             };
             let conv = conversations
                 .iter()
-                .find(|c| c.active && c.title.eq_ignore_ascii_case(&target))
+                .find(|c| {
+                    c.active
+                        && c.title.eq_ignore_ascii_case(&target)
+                        && selected_mailbox
+                            .as_ref()
+                            .map(|m| &c.mailbox_id == m)
+                            .unwrap_or(true)
+                })
                 .or_else(|| {
-                    conversations
-                        .iter()
-                        .find(|c| c.title.eq_ignore_ascii_case(&target))
+                    conversations.iter().find(|c| {
+                        c.title.eq_ignore_ascii_case(&target)
+                            && selected_mailbox
+                                .as_ref()
+                                .map(|m| &c.mailbox_id == m)
+                                .unwrap_or(true)
+                    })
                 })
                 .ok_or_else(|| anyhow::anyhow!("no conversation matching '{target}'"))?;
             if let IpcResponseData::Queued { id } = ipc
@@ -656,9 +717,14 @@ async fn main() -> anyhow::Result<()> {
         Command::Contact { action } => match action {
             ContactAction::MyCard => {
                 let bundle = KeyStore::new(&client_state, keystore_mode)
-                    .load(&MailboxId::primary())
+                    .load(&active_mailbox)
                     .await?
-                    .ok_or_else(|| anyhow::anyhow!("not set up yet — run `ochat setup` first"))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "mailbox '{}' is not set up yet — run `ochat setup` or `ochat pair` first",
+                            active_mailbox
+                        )
+                    })?;
                 let entry = bundle.device_secrets.roster_entry();
                 println!("{}", serde_json::to_string_pretty(&entry)?);
                 eprintln!(
@@ -677,10 +743,13 @@ async fn main() -> anyhow::Result<()> {
                         fingerprint,
                         ..
                     } = ipc
-                        .request(IpcCommand::PinDevice {
-                            peer: peer.clone(),
-                            entry,
-                        })
+                        .request_for_mailbox(
+                            selected_mailbox.clone(),
+                            IpcCommand::PinDevice {
+                                peer: peer.clone(),
+                                entry,
+                            },
+                        )
                         .await?
                     {
                         println!(
@@ -696,7 +765,7 @@ async fn main() -> anyhow::Result<()> {
                         &entry.ik_sign_pub,
                         &entry.ik_dh_pub,
                     );
-                    local_store.pin_trusted_device(&MailboxId::primary(), &peer, entry)?;
+                    local_store.pin_trusted_device(&active_mailbox, &peer, entry)?;
                     println!(
                         "Pinned trusted device for '{peer}' (offline store; start ocd to sync)\nFingerprint: {}",
                         format_safety_blocks(&fp)
@@ -705,10 +774,13 @@ async fn main() -> anyhow::Result<()> {
             }
             ContactAction::SetEmail { peer, email } => {
                 let mut ipc = IpcClient::connect(&socket_path).await?;
-                ipc.request(IpcCommand::SetContactEmail {
-                    peer: ProfileName::parse(peer)?,
-                    email: EmailAddress::parse(&email)?,
-                })
+                ipc.request_for_mailbox(
+                    selected_mailbox.clone(),
+                    IpcCommand::SetContactEmail {
+                        peer: ProfileName::parse(peer)?,
+                        email: EmailAddress::parse(&email)?,
+                    },
+                )
                 .await?;
                 println!("Saved contact email.");
             }
@@ -725,8 +797,8 @@ async fn main() -> anyhow::Result<()> {
                             .unwrap_or_default();
                         let state = if c.active { "active" } else { "inactive" };
                         println!(
-                            "{}{}  [{state} | unread: {} | verified: {}]",
-                            c.title, email, c.unread_count, c.verified
+                            "[{}] {}{}  [{state} | unread: {} | verified: {}]",
+                            c.mailbox_id, c.title, email, c.unread_count, c.verified
                         );
                     }
                 }
@@ -734,17 +806,23 @@ async fn main() -> anyhow::Result<()> {
         },
         Command::Approve { peer } => {
             let mut ipc = IpcClient::connect(&socket_path).await?;
-            ipc.request(IpcCommand::ApproveContact {
-                peer: ProfileName::parse(peer)?,
-            })
+            ipc.request_for_mailbox(
+                selected_mailbox.clone(),
+                IpcCommand::ApproveContact {
+                    peer: ProfileName::parse(peer)?,
+                },
+            )
             .await?;
             println!("Approved.");
         }
         Command::Remove { peer } => {
             let mut ipc = IpcClient::connect(&socket_path).await?;
-            ipc.request(IpcCommand::RemoveContact {
-                peer: ProfileName::parse(peer)?,
-            })
+            ipc.request_for_mailbox(
+                selected_mailbox.clone(),
+                IpcCommand::RemoveContact {
+                    peer: ProfileName::parse(peer)?,
+                },
+            )
             .await?;
             println!("Removed.");
         }
@@ -767,7 +845,10 @@ async fn main() -> anyhow::Result<()> {
                     (full_id, expected_fp)
                 } else {
                     let IpcResponseData::PeerDevices { devices, .. } = ipc
-                        .request(IpcCommand::ListPeerDevices { peer: peer.clone() })
+                        .request_for_mailbox(
+                            selected_mailbox.clone(),
+                            IpcCommand::ListPeerDevices { peer: peer.clone() },
+                        )
                         .await?
                     else {
                         anyhow::bail!("unexpected daemon response");
@@ -786,11 +867,14 @@ async fn main() -> anyhow::Result<()> {
                     trusted,
                     ..
                 } = ipc
-                    .request(IpcCommand::VerifyDevice {
-                        peer: peer.clone(),
-                        device_id: resolved_id,
-                        expected_fingerprint: resolved_expected,
-                    })
+                    .request_for_mailbox(
+                        selected_mailbox.clone(),
+                        IpcCommand::VerifyDevice {
+                            peer: peer.clone(),
+                            device_id: resolved_id,
+                            expected_fingerprint: resolved_expected,
+                        },
+                    )
                     .await?
                 {
                     println!(
@@ -804,7 +888,10 @@ async fn main() -> anyhow::Result<()> {
                     devices,
                     ..
                 } = ipc
-                    .request(IpcCommand::ListPeerDevices { peer: peer.clone() })
+                    .request_for_mailbox(
+                        selected_mailbox.clone(),
+                        IpcCommand::ListPeerDevices { peer: peer.clone() },
+                    )
                     .await?
                 {
                     println!("Devices for '{peer}' (roster_seq={roster_seq}):");
@@ -827,7 +914,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             } else {
                 let local_store = LocalStore::open(client_state.join("client.db"))?;
-                let rec = local_store.get_trusted_roster(&MailboxId::primary(), &peer)?;
+                let rec = local_store.get_trusted_roster(&active_mailbox, &peer)?;
                 println!("Trusted devices for '{peer}' (roster_seq={}):", rec.roster_seq);
                 for entry in rec.active_devices.values() {
                     let fp = oc_crypto::safety_fingerprint(
@@ -838,7 +925,7 @@ async fn main() -> anyhow::Result<()> {
                     );
                     println!("  {}  {}", entry.device_id, format_safety_blocks(&fp));
                 }
-                let alerts = local_store.list_device_alerts(&MailboxId::primary())?;
+                let alerts = local_store.list_device_alerts(&active_mailbox)?;
                 for alert in alerts.into_iter().filter(|a| a.profile == peer) {
                     println!(
                         "  [UNVERIFIED: {}] {}  {}",
@@ -851,20 +938,27 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Invite { email } => {
             let mut ipc = IpcClient::connect(&socket_path).await?;
-            ipc.request(IpcCommand::InviteEmail {
-                email: EmailAddress::parse(&email)?,
-            })
+            ipc.request_for_mailbox(
+                selected_mailbox.clone(),
+                IpcCommand::InviteEmail {
+                    email: EmailAddress::parse(&email)?,
+                },
+            )
             .await?;
             println!("Invitation requested.");
         }
         Command::InviteCode { email, print } => {
             let mut ipc = IpcClient::connect(&socket_path).await?;
-            let own_profile = match ipc.request(IpcCommand::Status).await? {
+            let own_profile = match ipc
+                .request_for_mailbox(selected_mailbox.clone(), IpcCommand::Status)
+                .await?
+            {
                 IpcResponseData::Status(st) => st.profile.to_string(),
                 _ => "your contact".to_owned(),
             };
-            let IpcResponseData::InviteCode { token, .. } =
-                ipc.request(IpcCommand::IssueInviteCode).await?
+            let IpcResponseData::InviteCode { token, .. } = ipc
+                .request_for_mailbox(selected_mailbox.clone(), IpcCommand::IssueInviteCode)
+                .await?
             else {
                 anyhow::bail!("unexpected daemon response");
             };
@@ -903,7 +997,8 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Accept { token } => {
             let mut ipc = IpcClient::connect(&socket_path).await?;
-            ipc.request(IpcCommand::AcceptInvite { token }).await?;
+            ipc.request_for_mailbox(selected_mailbox.clone(), IpcCommand::AcceptInvite { token })
+                .await?;
             println!("Invitation accepted.");
         }
         Command::ComposeInvite { path, print } => {
@@ -951,9 +1046,12 @@ async fn main() -> anyhow::Result<()> {
                 let entry: RosterDeviceEntry = serde_json::from_str(&raw)?;
                 validate_roster_entry_keys(&entry)?;
                 let mut ipc = IpcClient::connect(&socket_path).await?;
-                ipc.request(IpcCommand::AuthorizeOwnDevice {
-                    entry: entry.clone(),
-                })
+                ipc.request_for_mailbox(
+                    selected_mailbox.clone(),
+                    IpcCommand::AuthorizeOwnDevice {
+                        entry: entry.clone(),
+                    },
+                )
                 .await?;
                 println!(
                     "Authorized own device {} and published updated signed DeviceRoster.",
@@ -963,8 +1061,11 @@ async fn main() -> anyhow::Result<()> {
             DeviceAction::Revoke { device_id } => {
                 let dev: DeviceId = device_id.parse()?;
                 let mut ipc = IpcClient::connect(&socket_path).await?;
-                ipc.request(IpcCommand::RevokeOwnDevice { device_id: dev })
-                    .await?;
+                ipc.request_for_mailbox(
+                    selected_mailbox.clone(),
+                    IpcCommand::RevokeOwnDevice { device_id: dev },
+                )
+                .await?;
                 println!(
                     "Revoked own device {dev} (signed DeviceRoster published and server credentials disabled)."
                 );
@@ -977,10 +1078,13 @@ async fn main() -> anyhow::Result<()> {
                     .into_iter()
                     .map(ProfileName::parse)
                     .collect::<Result<Vec<_>, _>>()?;
-                ipc.request(IpcCommand::CreateGroup {
-                    name,
-                    members: parsed_members,
-                })
+                ipc.request_for_mailbox(
+                    selected_mailbox.clone(),
+                    IpcCommand::CreateGroup {
+                        name,
+                        members: parsed_members,
+                    },
+                )
                 .await?;
                 println!("Group created.");
             }

@@ -362,13 +362,13 @@ fn two_layer_aad_contexts_are_distinct_and_send_validation_works() {
 
 #[test]
 fn ipc_and_server_stream_roundtrip() {
-    let req = IpcRequest {
-        id: 7,
-        command: IpcCommand::SetContactEmail {
+    let req = IpcRequest::new(
+        7,
+        IpcCommand::SetContactEmail {
             peer: ProfileName::parse("bob").unwrap(),
             email: EmailAddress::parse("bob@example.com").unwrap(),
         },
-    };
+    );
     let line = serde_json::to_string(&req).unwrap();
     assert!(line.contains("\"cmd\":\"set_contact_email\""));
     let back: IpcRequest = serde_json::from_str(&line).unwrap();

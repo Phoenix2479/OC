@@ -314,6 +314,43 @@ impl LocalStore {
         .transpose()
     }
 
+    pub fn list_accounts(&self) -> anyhow::Result<Vec<AccountRow>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT mailbox_id, profile, device_id, mailbox_url, server_cert_pin, own_email
+             FROM accounts
+             ORDER BY CASE WHEN mailbox_id = 'primary' THEN 0 ELSE 1 END, mailbox_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (mid, prof, dev, url, pin, email) = row?;
+            let parsed_pin = if pin == "webpki" {
+                None
+            } else {
+                Some(Sha256Hex::parse(&pin)?)
+            };
+            out.push(AccountRow {
+                mailbox_id: MailboxId::parse(mid)?,
+                profile: ProfileName::parse(prof)?,
+                device_id: dev.parse()?,
+                mailbox_url: url,
+                server_cert_pin: parsed_pin,
+                own_email: email.map(|e| EmailAddress::parse(&e)).transpose()?,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn get_trusted_roster(
         &self,
         mailbox_id: &MailboxId,
@@ -885,6 +922,17 @@ impl LocalStore {
         let sum: i64 = conn.query_row(
             "SELECT COALESCE(SUM(unread_count), 0) FROM conversations WHERE active = 1",
             [],
+            |r| r.get(0),
+        )?;
+        Ok(sum.max(0) as u64)
+    }
+
+    pub fn total_unread_for_mailbox(&self, mailbox_id: &MailboxId) -> anyhow::Result<u64> {
+        let conn = self.connect()?;
+        let sum: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(unread_count), 0) FROM conversations
+             WHERE mailbox_id = ?1 AND active = 1",
+            params![mailbox_id.as_str()],
             |r| r.get(0),
         )?;
         Ok(sum.max(0) as u64)

@@ -206,6 +206,10 @@ impl DaemonEngine {
         &self.store
     }
 
+    pub fn store_arc(&self) -> Arc<LocalStore> {
+        Arc::clone(&self.store)
+    }
+
     pub fn mailbox_id(&self) -> &MailboxId {
         &self.cfg.mailbox_id
     }
@@ -231,7 +235,7 @@ impl DaemonEngine {
             device_id: bundle.device_secrets.device_id,
             mailbox_url: bundle.mailbox_url.clone(),
             connection: conn,
-            total_unread: self.store.total_unread()?,
+            total_unread: self.store.total_unread_for_mailbox(&self.cfg.mailbox_id)?,
         })
     }
 
@@ -1744,8 +1748,10 @@ impl DaemonEngine {
 
     async fn set_connection(&self, state: ConnectionState, detail: Option<String>) {
         *self.connection.write().await = state;
-        let _ = self
-            .events_tx
-            .send(IpcEvent::ConnectionChanged { state, detail });
+        let _ = self.events_tx.send(IpcEvent::ConnectionChanged {
+            mailbox_id: Some(self.cfg.mailbox_id.clone()),
+            state,
+            detail,
+        });
     }
 }
