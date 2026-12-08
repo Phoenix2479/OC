@@ -730,3 +730,57 @@ fn oc_v1_pqxdh_hkdf_fixed_test_vector_matches_spec() {
         "14f32fb9e367ce46e8f1c3c1ca6e25191fa9b60d50acc92c5670406e18a313a4"
     );
 }
+
+#[test]
+fn pbkdf2_hmac_sha256_vectors_and_encrypted_backup_blob_roundtrip() {
+    // Standard PBKDF2-HMAC-SHA256 test vectors (password="password", salt="salt", dkLen=32).
+    let mut dk1 = [0u8; 32];
+    pbkdf2_hmac_sha256(b"password", b"salt", 1, &mut dk1).unwrap();
+    let dk1_hex: String = dk1.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        dk1_hex,
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    );
+
+    let mut dk2 = [0u8; 32];
+    pbkdf2_hmac_sha256(b"password", b"salt", 2, &mut dk2).unwrap();
+    let dk2_hex: String = dk2.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        dk2_hex,
+        "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+    );
+
+    let mut dk4096 = [0u8; 32];
+    pbkdf2_hmac_sha256(b"password", b"salt", 4096, &mut dk4096).unwrap();
+    let dk4096_hex: String = dk4096.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        dk4096_hex,
+        "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+    );
+
+    // Reject short passphrases on export.
+    assert!(seal_backup_blob_with_iterations(b"secret", "short", 10_000).is_err());
+
+    // Seal & open roundtrip.
+    let payload = b"{\"schema_version\":1,\"messages\":[\"hello family\"]}";
+    let sealed =
+        seal_backup_blob_with_iterations(payload, "correct-horse-battery-staple", 10_000).unwrap();
+    assert_eq!(&sealed[0..4], BACKUP_MAGIC);
+    assert_eq!(sealed[4], BACKUP_VERSION);
+
+    let opened = open_backup_blob(&sealed, "correct-horse-battery-staple").unwrap();
+    assert_eq!(opened, payload);
+
+    // Wrong passphrase fails authentication cleanly.
+    assert!(open_backup_blob(&sealed, "wrong-passphrase-123").is_err());
+
+    // Any tampered byte in AAD header (iterations, salt, nonce) or ciphertext fails cleanly!
+    for idx in [5usize, 10, 42, BACKUP_HEADER_LEN, sealed.len() - 1] {
+        let mut tampered = sealed.clone();
+        tampered[idx] ^= 0x01;
+        assert!(
+            open_backup_blob(&tampered, "correct-horse-battery-staple").is_err(),
+            "tampered byte at index {idx} must fail Poly1305 verification"
+        );
+    }
+}

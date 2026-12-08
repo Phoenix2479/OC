@@ -4,6 +4,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use oc_cli::backup_cli::{run_backup_export, run_backup_import, run_backup_inspect};
 use oc_cli::invite_compose::{ComposeOutcome, handoff_invite, handoff_mailto_draft, parse_invite_eml};
 use oc_cli::ipc_client::IpcClient;
 use oc_cli::paths::{default_client_state_dir, default_server_state_dir, default_socket_path};
@@ -184,6 +185,26 @@ enum Command {
         #[command(subcommand)]
         action: GroupAction,
     },
+    /// Passphrase-encrypted backup & restore of local chat history (same as `ocbackup`).
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
+    /// Securely erase local chat history (single chat or full device wipe; affects THIS device only).
+    Erase {
+        /// Erase local history & downloaded files for one specific chat (handle, group name, or UUID).
+        #[arg(long)]
+        chat: Option<String>,
+        /// Erase ALL local chat history & downloaded files on this device (scoped to `--mailbox` if passed).
+        #[arg(long)]
+        all: bool,
+        /// Panic wipe: ALSO delete all device private keys (keyring + files) and shred client.db (requires `--all`).
+        #[arg(long)]
+        nuke_identity: bool,
+        /// Skip the interactive `Type ERASE` confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Mailbox host owner commands (runs on the always-on mailbox machine).
     Server {
         #[command(subcommand)]
@@ -192,11 +213,42 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+enum BackupAction {
+    /// Export encrypted chat history, contacts, and conversations to a destination file or directory.
+    Export {
+        destination: PathBuf,
+        /// Also bundle saved attachments from `<state>/downloads/` inside the encrypted archive.
+        #[arg(long)]
+        include_downloads: bool,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
+    /// Decrypt and merge a `.ocbackup` archive into your local OC database (idempotent).
+    Import {
+        archive: PathBuf,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
+    /// Verify and summarize a `.ocbackup` archive without modifying local OC state.
+    Inspect {
+        archive: PathBuf,
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum PermitAction {
     /// Grant a contact directional permission to send you photos/files and/or voice notes.
     Grant {
         sender: String,
-        /// Allow files & original-quality photos (default: true when neither --files-only nor --voice-only is set).
+        /// Allow only voice notes (disable files/photos).
         #[arg(long)]
         voice_only: bool,
         /// Allow only files/photos (disable voice notes).
@@ -1426,6 +1478,153 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         },
+        Command::Backup { action } => match action {
+            BackupAction::Export {
+                destination,
+                include_downloads,
+                passphrase_env,
+                passphrase_stdin,
+            } => run_backup_export(
+                &client_state,
+                &destination,
+                include_downloads,
+                passphrase_env.as_deref(),
+                passphrase_stdin,
+            )?,
+            BackupAction::Import {
+                archive,
+                passphrase_env,
+                passphrase_stdin,
+            } => run_backup_import(
+                &client_state,
+                &archive,
+                passphrase_env.as_deref(),
+                passphrase_stdin,
+            )?,
+            BackupAction::Inspect {
+                archive,
+                passphrase_env,
+                passphrase_stdin,
+            } => run_backup_inspect(&archive, passphrase_env.as_deref(), passphrase_stdin)?,
+        },
+        Command::Erase {
+            chat,
+            all,
+            nuke_identity,
+            yes,
+        } => {
+            if chat.is_none() && !all {
+                anyhow::bail!("specify `--chat <target>` or `--all` (optionally with `--nuke-identity`)");
+            }
+            if chat.is_some() && (all || nuke_identity) {
+                anyhow::bail!("cannot combine `--chat` with `--all` or `--nuke-identity`");
+            }
+            if nuke_identity && !all {
+                anyhow::bail!("`--nuke-identity` requires `--all`");
+            }
+            if !yes {
+                let desc = if nuke_identity {
+                    "PERMANENTLY WIPE ALL local OC chats, downloads, database, AND device keys on THIS machine"
+                } else if all {
+                    "PERMANENTLY ERASE ALL local OC chat history & downloads on THIS machine"
+                } else {
+                    "PERMANENTLY ERASE local messages & downloads for this chat on THIS machine"
+                };
+                println!("WARNING: This will {desc}.");
+                println!("(Other participants' devices are unaffected; deleted local data cannot be recovered without an `ocbackup` archive.)");
+                let confirm = prompt_line("Type ERASE to confirm: ")?;
+                if confirm != "ERASE" {
+                    anyhow::bail!("erase cancelled");
+                }
+            }
+
+            if let Some(target) = chat {
+                if let Ok(mut ipc) = IpcClient::connect(&socket_path).await {
+                    let IpcResponseData::Conversations { conversations } =
+                        ipc.request(IpcCommand::ListConversations).await?
+                    else {
+                        anyhow::bail!("unexpected daemon response");
+                    };
+                    let conv = resolve_unique_conversation(
+                        &conversations,
+                        &target,
+                        selected_mailbox.as_ref(),
+                        false,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    let mb = conv.mailbox_id.clone();
+                    let cid = conv.conversation_id;
+                    let title = conv.title.clone();
+                    let resp = ipc
+                        .request_for_mailbox(
+                            Some(mb.clone()),
+                            IpcCommand::EraseConversation {
+                                conversation_id: cid,
+                            },
+                        )
+                        .await?;
+                    if let IpcResponseData::Erased {
+                        messages_deleted,
+                        files_shredded,
+                    } = resp
+                    {
+                        println!(
+                            "Erased local chat '{title}' (mailbox '{mb}'): {messages_deleted} message(s) wiped, {files_shredded} file(s) shredded."
+                        );
+                    }
+                } else {
+                    let store = LocalStore::open(client_state.join("client.db"))?;
+                    let conversations = store.list_conversation_views()?;
+                    let conv = resolve_unique_conversation(
+                        &conversations,
+                        &target,
+                        selected_mailbox.as_ref(),
+                        false,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    let (messages_deleted, files_shredded) =
+                        store.erase_conversation(&conv.mailbox_id, conv.conversation_id)?;
+                    println!(
+                        "Erased local chat '{}' (mailbox '{}'): {messages_deleted} message(s) wiped, {files_shredded} file(s) shredded.",
+                        conv.title, conv.mailbox_id
+                    );
+                }
+            } else if nuke_identity {
+                if let Ok(mut ipc) = IpcClient::connect(&socket_path).await {
+                    let _ = ipc.request(IpcCommand::EraseAll).await;
+                }
+                let report = ocd::nuke_local_state(&client_state, keystore_mode).await?;
+                println!(
+                    "PANIC WIPE COMPLETE for {}: {} file(s) shredded, {} keyring entry(ies) deleted.",
+                    client_state.display(),
+                    report.files_shredded,
+                    report.keyring_entries_deleted
+                );
+                println!(
+                    "If `ocd` is still running in memory, stop it now (`systemctl --user stop ocd` or `pkill ocd`)."
+                );
+            } else if let Ok(mut ipc) = IpcClient::connect(&socket_path).await {
+                let resp = ipc
+                    .request_for_mailbox(selected_mailbox.clone(), IpcCommand::EraseAll)
+                    .await?;
+                if let IpcResponseData::Erased {
+                    messages_deleted,
+                    files_shredded,
+                } = resp
+                {
+                    println!(
+                        "Erased ALL local chat history (secure_delete + VACUUM): {messages_deleted} message(s) wiped, {files_shredded} file(s) shredded."
+                    );
+                }
+            } else {
+                let store = LocalStore::open(client_state.join("client.db"))?;
+                let (messages_deleted, files_shredded) =
+                    store.erase_all_history(selected_mailbox.as_ref())?;
+                println!(
+                    "Erased ALL local chat history (secure_delete + VACUUM): {messages_deleted} message(s) wiped, {files_shredded} file(s) shredded."
+                );
+            }
+        }
         Command::Server { action } => {
             let store = MailboxStore::open(server_state.join("mailbox.db"))?;
             match action {

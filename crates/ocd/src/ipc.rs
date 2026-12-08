@@ -2,7 +2,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
-use oc_proto::{IPC_MAX_LINE_BYTES, IpcCommand, IpcRequest, IpcResponse, IpcResponseData};
+use oc_proto::{IPC_MAX_LINE_BYTES, IpcCommand, IpcEvent, IpcRequest, IpcResponse, IpcResponseData};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
@@ -486,6 +486,33 @@ async fn dispatch_command(hub: &Arc<DaemonHub>, req: IpcRequest) -> IpcResponse 
                     new_tls_cert_fp,
                     spk_id,
                     cert_days_remaining,
+                })
+            }
+            IpcCommand::EraseConversation { conversation_id } => {
+                let engine = hub
+                    .engine_for_conversation(target_mailbox.as_ref(), conversation_id)
+                    .await?;
+                let mb = engine.mailbox_id().clone();
+                let (messages_deleted, files_shredded) =
+                    hub.store().erase_conversation(&mb, conversation_id)?;
+                hub.emit_event(IpcEvent::ConversationErased {
+                    mailbox_id: Some(mb),
+                    conversation_id,
+                });
+                Ok(IpcResponseData::Erased {
+                    messages_deleted,
+                    files_shredded,
+                })
+            }
+            IpcCommand::EraseAll => {
+                let (messages_deleted, files_shredded) =
+                    hub.store().erase_all_history(target_mailbox.as_ref())?;
+                hub.emit_event(IpcEvent::AllHistoryErased {
+                    mailbox_id: target_mailbox,
+                });
+                Ok(IpcResponseData::Erased {
+                    messages_deleted,
+                    files_shredded,
                 })
             }
             IpcCommand::Subscribe => Ok(IpcResponseData::Ok),

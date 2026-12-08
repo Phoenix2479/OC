@@ -8,6 +8,7 @@
 //! - OC v1 Double Ratchet profile (`X25519` + `ChaCha20-Poly1305`) with transactional decryption.
 //! - Two-layer authenticated envelope (`BodyAAD` + `WrapperAAD` + constant-time `body_hash` binding).
 
+pub mod backup;
 pub mod encoding;
 pub mod envelope;
 pub mod error;
@@ -17,6 +18,11 @@ pub mod ratchet;
 pub mod roster;
 pub mod x509;
 
+pub use backup::{
+    BACKUP_HEADER_LEN, BACKUP_MAGIC, BACKUP_VERSION, DEFAULT_BACKUP_KDF_ITERATIONS,
+    MIN_BACKUP_KDF_ITERATIONS, MIN_BACKUP_PASSPHRASE_LEN, open_backup_blob, pbkdf2_hmac_sha256,
+    seal_backup_blob, seal_backup_blob_with_iterations,
+};
 pub use envelope::{
     EncryptedBody, EncryptedMediaBlob, WrapContext, decrypt_inbox_envelope, decrypt_media_blob,
     decrypt_shared_body, encrypt_media_blob, encrypt_shared_body, sha256_digest_hex,

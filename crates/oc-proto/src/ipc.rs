@@ -143,6 +143,14 @@ pub enum IpcCommand {
     },
     /// Zero-downtime rotation of this device's client mTLS certificate and signed prekey (SPK).
     RotateCert,
+    /// Permanently erases all local messages, drafts, and downloaded media for a single conversation
+    /// on this device (`PRAGMA secure_delete = ON; VACUUM;`), leaving the encrypted session intact.
+    EraseConversation {
+        conversation_id: ConversationId,
+    },
+    /// Permanently erases ALL local chat history, drafts, outbox, and downloaded media on this
+    /// device (optionally scoped to the request's `mailbox_id` when set).
+    EraseAll,
     Subscribe,
 }
 
@@ -273,6 +281,10 @@ pub enum IpcResponseData {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cert_days_remaining: Option<i64>,
     },
+    Erased {
+        messages_deleted: u64,
+        files_shredded: u64,
+    },
 }
 
 /// Live push events emitted by `ocd` to subscribed clients (`oc` TUI & future Qt Quick GUI).
@@ -307,5 +319,14 @@ pub enum IpcEvent {
         state: ConnectionState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+    },
+    ConversationErased {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mailbox_id: Option<MailboxId>,
+        conversation_id: ConversationId,
+    },
+    AllHistoryErased {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mailbox_id: Option<MailboxId>,
     },
 }

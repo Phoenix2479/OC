@@ -2164,3 +2164,213 @@ async fn phase_2_review_regressions_local_consent_opus_collision_and_crash_safe_
     let _ = stop_tx.send(());
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[tokio::test]
+async fn encrypted_backup_restore_idempotency_and_secure_erase_and_panic_wipe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use ocd::{
+        export_encrypted_backup_with_iterations, import_encrypted_backup, inspect_encrypted_backup,
+        nuke_local_state,
+    };
+
+    let srv = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-e2e-backup-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let alice = enroll_daemon(&srv, &work_dir, "alice", "alice").await;
+    let bob = enroll_daemon(&srv, &work_dir, "bob", "bob").await;
+    let p_alice = ProfileName::parse("alice").unwrap();
+    let p_bob = ProfileName::parse("bob").unwrap();
+
+    alice.approve_contact(&p_bob).await.unwrap();
+    bob.approve_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+    bob.sync_once().await.unwrap();
+    alice
+        .pin_trusted_device_sync(&p_bob, bob.own_roster_entry().await)
+        .unwrap();
+    bob.pin_trusted_device_sync(&p_alice, alice.own_roster_entry().await)
+        .unwrap();
+
+    let dm_id = alice
+        .store()
+        .list_conversation_views()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.title == "bob" && c.active)
+        .unwrap()
+        .conversation_id;
+
+    // Save contact email + exchange text + downloaded photo on Bob's side!
+    bob.store()
+        .set_contact_email(
+            bob.mailbox_id(),
+            &p_alice,
+            &EmailAddress::parse("alice@example.com").unwrap(),
+        )
+        .unwrap();
+    bob.grant_media_permit(&p_alice, true, true, false, None)
+        .await
+        .unwrap();
+
+    alice
+        .send_text(dm_id, "Important family memory #1".into(), None)
+        .await
+        .unwrap();
+    let photo_bytes = b"\x89PNG\r\n\x1a\noriginal-photo-bytes-1234567890".to_vec();
+    let photo_src = work_dir.join("family_trip.png");
+    std::fs::write(&photo_src, &photo_bytes).unwrap();
+    let photo_mid = alice
+        .send_media(dm_id, MessageKind::File, &photo_src, None, Some("Trip!".into()), None)
+        .await
+        .unwrap();
+
+    bob.sync_once().await.unwrap();
+    let (saved_photo, _) = bob.download_media(photo_mid, None).await.unwrap();
+    assert!(saved_photo.is_file());
+
+    // 1. Export encrypted backup on Bob's machine (with downloads included).
+    let bob_state = work_dir.join("bob");
+    let backup_file = work_dir.join("bob-chats.ocbackup");
+    let pass = "my-strong-backup-passphrase";
+    let summary = export_encrypted_backup_with_iterations(
+        &bob_state,
+        &backup_file,
+        pass,
+        true,
+        10_000,
+    )
+    .unwrap();
+    assert_eq!(summary.contact_count, 1);
+    assert_eq!(summary.conversation_count, 1);
+    assert_eq!(summary.message_count, 2);
+    assert_eq!(summary.download_count, 1);
+    let archive_mode = std::fs::metadata(&backup_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(archive_mode, 0o600, "backup archive must be 0600");
+
+    // Wrong passphrase is rejected; right passphrase decrypts and contains NO private keys!
+    assert!(inspect_encrypted_backup(&backup_file, "wrong-passphrase").is_err());
+    let inspected = inspect_encrypted_backup(&backup_file, pass).unwrap();
+    assert_eq!(inspected.message_count, 2);
+    let raw_decrypted =
+        oc_crypto::open_backup_blob(&std::fs::read(&backup_file).unwrap(), pass).unwrap();
+    let raw_str = String::from_utf8(raw_decrypted).unwrap();
+    assert!(
+        !raw_str.contains("ik_sign_seed") && !raw_str.contains("bearer_token"),
+        "backup must NEVER contain private keys or bearer tokens"
+    );
+
+    // 2. Live IPC EraseConversation wipes Bob's local chat + shreds downloaded photo, emits event,
+    //    AND leaves the encrypted session intact for future messages!
+    let bob_sock = work_dir.join("bob.sock");
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let bob_hub = DaemonHub::from_single(Arc::clone(&bob));
+    let bob_hub_ipc = Arc::clone(&bob_hub);
+    let sock_srv = bob_sock.clone();
+    tokio::spawn(async move {
+        let _ = serve_ipc_hub(&sock_srv, bob_hub_ipc, stop_rx).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut ev_rx = bob_hub.subscribe_events();
+    let stream = UnixStream::connect(&bob_sock).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    let erase_req = serde_json::to_string(&IpcRequest::for_mailbox(
+        1,
+        Some(MailboxId::primary()),
+        IpcCommand::EraseConversation {
+            conversation_id: dm_id,
+        },
+    ))
+    .unwrap();
+    w.write_all(format!("{erase_req}\n").as_bytes()).await.unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let erase_resp: IpcResponse = serde_json::from_str(&line).unwrap();
+    assert!(erase_resp.ok, "EraseConversation failed: {:?}", erase_resp.error);
+    assert_eq!(
+        erase_resp.data,
+        Some(IpcResponseData::Erased {
+            messages_deleted: 2,
+            files_shredded: 1,
+        })
+    );
+    assert!(!saved_photo.exists(), "downloaded file must be shredded on erase");
+    assert!(bob.store().get_messages(dm_id, None, 20).unwrap().is_empty());
+    let ev = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev,
+        IpcEvent::ConversationErased { conversation_id, .. } if conversation_id == dm_id
+    ));
+
+    // Active encrypted session still works immediately after per-chat erase!
+    alice
+        .send_text(dm_id, "Fresh message after clean slate!".into(), None)
+        .await
+        .unwrap();
+    bob.sync_once().await.unwrap();
+    let after_erase = bob.store().get_messages(dm_id, None, 20).unwrap();
+    assert_eq!(after_erase.len(), 1);
+    assert_eq!(after_erase[0].body, "Fresh message after clean slate!");
+
+    // 3. Live IPC EraseAll wipes ALL remaining local messages!
+    let erase_all_req = serde_json::to_string(&IpcRequest::new(2, IpcCommand::EraseAll)).unwrap();
+    w.write_all(format!("{erase_all_req}\n").as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    let all_resp: IpcResponse = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        all_resp.data,
+        Some(IpcResponseData::Erased {
+            messages_deleted: 1,
+            files_shredded: 0,
+        })
+    );
+    assert!(bob.store().get_messages(dm_id, None, 20).unwrap().is_empty());
+
+    let _ = stop_tx.send(());
+
+    // 4. Simulate full OS reinstall into a brand-new state dir -> import backup idempotently!
+    let fresh_os_state = work_dir.join("bob_fresh_os");
+    let imp1 = import_encrypted_backup(&fresh_os_state, &backup_file, pass).unwrap();
+    assert_eq!(imp1.contacts_imported, 1);
+    assert_eq!(imp1.conversations_imported, 1);
+    assert_eq!(imp1.messages_imported, 2);
+    assert_eq!(imp1.downloads_restored, 1);
+
+    let restored_store = ocd::LocalStore::open(fresh_os_state.join("client.db")).unwrap();
+    let restored_msgs = restored_store.get_messages(dm_id, None, 20).unwrap();
+    assert_eq!(restored_msgs.len(), 2);
+    assert_eq!(restored_msgs[0].body, "Important family memory #1");
+    let restored_dl = fresh_os_state.join("downloads").join("family_trip.png");
+    assert_eq!(std::fs::read(&restored_dl).unwrap(), photo_bytes);
+    assert_eq!(
+        std::fs::metadata(&restored_dl).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Re-importing the same backup is idempotent (0 duplicate messages/contacts/conversations)!
+    let imp2 = import_encrypted_backup(&fresh_os_state, &backup_file, pass).unwrap();
+    assert_eq!(imp2.contacts_imported, 0);
+    assert_eq!(imp2.conversations_imported, 0);
+    assert_eq!(imp2.messages_imported, 0);
+    assert_eq!(restored_store.get_messages(dm_id, None, 20).unwrap().len(), 2);
+
+    // 5. Panic wipe (`nuke_local_state`) shreds DB, secrets, and downloads completely!
+    drop(bob);
+    let nuke = nuke_local_state(&bob_state, KeyStoreMode::FileOnly)
+        .await
+        .unwrap();
+    assert!(nuke.files_shredded >= 2);
+    assert!(!bob_state.join("client.db").exists());
+    assert!(!bob_state.join("secrets.primary.json").exists());
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

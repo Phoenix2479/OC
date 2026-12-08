@@ -45,6 +45,7 @@ package() {
 
   install -Dm755 "${bin_dir}/oc"        "${pkgdir}/usr/bin/oc"
   install -Dm755 "${bin_dir}/ochat"     "${pkgdir}/usr/bin/ochat"
+  install -Dm755 "${bin_dir}/ocbackup"  "${pkgdir}/usr/bin/ocbackup"
   install -Dm755 "${bin_dir}/ocd"       "${pkgdir}/usr/bin/ocd"
   install -Dm755 "${bin_dir}/oc-server" "${pkgdir}/usr/bin/oc-server"
 

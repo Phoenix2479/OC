@@ -1,5 +1,6 @@
 //! Local user background daemon (`ocd`) for `OC`.
 
+pub mod backup;
 pub mod engine;
 pub mod hub;
 pub mod ipc;
@@ -11,6 +12,11 @@ pub mod tls;
 
 pub const DEFAULT_SOCKET_RELPATH: &str = "oc/daemon.sock";
 
+pub use backup::{
+    BackupImportReport, BackupSummary, NukeReport, export_encrypted_backup,
+    export_encrypted_backup_with_iterations, import_encrypted_backup, inspect_encrypted_backup,
+    nuke_local_state, shred_directory_files, shred_file,
+};
 pub use engine::{DaemonConfig, DaemonEngine};
 pub use hub::DaemonHub;
 pub use ipc::{serve_ipc_hub, serve_ipc_socket};
