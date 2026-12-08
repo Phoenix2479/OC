@@ -5,6 +5,7 @@ use crate::id::{
 };
 use crate::roster::RosterDeviceEntry;
 use crate::validate::{ConversationKind, DeliveryStatus, MessageKind};
+use crate::wire::{MediaPermitWire, PermitsResponse};
 
 /// Maximum single NDJSON line accepted over `$XDG_RUNTIME_DIR/oc/daemon.sock` (1 MiB).
 pub const IPC_MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -110,6 +111,35 @@ pub enum IpcCommand {
     },
     RevokeOwnDevice {
         device_id: DeviceId,
+    },
+    GrantMediaPermit {
+        sender: ProfileName,
+        allow_file: bool,
+        allow_voice: bool,
+        #[serde(default)]
+        online_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+    RevokeMediaPermit {
+        sender: ProfileName,
+    },
+    ListMediaPermits,
+    SendMedia {
+        conversation_id: ConversationId,
+        kind: MessageKind,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<MessageId>,
+    },
+    DownloadMedia {
+        message_id: MessageId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_dir: Option<String>,
     },
     Subscribe,
 }
@@ -220,6 +250,15 @@ pub enum IpcResponseData {
     InviteCode {
         token: String,
         expires_at: i64,
+    },
+    Permit(MediaPermitWire),
+    Permits(PermitsResponse),
+    MediaSaved {
+        message_id: MessageId,
+        path: String,
+        filename: String,
+        mime_type: String,
+        size_bytes: u64,
     },
 }
 

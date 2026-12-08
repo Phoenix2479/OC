@@ -364,4 +364,32 @@ fn pre_1f_tui_empty_composer_verify_group_guard_and_active_dm_preference() {
         state.parse_composer_action("/mailbox work").unwrap(),
         ComposerAction::SetMailbox(MailboxId::parse("work").unwrap())
     );
+
+    // Phase 2C `/permit`, `/send-file`, `/send-voice`, `/save`
+    assert_eq!(
+        state.parse_composer_action("/permit grant bob online").unwrap(),
+        ComposerAction::Ipc(IpcCommand::GrantMediaPermit {
+            sender: ProfileName::parse("bob").unwrap(),
+            allow_file: true,
+            allow_voice: true,
+            online_only: true,
+            max_bytes: None,
+        })
+    );
+    assert_eq!(
+        state.parse_composer_action("/permit revoke bob").unwrap(),
+        ComposerAction::Ipc(IpcCommand::RevokeMediaPermit {
+            sender: ProfileName::parse("bob").unwrap(),
+        })
+    );
+    let save_id = MessageId::new_v4();
+    assert_eq!(
+        state
+            .parse_composer_action(&format!("/save {save_id}"))
+            .unwrap(),
+        ComposerAction::Ipc(IpcCommand::DownloadMedia {
+            message_id: save_id,
+            output_dir: None,
+        })
+    );
 }

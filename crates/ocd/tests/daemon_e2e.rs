@@ -458,6 +458,7 @@ async fn rogue_server_device_injection_and_malformed_envelope_quarantine() {
         epoch: dm_epoch,
         kind: MessageKind::Text,
         permit: None,
+        blob_id: None,
         encrypted_body: oc_crypto::encoding::b64std_encode(garbage),
         body_hash: oc_crypto::sha256_digest_hex(garbage),
         wrapped_keys: vec![WrappedKeyEntry {
@@ -1414,5 +1415,172 @@ async fn phase_2b_multi_mailbox_single_daemon_unified_ipc_and_hot_reload() {
     assert_eq!(alice_carol_msgs.last().unwrap().body, "Reply from Carol");
 
     let _ = ipc_stop_tx.send(());
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn phase_2c_directional_media_permits_online_only_revoke_regrant_and_safe_0600_downloads() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let srv = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-e2e-2c-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let alice = enroll_daemon(&srv, &work_dir, "alice", "alice").await;
+    let bob = enroll_daemon(&srv, &work_dir, "bob", "bob").await;
+    let charlie = enroll_daemon(&srv, &work_dir, "charlie", "charlie").await;
+
+    let p_alice = ProfileName::parse("alice").unwrap();
+    let p_bob = ProfileName::parse("bob").unwrap();
+
+    // Establish mutual DM between Alice and Bob and pin keys.
+    alice.approve_contact(&p_bob).await.unwrap();
+    bob.approve_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+    bob.sync_once().await.unwrap();
+    alice
+        .pin_trusted_device_sync(&p_bob, bob.own_roster_entry().await)
+        .unwrap();
+    bob.pin_trusted_device_sync(&p_alice, alice.own_roster_entry().await)
+        .unwrap();
+
+    let dm_id = alice
+        .store()
+        .list_conversation_views()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.title == "bob" && c.active)
+        .unwrap()
+        .conversation_id;
+
+    // Create sample original-quality photo bytes & Opus voice note bytes.
+    let photo_bytes: Vec<u8> = (0..4096u32).map(|i| ((i * 31) % 251) as u8).collect();
+    let photo_path = work_dir.join("sunset_original.jpg");
+    std::fs::write(&photo_path, &photo_bytes).unwrap();
+
+    let voice_bytes = b"OggS\x00\x02OpusHead-synthetic-voice-note-payload-1234567890".to_vec();
+    let voice_path = work_dir.join("note.ogg");
+    std::fs::write(&voice_path, &voice_bytes).unwrap();
+
+    // 1. Default OFF: Alice cannot send photo or voice note before Bob grants a permit!
+    assert!(
+        alice
+            .send_media(dm_id, MessageKind::File, &photo_path, None, None, None)
+            .await
+            .is_err()
+    );
+
+    // 2. Bob grants Alice a directional permit (file + voice, store-and-forward).
+    let permit1 = bob
+        .grant_media_permit(&p_alice, true, true, false, None)
+        .await
+        .unwrap();
+    assert!(permit1.allow_file && permit1.allow_voice && !permit1.online_only);
+
+    // Strictly directional: Bob STILL cannot send media to Alice!
+    assert!(
+        bob.send_media(dm_id, MessageKind::File, &photo_path, None, None, None)
+            .await
+            .is_err()
+    );
+
+    // 3. Alice sends original-quality photo + Opus voice note!
+    let photo_mid = alice
+        .send_media(
+            dm_id,
+            MessageKind::File,
+            &photo_path,
+            None,
+            Some("Full quality!".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let voice_mid = alice
+        .send_media(dm_id, MessageKind::Voice, &voice_path, Some(4200), None, None)
+        .await
+        .unwrap();
+
+    bob.sync_once().await.unwrap();
+    let bob_msgs = bob.store().get_messages(dm_id, None, 20).unwrap();
+    assert_eq!(bob_msgs.len(), 2);
+    assert!(bob_msgs[0].body.contains("[Photo: sunset_original.jpg"));
+    assert!(bob_msgs[0].body.contains("Full quality!"));
+    assert!(bob_msgs[1].body.contains("[Voice: note.ogg"));
+
+    // 4. Bob explicitly downloads both -> exact bit-for-bit match & strict 0600 non-executable mode!
+    let (saved_photo, photo_meta) = bob.download_media(photo_mid, None).await.unwrap();
+    assert_eq!(photo_meta.mime_type, "image/jpeg");
+    assert_eq!(std::fs::read(&saved_photo).unwrap(), photo_bytes);
+    let mode = std::fs::metadata(&saved_photo).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "downloaded attachment MUST be 0600 non-executable");
+
+    let (saved_voice, voice_meta) = bob.download_media(voice_mid, None).await.unwrap();
+    assert_eq!(voice_meta.mime_type, "audio/ogg");
+    assert_eq!(voice_meta.duration_ms, Some(4200));
+    assert_eq!(std::fs::read(&saved_voice).unwrap(), voice_bytes);
+
+    // Unauthorized 3rd party (Charlie) cannot download Bob's blob from oc-server!
+    assert!(charlie.download_media(photo_mid, None).await.is_err());
+
+    // 5. Permit revoke cancels undelivered media & purges blobs; re-grant issues a fresh PermitId!
+    let cancelled_mid = alice
+        .send_media(dm_id, MessageKind::File, &photo_path, None, None, None)
+        .await
+        .unwrap();
+    // Bob revokes BEFORE syncing!
+    bob.revoke_media_permit(&p_alice).await.unwrap();
+    bob.sync_once().await.unwrap();
+    assert!(
+        !bob.store()
+            .get_messages(dm_id, None, 20)
+            .unwrap()
+            .iter()
+            .any(|m| m.id == cancelled_mid),
+        "revoked-permit media must not be delivered"
+    );
+    alice.sync_once().await.unwrap();
+    let alice_row = alice
+        .store()
+        .get_messages(dm_id, None, 20)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == cancelled_mid)
+        .unwrap();
+    assert_eq!(alice_row.status, DeliveryStatus::Cancelled);
+
+    // 6. Online-only permit: fails while Bob is offline, succeeds as soon as Bob connects WebSocket!
+    let permit2 = bob
+        .grant_media_permit(&p_alice, true, false, true, None)
+        .await
+        .unwrap();
+    assert_ne!(permit2.permit_id, permit1.permit_id);
+    assert!(permit2.online_only);
+
+    // Bob is offline (no WS loop running) -> Alice's online-only send must fail with recipient_offline!
+    let offline_err = alice
+        .send_media(dm_id, MessageKind::File, &photo_path, None, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        offline_err.to_string().contains("recipient_offline"),
+        "expected recipient_offline error, got: {offline_err}"
+    );
+
+    // Start Bob's live WebSocket loop -> now online-only transfer succeeds immediately!
+    let (bob_stop_tx, bob_stop_rx) = oneshot::channel();
+    let bob_ws = tokio::spawn(Arc::clone(&bob).run_sync_loop(bob_stop_rx));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let live_mid = alice
+        .send_media(dm_id, MessageKind::File, &photo_path, None, Some("Live!".into()), None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (saved_live, _) = bob.download_media(live_mid, None).await.unwrap();
+    assert_eq!(std::fs::read(&saved_live).unwrap(), photo_bytes);
+
+    let _ = bob_stop_tx.send(());
+    let _ = bob_ws.await;
     let _ = std::fs::remove_dir_all(&work_dir);
 }

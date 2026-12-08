@@ -73,4 +73,15 @@ impl StreamHub {
             self.notify_device(dev, event.clone());
         }
     }
+
+    /// Returns `true` if at least one of `devices` currently holds an active WebSocket stream.
+    pub fn is_any_device_online(&self, devices: &[DeviceId]) -> bool {
+        let guard = self.connections.read().expect("hub lock poisoned");
+        devices.iter().any(|dev| {
+            guard
+                .get(dev)
+                .map(|list| !list.is_empty())
+                .unwrap_or(false)
+        })
+    }
 }

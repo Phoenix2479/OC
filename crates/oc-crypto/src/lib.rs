@@ -17,8 +17,9 @@ pub mod ratchet;
 pub mod roster;
 
 pub use envelope::{
-    EncryptedBody, WrapContext, decrypt_inbox_envelope, decrypt_shared_body, encrypt_shared_body,
-    sha256_digest_hex, unwrap_content_key, wrap_content_key,
+    EncryptedBody, EncryptedMediaBlob, WrapContext, decrypt_inbox_envelope, decrypt_media_blob,
+    decrypt_shared_body, encrypt_media_blob, encrypt_shared_body, sha256_digest_hex,
+    unwrap_content_key, wrap_content_key,
 };
 pub use error::CryptoError;
 pub use identity::{

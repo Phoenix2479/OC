@@ -7,8 +7,8 @@ use oc_crypto::RatchetSession;
 use oc_proto::{
     Address, ConversationId, ConversationKind, ConversationSummaryWire, ConversationView,
     DeliveryStatus, DeviceId, EmailAddress, EpochId, GroupRoster, InboxEnvelope, MailboxId,
-    MessageId, MessageKind, MessageView, ProfileName, RosterDeviceEntry, SendMessageRequest,
-    Sha256Hex,
+    MediaAttachmentMeta, MessageId, MessageKind, MessageView, PermitId, ProfileName,
+    RosterDeviceEntry, SendMessageRequest, Sha256Hex,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -77,6 +77,16 @@ pub struct DeviceAlertRow {
     pub ik_dh_pub: String,
     pub fingerprint: Sha256Hex,
     pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaAttachmentRow {
+    pub message_id: MessageId,
+    pub mailbox_id: MailboxId,
+    pub conversation_id: ConversationId,
+    pub permit_id: PermitId,
+    pub meta: MediaAttachmentMeta,
+    pub local_path: Option<String>,
 }
 
 /// Local SQLite WAL store owned by `ocd`, namespaced by `mailbox_id`.
@@ -240,6 +250,15 @@ impl LocalStore {
                 plaintext_body TEXT NOT NULL,
                 reply_to TEXT,
                 created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS media_attachments (
+                message_id TEXT PRIMARY KEY,
+                mailbox_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                permit_id TEXT NOT NULL,
+                meta_json TEXT NOT NULL,
+                local_path TEXT
             );
             ",
         )?;
@@ -944,6 +963,82 @@ impl LocalStore {
         tx.execute(
             "UPDATE conversations SET unread_count = 0 WHERE conversation_id = ?1",
             params![conversation_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_media_attachment(
+        &self,
+        mailbox_id: &MailboxId,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        permit_id: PermitId,
+        meta: &MediaAttachmentMeta,
+        local_path: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let meta_json = serde_json::to_string(meta)?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO media_attachments(message_id, mailbox_id, conversation_id, permit_id, meta_json, local_path)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(message_id) DO UPDATE SET
+               local_path = COALESCE(excluded.local_path, media_attachments.local_path)",
+            params![
+                message_id.to_string(),
+                mailbox_id.as_str(),
+                conversation_id.to_string(),
+                permit_id.to_string(),
+                meta_json,
+                local_path
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_media_attachment(
+        &self,
+        message_id: MessageId,
+    ) -> anyhow::Result<Option<MediaAttachmentRow>> {
+        let conn = self.connect()?;
+        let row: Option<(String, String, String, String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT message_id, mailbox_id, conversation_id, permit_id, meta_json, local_path
+                 FROM media_attachments WHERE message_id = ?1",
+                params![message_id.to_string()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|(mid, mb, cid, pid, meta_json, local_path)| {
+            Ok(MediaAttachmentRow {
+                message_id: mid.parse()?,
+                mailbox_id: MailboxId::parse(mb)?,
+                conversation_id: cid.parse()?,
+                permit_id: pid.parse()?,
+                meta: serde_json::from_str(&meta_json)?,
+                local_path,
+            })
+        })
+        .transpose()
+    }
+
+    pub fn set_media_local_path(&self, message_id: MessageId, path: &str) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE media_attachments SET local_path = ?2 WHERE message_id = ?1",
+            params![message_id.to_string(), path],
         )?;
         tx.commit()?;
         Ok(())

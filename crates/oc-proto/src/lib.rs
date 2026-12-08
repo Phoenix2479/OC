@@ -10,8 +10,8 @@ pub mod wire;
 
 pub use error::ProtoError;
 pub use id::{
-    Address, ClaimId, ConversationId, DeviceId, EmailAddress, EnrollUri, EpochId, MailboxId,
-    MessageId, PermitId, ProfileName, Sha256Hex, validate_mailbox_origin,
+    Address, BlobId, ClaimId, ConversationId, DeviceId, EmailAddress, EnrollUri, EpochId,
+    MailboxId, MessageId, PermitId, ProfileName, Sha256Hex, validate_mailbox_origin,
 };
 pub use ipc::{
     ConnectionState, ConversationView, IPC_MAX_LINE_BYTES, IpcCommand, IpcEvent, IpcRequest,
@@ -19,16 +19,19 @@ pub use ipc::{
 };
 pub use roster::{DeviceRoster, GroupRoster, OneTimePrekey, PrekeyBundle, RosterDeviceEntry};
 pub use validate::{
-    ConversationKind, DeliveryStatus, MAX_GROUP_MEMBERS, MAX_TEXT_BYTES, MAX_WRAPPED_KEYS,
-    MessageKind, SuiteId, validate_chat_text,
+    ConversationKind, DeliveryStatus, MAX_GROUP_MEMBERS, MAX_MEDIA_BLOB_BYTES,
+    MAX_MEDIA_FILENAME_BYTES, MAX_TEXT_BYTES, MAX_WRAPPED_KEYS, MessageKind, SuiteId,
+    sanitize_media_filename, validate_chat_text, validate_media_filename,
 };
 pub use wire::{
     AcceptInviteRequest, AcceptInviteResponse, BodyAadContext, ContactsResponse,
     ConversationSummaryWire, DeviceBundlesResponse, EnrollClaimRequest, EnrollClaimResponse,
-    HTTP_AUTH_DEVICE_HEADER, HTTP_AUTH_MAX_SKEW_SECS, HTTP_AUTH_SIGNATURE_HEADER,
-    HTTP_AUTH_TIMESTAMP_HEADER, InboxEnvelope, InboxResponse, InviteRequest,
-    IssueInviteCodeResponse, MAX_RECEIPT_BATCH, ML_KEM_768_CT_BYTES, PlaintextFrame,
+    GrantPermitRequest, HTTP_AUTH_DEVICE_HEADER, HTTP_AUTH_MAX_SKEW_SECS,
+    HTTP_AUTH_SIGNATURE_HEADER, HTTP_AUTH_TIMESTAMP_HEADER, HTTP_MEDIA_PERMIT_HEADER,
+    InboxEnvelope, InboxResponse, InviteRequest, IssueInviteCodeResponse, MAX_RECEIPT_BATCH,
+    ML_KEM_768_CT_BYTES, MediaAttachmentMeta, MediaPermitWire, PermitsResponse, PlaintextFrame,
     PqxdhInitHeader, RatchetHeader, ReceiptItem, ReceiptsRequest, ReceiptsResponse,
     SendMessageRequest, SendMessageResponse, ServerStreamEvent, StaleDevicesError,
-    WRAPPED_KEY_CT_BYTES, WrappedKeyEntry, WrapperAadContext, canonical_http_auth_bytes,
+    UploadBlobResponse, WRAPPED_KEY_CT_BYTES, WrappedKeyEntry, WrapperAadContext,
+    canonical_http_auth_bytes,
 };

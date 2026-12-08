@@ -402,6 +402,85 @@ impl TuiState {
                     )),
                 }
             }
+            "/permit" => {
+                let mut tokens = arg.split_whitespace();
+                match tokens.next() {
+                    Some("grant") => {
+                        let rest: Vec<&str> = tokens.collect();
+                        let online_only = rest.contains(&"online") || rest.contains(&"--online-only");
+                        let peer_opt = rest
+                            .iter()
+                            .copied()
+                            .find(|t| *t != "online" && *t != "--online-only");
+                        let sender = match peer_opt {
+                            Some(p) => ProfileName::parse(p).map_err(|e| e.to_string())?,
+                            None => self.active_dm_peer()?,
+                        };
+                        Ok(ComposerAction::Ipc(IpcCommand::GrantMediaPermit {
+                            sender,
+                            allow_file: true,
+                            allow_voice: true,
+                            online_only,
+                            max_bytes: None,
+                        }))
+                    }
+                    Some("revoke") => {
+                        let sender = match tokens.next() {
+                            Some(p) => ProfileName::parse(p).map_err(|e| e.to_string())?,
+                            None => self.active_dm_peer()?,
+                        };
+                        Ok(ComposerAction::Ipc(IpcCommand::RevokeMediaPermit { sender }))
+                    }
+                    Some("list") | None => Ok(ComposerAction::Ipc(IpcCommand::ListMediaPermits)),
+                    Some(other) => Err(format!(
+                        "Unknown /permit subcommand '{other}'. Try: grant [peer] [online], revoke [peer], list"
+                    )),
+                }
+            }
+            "/send-file" => {
+                let conv_id = self
+                    .active_conversation
+                    .ok_or_else(|| "Select a DM conversation first".to_owned())?;
+                if arg.is_empty() {
+                    return Err("Usage: /send-file <path>".into());
+                }
+                Ok(ComposerAction::Ipc(IpcCommand::SendMedia {
+                    conversation_id: conv_id,
+                    kind: oc_proto::MessageKind::File,
+                    path: arg.to_owned(),
+                    duration_ms: None,
+                    caption: None,
+                    reply_to: None,
+                }))
+            }
+            "/send-voice" => {
+                let conv_id = self
+                    .active_conversation
+                    .ok_or_else(|| "Select a DM conversation first".to_owned())?;
+                if arg.is_empty() {
+                    return Err("Usage: /send-voice <opus-path>".into());
+                }
+                Ok(ComposerAction::Ipc(IpcCommand::SendMedia {
+                    conversation_id: conv_id,
+                    kind: oc_proto::MessageKind::Voice,
+                    path: arg.to_owned(),
+                    duration_ms: None,
+                    caption: None,
+                    reply_to: None,
+                }))
+            }
+            "/save" => {
+                if arg.is_empty() {
+                    return Err("Usage: /save <message-id>".into());
+                }
+                let message_id: oc_proto::MessageId = arg
+                    .parse()
+                    .map_err(|_| format!("Invalid message UUID '{arg}'"))?;
+                Ok(ComposerAction::Ipc(IpcCommand::DownloadMedia {
+                    message_id,
+                    output_dir: None,
+                }))
+            }
             "/mailbox" => {
                 if arg.is_empty() {
                     if self.mailboxes.is_empty() {
@@ -428,7 +507,7 @@ impl TuiState {
                 }
             }
             "/help" => Ok(ComposerAction::Notice(
-                "Commands: /invite-code  /invite [email]  /accept <token>  /email <addr>  /approve  /remove  /verify [peer] [id|prefix|#n]  /group <create|add|remove|info>  /mailbox [id]  /quit"
+                "Commands: /invite-code  /accept <tok>  /approve  /remove  /verify  /group <create|add|remove|info>  /permit <grant|revoke|list>  /send-file <path>  /send-voice <path>  /save <id>  /mailbox [id]  /quit"
                     .into(),
             )),
             other => Err(format!("Unknown command '{other}'. Type /help for commands.")),
@@ -934,6 +1013,29 @@ async fn run_event_loop(
                                         Ok(IpcResponseData::InviteCode { token, .. }) => {
                                             state.notice = Some(format!(
                                                 "Copy & share within 24h: /accept {token}"
+                                            ));
+                                        }
+                                        Ok(IpcResponseData::Permit(p)) => {
+                                            state.notice = Some(format!(
+                                                "Granted media permit to {} (file={} voice={} online_only={})",
+                                                p.sender, p.allow_file, p.allow_voice, p.online_only
+                                            ));
+                                        }
+                                        Ok(IpcResponseData::Permits(p)) => {
+                                            state.notice = Some(format!(
+                                                "Permits: {} granted by you, {} granted to you",
+                                                p.granted_by_me.len(),
+                                                p.granted_to_me.len()
+                                            ));
+                                        }
+                                        Ok(IpcResponseData::MediaSaved {
+                                            path,
+                                            filename,
+                                            size_bytes,
+                                            ..
+                                        }) => {
+                                            state.notice = Some(format!(
+                                                "Saved '{filename}' ({size_bytes}B, mode 0600) to {path}"
                                             ));
                                         }
                                         Ok(_) => {

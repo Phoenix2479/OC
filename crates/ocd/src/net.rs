@@ -3,13 +3,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use oc_crypto::{DeviceRequestSigner, sha256_digest_hex};
 use oc_proto::{
-    AcceptInviteRequest, AcceptInviteResponse, ContactsResponse, ConversationId,
+    AcceptInviteRequest, AcceptInviteResponse, BlobId, ContactsResponse, ConversationId,
     ConversationSummaryWire, DeviceBundlesResponse, DeviceId, DeviceRoster, EmailAddress,
-    EnrollClaimRequest, EnrollClaimResponse, GroupRoster, HTTP_AUTH_DEVICE_HEADER,
-    HTTP_AUTH_SIGNATURE_HEADER, HTTP_AUTH_TIMESTAMP_HEADER, InboxEnvelope, InboxResponse,
-    InviteRequest, IssueInviteCodeResponse, MessageId, PrekeyBundle, ProfileName, ReceiptsRequest,
-    ReceiptsResponse, SendMessageRequest, SendMessageResponse, Sha256Hex, StaleDevicesError,
-    canonical_http_auth_bytes,
+    EnrollClaimRequest, EnrollClaimResponse, GrantPermitRequest, GroupRoster,
+    HTTP_AUTH_DEVICE_HEADER, HTTP_AUTH_SIGNATURE_HEADER, HTTP_AUTH_TIMESTAMP_HEADER,
+    HTTP_MEDIA_PERMIT_HEADER, InboxEnvelope, InboxResponse, InviteRequest,
+    IssueInviteCodeResponse, MediaPermitWire, MessageId, PermitId, PermitsResponse, PrekeyBundle,
+    ProfileName, ReceiptsRequest, ReceiptsResponse, SendMessageRequest, SendMessageResponse,
+    Sha256Hex, StaleDevicesError, UploadBlobResponse, canonical_http_auth_bytes,
 };
 use reqwest::Method;
 use serde::Serialize;
@@ -391,6 +392,69 @@ impl MailboxClient {
             .await?;
         let resp = ensure_ok(resp, "POST /v1/receipts").await?;
         Ok(resp.json().await?)
+    }
+
+    pub async fn list_permits(&self) -> anyhow::Result<PermitsResponse> {
+        let resp = self.send_authed_empty(Method::GET, "/v1/permits").await?;
+        let resp = ensure_ok(resp, "GET /v1/permits").await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn grant_permit(
+        &self,
+        sender: &ProfileName,
+        req: &GrantPermitRequest,
+    ) -> anyhow::Result<MediaPermitWire> {
+        let resp = self
+            .send_authed_json(
+                Method::POST,
+                &format!("/v1/permits/{sender}/grant"),
+                req,
+            )
+            .await?;
+        let resp = ensure_ok(resp, "POST /v1/permits/grant").await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn revoke_permit(&self, sender: &ProfileName) -> anyhow::Result<()> {
+        let resp = self
+            .send_authed_empty(Method::POST, &format!("/v1/permits/{sender}/revoke"))
+            .await?;
+        ensure_ok(resp, "POST /v1/permits/revoke").await?;
+        Ok(())
+    }
+
+    pub async fn put_media_blob(
+        &self,
+        blob_id: BlobId,
+        permit_id: PermitId,
+        ciphertext: &[u8],
+    ) -> anyhow::Result<UploadBlobResponse> {
+        let path = format!("/v1/blobs/{blob_id}");
+        let url = format!("{}{path}", self.base_url);
+        let (dev_id, ts, sig) = self.sign_request_headers("PUT", &url, ciphertext)?;
+        let resp = self
+            .http
+            .put(&url)
+            .bearer_auth(&self.bearer_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header(HTTP_MEDIA_PERMIT_HEADER, permit_id.to_string())
+            .header(HTTP_AUTH_DEVICE_HEADER, dev_id)
+            .header(HTTP_AUTH_TIMESTAMP_HEADER, ts)
+            .header(HTTP_AUTH_SIGNATURE_HEADER, sig)
+            .body(ciphertext.to_vec())
+            .send()
+            .await?;
+        let resp = ensure_ok(resp, "PUT /v1/blobs").await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn get_media_blob(&self, blob_id: BlobId) -> anyhow::Result<Vec<u8>> {
+        let resp = self
+            .send_authed_empty(Method::GET, &format!("/v1/blobs/{blob_id}"))
+            .await?;
+        let resp = ensure_ok(resp, "GET /v1/blobs").await?;
+        Ok(resp.bytes().await?.to_vec())
     }
 }
 

@@ -1,29 +1,34 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use oc_crypto::{
     DeviceRequestSigner, DeviceSecrets, WrapContext, accept_session_and_decrypt_staged,
-    decrypt_inbox_envelope, encrypt_shared_body, initiate_session, safety_fingerprint,
-    sign_device_roster, sign_group_roster, validate_roster_entry_keys, verify_device_roster_update,
-    verify_group_roster_update, verify_prekey_bundle, wrap_content_key,
+    decrypt_inbox_envelope, decrypt_media_blob, encrypt_media_blob, encrypt_shared_body,
+    initiate_session, safety_fingerprint, sign_device_roster, sign_group_roster,
+    validate_roster_entry_keys, verify_device_roster_update, verify_group_roster_update,
+    verify_prekey_bundle, wrap_content_key,
 };
 use oc_proto::{
-    Address, BodyAadContext, ClaimId, ConnectionState, ConversationId, ConversationKind,
-    DeliveryStatus, DeviceId, EmailAddress, EnrollClaimRequest, EnrollUri, EpochId, InboxEnvelope,
-    IpcEvent, IssueInviteCodeResponse, MailboxId, MessageId, PeerDeviceStatus, PlaintextFrame,
-    PrekeyBundle, ProfileName, RosterDeviceEntry, SendMessageRequest, ServerStreamEvent, Sha256Hex,
-    StatusSnapshot, SuiteId,
+    Address, BlobId, BodyAadContext, ClaimId, ConnectionState, ConversationId, ConversationKind,
+    DeliveryStatus, DeviceId, EmailAddress, EnrollClaimRequest, EnrollUri, EpochId,
+    GrantPermitRequest, InboxEnvelope, IpcEvent, IssueInviteCodeResponse, MAX_MEDIA_BLOB_BYTES,
+    MailboxId, MediaAttachmentMeta, MediaPermitWire, MessageId, MessageKind, PeerDeviceStatus,
+    PermitId, PermitsResponse, PlaintextFrame, PrekeyBundle, ProfileName, RosterDeviceEntry,
+    SendMessageRequest, ServerStreamEvent, Sha256Hex, StatusSnapshot, SuiteId,
+    sanitize_media_filename,
 };
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::net::{MailboxClient, SendOutcome};
 use crate::notify::notify_new_message;
-use crate::secrets::{AccountSecretBundle, KeyStore, KeyStoreMode, PendingEnrollment};
+use crate::secrets::{
+    AccountSecretBundle, KeyStore, KeyStoreMode, PendingEnrollment, write_private_atomic,
+};
 use crate::store::{AccountRow, DeviceAlertRow, LocalStore, now_millis};
 use crate::tls::generate_client_tls_cert;
 
@@ -482,6 +487,268 @@ impl DaemonEngine {
         Ok(res.peer)
     }
 
+    /// Grants a directional media permit allowing `sender` to send encrypted `File` and/or `Voice`
+    /// messages to us (optionally restricted to `online_only` or `max_bytes`).
+    pub async fn grant_media_permit(
+        &self,
+        sender: &ProfileName,
+        allow_file: bool,
+        allow_voice: bool,
+        online_only: bool,
+        max_bytes: Option<u64>,
+    ) -> anyhow::Result<MediaPermitWire> {
+        self.client
+            .grant_permit(
+                sender,
+                &GrantPermitRequest {
+                    allow_file,
+                    allow_voice,
+                    online_only,
+                    max_bytes,
+                },
+            )
+            .await
+    }
+
+    /// Revokes `sender`'s directional media permit (cancels undelivered media & purges server blobs).
+    pub async fn revoke_media_permit(&self, sender: &ProfileName) -> anyhow::Result<()> {
+        self.client.revoke_permit(sender).await
+    }
+
+    pub async fn list_media_permits(&self) -> anyhow::Result<PermitsResponse> {
+        self.client.list_permits().await
+    }
+
+    /// Encrypts a local file, original-quality photo, or Opus voice note, uploads the ciphertext
+    /// blob to `oc-server` under an active directional permit from the recipient, and dispatches
+    /// the E2EE `File`/`Voice` envelope. Never downscales photos.
+    pub async fn send_media(
+        &self,
+        conversation_id: ConversationId,
+        kind: MessageKind,
+        file_path: &Path,
+        duration_ms: Option<u32>,
+        caption: Option<String>,
+        reply_to: Option<MessageId>,
+    ) -> anyhow::Result<MessageId> {
+        if kind == MessageKind::Text {
+            anyhow::bail!("send_media requires kind File or Voice");
+        }
+        let conv = self
+            .store
+            .get_conversation(conversation_id)?
+            .ok_or_else(|| anyhow::anyhow!("unknown conversation {conversation_id}"))?;
+        if !conv.active || conv.kind != ConversationKind::Dm {
+            anyhow::bail!("directional media transfers require an active 1-on-1 conversation");
+        }
+        let peer = conv
+            .peer
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("conversation missing DM peer"))?;
+
+        // 1. Verify we hold an active directional permit from `peer` matching `kind`.
+        let own_profile = self.own_profile().await;
+        let permits = self.client.list_permits().await?;
+        let permit = permits
+            .granted_to_me
+            .into_iter()
+            .find(|p| p.grantor == peer && p.epoch == conv.epoch)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "'{peer}' has not granted you a media permit yet (they can run `ochat permit grant {own_profile}`)"
+                )
+            })?;
+        if kind == MessageKind::File && !permit.allow_file {
+            anyhow::bail!("'{peer}' has not enabled file transfers on your media permit");
+        }
+        if kind == MessageKind::Voice && !permit.allow_voice {
+            anyhow::bail!("'{peer}' has not enabled voice notes on your media permit");
+        }
+
+        // 2. Read raw file bytes bit-for-bit (zero image downscaling!) and enforce caps.
+        let raw_bytes = std::fs::read(file_path)?;
+        if raw_bytes.is_empty() {
+            anyhow::bail!("cannot send an empty media file");
+        }
+        let expected_ct_len = raw_bytes.len() + 16;
+        if expected_ct_len > MAX_MEDIA_BLOB_BYTES {
+            anyhow::bail!(
+                "file size ({} bytes) exceeds maximum encrypted blob limit ({MAX_MEDIA_BLOB_BYTES} bytes)",
+                raw_bytes.len()
+            );
+        }
+        if let Some(cap) = permit.max_bytes
+            && (expected_ct_len as u64) > cap
+        {
+            anyhow::bail!(
+                "file size ({expected_ct_len} encrypted bytes) exceeds recipient permit max_bytes ({cap})"
+            );
+        }
+
+        let raw_name = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment.bin");
+        let filename = sanitize_media_filename(raw_name);
+        let mime_type = infer_mime_type(&filename, kind).to_owned();
+
+        // 3. Encrypt blob under fresh single-use ChaCha20-Poly1305 key bound to (blob_id, permit_id) & upload!
+        let blob_id = BlobId::new_v4();
+        let encrypted_blob = encrypt_media_blob(blob_id, permit.permit_id, &raw_bytes)?;
+        self.client
+            .put_media_blob(blob_id, permit.permit_id, &encrypted_blob.ciphertext)
+            .await?;
+
+        let meta = MediaAttachmentMeta {
+            blob_id,
+            blob_key: encrypted_blob.blob_key_b64,
+            blob_sha256: encrypted_blob.sha256,
+            filename,
+            mime_type,
+            size_bytes: raw_bytes.len() as u64,
+            duration_ms,
+            caption,
+        };
+        let timestamp_ms = now_millis();
+        let frame = PlaintextFrame::media(kind, timestamp_ms, &meta, reply_to)?;
+        let display_body = format_media_display(kind, &meta);
+
+        let msg_id = MessageId::new_v4();
+        let own_profile = self.own_profile().await;
+        let own_device = self.own_device_id().await;
+
+        let mut prefetched: BTreeMap<ProfileName, BTreeMap<DeviceId, PrekeyBundle>> =
+            BTreeMap::new();
+        for member in &conv.members {
+            let rec = self
+                .store
+                .get_trusted_roster(&self.cfg.mailbox_id, member)?;
+            let needs_bundle = rec.active_devices.keys().any(|&dev_id| {
+                dev_id != own_device
+                    && self
+                        .store
+                        .load_session(&self.cfg.mailbox_id, dev_id, conversation_id, conv.epoch)
+                        .ok()
+                        .flatten()
+                        .is_none()
+            });
+            if needs_bundle {
+                prefetched.insert(member.clone(), self.sync_profile_devices(member, true).await?);
+            }
+        }
+
+        let send_req = {
+            let _guard = self.sync_lock.lock().await;
+            let (send_req, updated_sessions) = self
+                .build_encrypted_request(
+                    &conv.members,
+                    conversation_id,
+                    conv.epoch,
+                    msg_id,
+                    &frame,
+                    &own_profile,
+                    own_device,
+                    &prefetched,
+                    Some(permit.permit_id),
+                    Some(blob_id),
+                )
+                .await?;
+            self.store.commit_queued_send(
+                &self.cfg.mailbox_id,
+                conversation_id,
+                conv.epoch,
+                &own_profile,
+                &display_body,
+                reply_to,
+                &send_req,
+                &updated_sessions,
+                timestamp_ms,
+            )?;
+            self.store.save_media_attachment(
+                &self.cfg.mailbox_id,
+                conversation_id,
+                msg_id,
+                permit.permit_id,
+                &meta,
+                file_path.to_str(),
+            )?;
+            send_req
+        };
+
+        // Immediately transmit so `online_only` / permit rejections surface right away to the sender.
+        match self.client.post_message(&send_req).await {
+            Ok(SendOutcome::Accepted(_)) => {
+                self.store.update_outbox_status(msg_id, DeliveryStatus::Sent)?;
+                let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                    conversation_id,
+                    id: msg_id,
+                    status: DeliveryStatus::Sent,
+                });
+                Ok(msg_id)
+            }
+            Ok(SendOutcome::Cancelled) => {
+                self.store
+                    .update_outbox_status(msg_id, DeliveryStatus::Cancelled)?;
+                anyhow::bail!("media transfer cancelled by server (epoch or permit changed)");
+            }
+            Ok(SendOutcome::StaleDevices(_)) => {
+                let _ = self.flush_outbox().await;
+                Ok(msg_id)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("recipient_offline") || msg.contains("HTTP 403") {
+                    self.store
+                        .update_outbox_status(msg_id, DeliveryStatus::Cancelled)?;
+                    let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                        conversation_id,
+                        id: msg_id,
+                        status: DeliveryStatus::Cancelled,
+                    });
+                    return Err(err);
+                }
+                self.flush_wake.notify_one();
+                Ok(msg_id)
+            }
+        }
+    }
+
+    /// Explicitly downloads, verifies (SHA-256 + AEAD), decrypts, and saves a received media
+    /// attachment with strict filename sanitization and non-executable `0600` permissions.
+    /// Never auto-opens or executes the saved file.
+    pub async fn download_media(
+        &self,
+        message_id: MessageId,
+        output_dir: Option<&Path>,
+    ) -> anyhow::Result<(PathBuf, MediaAttachmentMeta)> {
+        let row = self
+            .store
+            .get_media_attachment(message_id)?
+            .ok_or_else(|| anyhow::anyhow!("no media attachment found for message {message_id}"))?;
+
+        let ciphertext = self.client.get_media_blob(row.meta.blob_id).await?;
+        let plaintext = decrypt_media_blob(
+            row.meta.blob_id,
+            row.permit_id,
+            &row.meta.blob_key,
+            &row.meta.blob_sha256,
+            &ciphertext,
+        )?;
+
+        let dir = output_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.cfg.state_dir.join("downloads"));
+        let safe_name = sanitize_media_filename(&row.meta.filename);
+        let dest = unique_safe_download_path(&dir, &safe_name, message_id);
+
+        // Atomic write with strict 0600 (non-executable!) permissions inside 0700 directory.
+        write_private_atomic(&dir, &dest, &plaintext)?;
+        if let Some(p) = dest.to_str() {
+            let _ = self.store.set_media_local_path(message_id, p);
+        }
+        Ok((dest, row.meta))
+    }
+
     pub fn set_contact_email(
         &self,
         peer: &ProfileName,
@@ -889,6 +1156,8 @@ impl DaemonEngine {
                     &own_profile,
                     own_device,
                     &prefetched,
+                    None,
+                    None,
                 )
                 .await
             {
@@ -1167,6 +1436,8 @@ impl DaemonEngine {
                     &own_profile,
                     own_device,
                     &prefetched,
+                    None,
+                    None,
                 )
                 .await
             {
@@ -1201,6 +1472,8 @@ impl DaemonEngine {
         own_profile: &ProfileName,
         own_device: DeviceId,
         prefetched: &BTreeMap<ProfileName, BTreeMap<DeviceId, PrekeyBundle>>,
+        permit: Option<PermitId>,
+        blob_id: Option<BlobId>,
     ) -> anyhow::Result<(SendMessageRequest, Vec<(DeviceId, oc_crypto::RatchetSession)>)> {
         let mut targets: Vec<(ProfileName, RosterDeviceEntry, bool)> = Vec::new();
         for member in members {
@@ -1230,7 +1503,7 @@ impl DaemonEngine {
             msg_id,
             epoch,
             frame.kind,
-            None,
+            permit,
         );
         let encrypted_body = encrypt_shared_body(frame, &body_aad)?;
 
@@ -1287,7 +1560,7 @@ impl DaemonEngine {
                 message_id: msg_id,
                 epoch,
                 kind: frame.kind,
-                permit: None,
+                permit,
             };
             let wrapped = wrap_content_key(&mut session, &encrypted_body, &wrap_ctx, pqxdh_init)?;
             wrapped_keys.push(wrapped);
@@ -1306,7 +1579,8 @@ impl DaemonEngine {
             conversation_id,
             epoch,
             kind: frame.kind,
-            permit: None,
+            permit,
+            blob_id,
             encrypted_body: encrypted_body.encrypted_body_b64.clone(),
             body_hash: encrypted_body.body_hash.clone(),
             wrapped_keys,
@@ -1513,6 +1787,27 @@ impl DaemonEngine {
             // Derive self_sync strictly from cryptographically authenticated sender_address!
             let outgoing_self_sync = sender_profile == own_profile;
 
+            let (display_body, parsed_media) = if frame.kind != MessageKind::Text {
+                match (frame.parse_media(), env.permit) {
+                    (Ok(Some(meta)), Some(pid)) => {
+                        let summary = format_media_display(frame.kind, &meta);
+                        (summary, Some((pid, meta)))
+                    }
+                    _ => {
+                        drop(_guard);
+                        self.quarantine_and_reject(
+                            env.sender_device,
+                            env.message_id,
+                            "invalid media attachment metadata or missing permit",
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            } else {
+                (frame.body.clone(), None)
+            };
+
             // Commit ratchet + decrypted message to SQLite FIRST (before consuming OPK in keystore)!
             let maybe_view = self.store.commit_decrypted_message(
                 &self.cfg.mailbox_id,
@@ -1524,10 +1819,20 @@ impl DaemonEngine {
                 &env.sender_address,
                 outgoing_self_sync,
                 frame.kind,
-                &frame.body,
+                &display_body,
                 frame.sent_at_ms,
                 frame.reply_to,
             )?;
+            if let Some((pid, meta)) = parsed_media {
+                let _ = self.store.save_media_attachment(
+                    &self.cfg.mailbox_id,
+                    env.conversation_id,
+                    env.message_id,
+                    pid,
+                    &meta,
+                    None,
+                );
+            }
 
             (maybe_view, consumed_opk)
         };
@@ -1743,6 +2048,9 @@ impl DaemonEngine {
             ServerStreamEvent::RosterUpdated { profile, .. } => {
                 let _ = self.sync_profile_devices(&profile, false).await;
             }
+            ServerStreamEvent::PermitUpdated { .. } => {
+                let _ = self.sync_conversations().await;
+            }
         }
     }
 
@@ -1753,5 +2061,67 @@ impl DaemonEngine {
             state,
             detail,
         });
+    }
+}
+
+fn infer_mime_type(filename: &str, kind: MessageKind) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "avif" => "image/avif",
+        "opus" | "ogg" | "oga" => "audio/ogg",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "pdf" => "application/pdf",
+        "txt" | "md" => "text/plain",
+        _ if kind == MessageKind::Voice => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+fn format_media_display(kind: MessageKind, meta: &MediaAttachmentMeta) -> String {
+    let size_label = if meta.size_bytes >= 1024 * 1024 {
+        format!("{:.1} MB", meta.size_bytes as f64 / (1024.0 * 1024.0))
+    } else if meta.size_bytes >= 1024 {
+        format!("{:.1} KB", meta.size_bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", meta.size_bytes)
+    };
+    let tag = match kind {
+        MessageKind::Voice => {
+            if let Some(ms) = meta.duration_ms {
+                format!("[Voice: {} ({:.1}s, {size_label})]", meta.filename, ms as f64 / 1000.0)
+            } else {
+                format!("[Voice: {} ({size_label})]", meta.filename)
+            }
+        }
+        MessageKind::File if meta.mime_type.starts_with("image/") => {
+            format!("[Photo: {} ({size_label})]", meta.filename)
+        }
+        _ => format!("[File: {} ({size_label})]", meta.filename),
+    };
+    match &meta.caption {
+        Some(cap) if !cap.is_empty() => format!("{tag} {cap}"),
+        _ => tag,
+    }
+}
+
+fn unique_safe_download_path(dir: &Path, safe_name: &str, message_id: MessageId) -> PathBuf {
+    let candidate = dir.join(safe_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let short_id = &message_id.to_string()[..8];
+    if let Some((stem, ext)) = safe_name.rsplit_once('.') {
+        dir.join(format!("{stem}-{short_id}.{ext}"))
+    } else {
+        dir.join(format!("{safe_name}-{short_id}"))
     }
 }

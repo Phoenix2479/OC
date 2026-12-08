@@ -107,6 +107,34 @@ enum Command {
     Mailboxes,
     /// Send a single encrypted text message without opening the TUI.
     Send { target: String, message: String },
+    /// Send an encrypted original-quality photo or file (requires a directional media permit from recipient).
+    SendFile {
+        target: String,
+        path: PathBuf,
+        #[arg(long)]
+        caption: Option<String>,
+    },
+    /// Send an encrypted Opus voice note (requires a directional media permit from recipient).
+    SendVoice {
+        target: String,
+        path: PathBuf,
+        #[arg(long)]
+        duration_ms: Option<u32>,
+        #[arg(long)]
+        caption: Option<String>,
+    },
+    /// Download and decrypt a received media attachment to a non-executable `0600` file (never auto-opens).
+    Download {
+        message_id: String,
+        /// Optional destination directory (defaults to `<state>/downloads/`).
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Manage directional opt-in media permits (off by default per contact).
+    Permit {
+        #[command(subcommand)]
+        action: PermitAction,
+    },
     /// Manage contacts, trust pinning, and contact email metadata.
     Contact {
         #[command(subcommand)]
@@ -160,6 +188,30 @@ enum Command {
         #[command(subcommand)]
         action: ServerAction,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum PermitAction {
+    /// Grant a contact directional permission to send you photos/files and/or voice notes.
+    Grant {
+        sender: String,
+        /// Allow files & original-quality photos (default: true when neither --files-only nor --voice-only is set).
+        #[arg(long)]
+        voice_only: bool,
+        /// Allow only files/photos (disable voice notes).
+        #[arg(long)]
+        files_only: bool,
+        /// Require you to be actively online for transfers (no offline server blob holding).
+        #[arg(long)]
+        online_only: bool,
+        /// Optional maximum encrypted blob size in bytes (omit to allow original quality up to 25 MiB).
+        #[arg(long)]
+        max_bytes: Option<u64>,
+    },
+    /// Revoke a contact's media permit (immediately cancels undelivered media & deletes server blobs).
+    Revoke { sender: String },
+    /// List active media permits granted by you and to you.
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -714,6 +766,172 @@ async fn main() -> anyhow::Result<()> {
                 println!("Queued {id}");
             }
         }
+        Command::SendFile {
+            target,
+            path,
+            caption,
+        } => {
+            let mut ipc = IpcClient::connect(&socket_path).await?;
+            let IpcResponseData::Conversations { conversations } =
+                ipc.request(IpcCommand::ListConversations).await?
+            else {
+                anyhow::bail!("unexpected daemon response");
+            };
+            let conv = conversations
+                .iter()
+                .find(|c| {
+                    c.active
+                        && c.title.eq_ignore_ascii_case(&target)
+                        && selected_mailbox
+                            .as_ref()
+                            .map(|m| &c.mailbox_id == m)
+                            .unwrap_or(true)
+                })
+                .ok_or_else(|| anyhow::anyhow!("no active conversation matching '{target}'"))?;
+            let abs = std::fs::canonicalize(&path)?;
+            if let IpcResponseData::Queued { id } = ipc
+                .request(IpcCommand::SendMedia {
+                    conversation_id: conv.conversation_id,
+                    kind: oc_proto::MessageKind::File,
+                    path: abs.display().to_string(),
+                    duration_ms: None,
+                    caption,
+                    reply_to: None,
+                })
+                .await?
+            {
+                println!("Sent encrypted file (message {id})");
+            }
+        }
+        Command::SendVoice {
+            target,
+            path,
+            duration_ms,
+            caption,
+        } => {
+            let mut ipc = IpcClient::connect(&socket_path).await?;
+            let IpcResponseData::Conversations { conversations } =
+                ipc.request(IpcCommand::ListConversations).await?
+            else {
+                anyhow::bail!("unexpected daemon response");
+            };
+            let conv = conversations
+                .iter()
+                .find(|c| {
+                    c.active
+                        && c.title.eq_ignore_ascii_case(&target)
+                        && selected_mailbox
+                            .as_ref()
+                            .map(|m| &c.mailbox_id == m)
+                            .unwrap_or(true)
+                })
+                .ok_or_else(|| anyhow::anyhow!("no active conversation matching '{target}'"))?;
+            let abs = std::fs::canonicalize(&path)?;
+            if let IpcResponseData::Queued { id } = ipc
+                .request(IpcCommand::SendMedia {
+                    conversation_id: conv.conversation_id,
+                    kind: oc_proto::MessageKind::Voice,
+                    path: abs.display().to_string(),
+                    duration_ms,
+                    caption,
+                    reply_to: None,
+                })
+                .await?
+            {
+                println!("Sent encrypted voice note (message {id})");
+            }
+        }
+        Command::Download {
+            message_id,
+            out_dir,
+        } => {
+            let mid: oc_proto::MessageId = message_id.parse()?;
+            let mut ipc = IpcClient::connect(&socket_path).await?;
+            if let IpcResponseData::MediaSaved {
+                path,
+                filename,
+                mime_type,
+                size_bytes,
+                ..
+            } = ipc
+                .request(IpcCommand::DownloadMedia {
+                    message_id: mid,
+                    output_dir: out_dir.map(|p| p.display().to_string()),
+                })
+                .await?
+            {
+                println!(
+                    "Saved '{filename}' ({mime_type}, {size_bytes} bytes, mode 0600 non-executable):\n  {path}\n(Inspect before opening; OC never auto-executes attachments.)"
+                );
+            }
+        }
+        Command::Permit { action } => match action {
+            PermitAction::Grant {
+                sender,
+                voice_only,
+                files_only,
+                online_only,
+                max_bytes,
+            } => {
+                if voice_only && files_only {
+                    anyhow::bail!("cannot pass both --voice-only and --files-only");
+                }
+                let allow_file = !voice_only;
+                let allow_voice = !files_only;
+                let mut ipc = IpcClient::connect(&socket_path).await?;
+                if let IpcResponseData::Permit(p) = ipc
+                    .request_for_mailbox(
+                        selected_mailbox.clone(),
+                        IpcCommand::GrantMediaPermit {
+                            sender: ProfileName::parse(sender)?,
+                            allow_file,
+                            allow_voice,
+                            online_only,
+                            max_bytes,
+                        },
+                    )
+                    .await?
+                {
+                    println!(
+                        "Granted media permit {} to '{}' (file={} voice={} online_only={} max_bytes={:?})",
+                        p.permit_id, p.sender, p.allow_file, p.allow_voice, p.online_only, p.max_bytes
+                    );
+                }
+            }
+            PermitAction::Revoke { sender } => {
+                let mut ipc = IpcClient::connect(&socket_path).await?;
+                ipc.request_for_mailbox(
+                    selected_mailbox.clone(),
+                    IpcCommand::RevokeMediaPermit {
+                        sender: ProfileName::parse(sender)?,
+                    },
+                )
+                .await?;
+                println!("Revoked media permit (undelivered media cancelled and blobs purged).");
+            }
+            PermitAction::List => {
+                let mut ipc = IpcClient::connect(&socket_path).await?;
+                if let IpcResponseData::Permits(p) = ipc
+                    .request_for_mailbox(selected_mailbox.clone(), IpcCommand::ListMediaPermits)
+                    .await?
+                {
+                    println!("Permits granted BY you ({}):", p.granted_by_me.len());
+                    for item in &p.granted_by_me {
+                        println!(
+                            "  <- {}  [file={} voice={} online_only={} max={:?}] ({})",
+                            item.sender, item.allow_file, item.allow_voice, item.online_only, item.max_bytes, item.permit_id
+                        );
+                    }
+                    println!("Permits granted TO you ({}):", p.granted_to_me.len());
+                    for item in &p.granted_to_me {
+                        println!(
+                            "  -> {}  [file={} voice={} online_only={} max={:?}] ({})",
+                            item.grantor, item.allow_file, item.allow_voice, item.online_only, item.max_bytes, item.permit_id
+                        );
+                    }
+                }
+            }
+        },
         Command::Contact { action } => match action {
             ContactAction::MyCard => {
                 let bundle = KeyStore::new(&client_state, keystore_mode)

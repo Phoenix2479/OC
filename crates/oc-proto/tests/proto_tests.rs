@@ -287,6 +287,7 @@ fn two_layer_aad_contexts_are_distinct_and_send_validation_works() {
         epoch,
         kind: MessageKind::Text,
         permit: None,
+        blob_id: None,
         encrypted_body: STANDARD.encode(b"ciphertext-body"),
         body_hash: sample_pin(),
         wrapped_keys: vec![WrappedKeyEntry {
@@ -393,4 +394,41 @@ fn ipc_and_server_stream_roundtrip() {
         serde_json::from_str::<ServerStreamEvent>(&srv_json).unwrap(),
         srv_ev
     );
+}
+
+#[test]
+fn phase_2c_media_filename_sanitization_and_attachment_meta_validation() {
+    for evil in [
+        "",
+        ".bashrc",
+        "../../.bashrc",
+        "dir/file.png",
+        "dir\\file.png",
+        "foo..bar.png",
+        "bad\x1bname.txt",
+        &"a".repeat(MAX_MEDIA_FILENAME_BYTES + 1),
+    ] {
+        assert!(
+            validate_media_filename(evil).is_err(),
+            "expected invalid filename for {evil:?}"
+        );
+    }
+    assert!(validate_media_filename("sunset_2026.jpg").is_ok());
+    assert_eq!(sanitize_media_filename("../../.bashrc"), "bashrc");
+    assert_eq!(sanitize_media_filename(".."), "attachment.bin");
+    assert_eq!(sanitize_media_filename("vacation/photo.jpg"), "photo.jpg");
+
+    let meta = MediaAttachmentMeta {
+        blob_id: BlobId::new_v4(),
+        blob_key: URL_SAFE_NO_PAD.encode([0x33u8; 32]),
+        blob_sha256: sample_pin(),
+        filename: "voice.ogg".into(),
+        mime_type: "audio/ogg".into(),
+        size_bytes: 12_345,
+        duration_ms: Some(4200),
+        caption: Some("Quick voice note".into()),
+    };
+    let frame = PlaintextFrame::media(MessageKind::Voice, 1_800_000_000_000, &meta, None).unwrap();
+    assert!(frame.validate().is_ok());
+    assert_eq!(frame.parse_media().unwrap(), Some(meta));
 }
