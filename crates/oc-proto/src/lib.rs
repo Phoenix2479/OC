@@ -24,14 +24,14 @@ pub use validate::{
     sanitize_media_filename, validate_chat_text, validate_media_filename,
 };
 pub use wire::{
-    AcceptInviteRequest, AcceptInviteResponse, BodyAadContext, ContactsResponse,
-    ConversationSummaryWire, DeviceBundlesResponse, EnrollClaimRequest, EnrollClaimResponse,
-    GrantPermitRequest, HTTP_AUTH_DEVICE_HEADER, HTTP_AUTH_MAX_SKEW_SECS,
+    AcceptInviteRequest, AcceptInviteResponse, BodyAadContext, CERT_EXPIRY_WARN_DAYS,
+    ContactsResponse, ConversationSummaryWire, DeviceBundlesResponse, EnrollClaimRequest,
+    EnrollClaimResponse, GrantPermitRequest, HTTP_AUTH_DEVICE_HEADER, HTTP_AUTH_MAX_SKEW_SECS,
     HTTP_AUTH_SIGNATURE_HEADER, HTTP_AUTH_TIMESTAMP_HEADER, HTTP_MEDIA_PERMIT_HEADER,
     InboxEnvelope, InboxResponse, InviteRequest, IssueInviteCodeResponse, MAX_RECEIPT_BATCH,
     ML_KEM_768_CT_BYTES, MediaAttachmentMeta, MediaPermitWire, PermitsResponse, PlaintextFrame,
     PqxdhInitHeader, RatchetHeader, ReceiptItem, ReceiptsRequest, ReceiptsResponse,
-    SendMessageRequest, SendMessageResponse, ServerStreamEvent, StaleDevicesError,
-    UploadBlobResponse, WRAPPED_KEY_CT_BYTES, WrappedKeyEntry, WrapperAadContext,
-    canonical_http_auth_bytes,
+    RotateCertRequest, RotateCertResponse, SendMessageRequest, SendMessageResponse,
+    ServerStreamEvent, StaleDevicesError, UploadBlobResponse, WRAPPED_KEY_CT_BYTES,
+    WrappedKeyEntry, WrapperAadContext, canonical_http_auth_bytes, canonical_rotate_cert_bytes,
 };

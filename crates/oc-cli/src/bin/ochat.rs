@@ -235,6 +235,8 @@ enum DeviceAction {
     Authorize { card_json: PathBuf },
     /// Cryptographically revoke another own device (signs roster_seq + 1 and revokes it on the mailbox).
     Revoke { device_id: String },
+    /// Zero-downtime rotation of this device's client mTLS certificate and signed prekey (SPK).
+    RotateCert,
 }
 
 #[derive(Debug, Subcommand)]
@@ -713,6 +715,12 @@ async fn main() -> anyhow::Result<()> {
                     "Mailbox: [{}] {} ({:?})\nProfile: {}  Device: {}\nUnread:  {}",
                     st.mailbox_id, st.mailbox_url, st.connection, st.profile, st.device_id, st.total_unread
                 );
+                if let Some(days) = st.cert_days_remaining {
+                    println!("Cert:    {days} days remaining");
+                }
+                if let Some(warn) = st.cert_warning {
+                    println!("WARNING: {warn}");
+                }
             }
         }
         Command::Mailboxes => {
@@ -1287,6 +1295,23 @@ async fn main() -> anyhow::Result<()> {
                 println!(
                     "Revoked own device {dev} (signed DeviceRoster published and server credentials disabled)."
                 );
+            }
+            DeviceAction::RotateCert => {
+                let mut ipc = IpcClient::connect(&socket_path).await?;
+                if let IpcResponseData::CertRotated {
+                    device_id,
+                    new_tls_cert_fp,
+                    spk_id,
+                    cert_days_remaining,
+                } = ipc
+                    .request_for_mailbox(selected_mailbox.clone(), IpcCommand::RotateCert)
+                    .await?
+                {
+                    println!(
+                        "Rotated device {device_id} cleanly (zero downtime):\n  New client TLS fp: sha256:{new_tls_cert_fp}\n  New signed prekey: spk_id={spk_id}\n  Cert validity:     {} days remaining",
+                        cert_days_remaining.unwrap_or(365)
+                    );
+                }
             }
         },
         Command::Group { action } => match action {

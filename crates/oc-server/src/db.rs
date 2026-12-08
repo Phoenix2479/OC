@@ -13,8 +13,9 @@ use oc_proto::{
     EmailAddress, EnrollClaimRequest, EnrollClaimResponse, EpochId, GrantPermitRequest,
     GroupRoster, InboxEnvelope, IssueInviteCodeResponse, MAX_MEDIA_BLOB_BYTES, MAX_RECEIPT_BATCH,
     MediaPermitWire, MessageId, MessageKind, OneTimePrekey, PermitId, PermitsResponse,
-    PrekeyBundle, ProfileName, ReceiptItem, SendMessageRequest, SendMessageResponse, Sha256Hex,
-    StaleDevicesError, SuiteId, UploadBlobResponse, WrappedKeyEntry,
+    PrekeyBundle, ProfileName, ReceiptItem, RotateCertRequest, RotateCertResponse,
+    SendMessageRequest, SendMessageResponse, Sha256Hex, StaleDevicesError, SuiteId,
+    UploadBlobResponse, WrappedKeyEntry, canonical_rotate_cert_bytes,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use subtle::ConstantTimeEq;
@@ -131,6 +132,12 @@ impl MailboxStore {
             );
             CREATE INDEX IF NOT EXISTS idx_devices_profile_active
                 ON devices(profile, active);
+
+            CREATE TABLE IF NOT EXISTS device_cert_grace (
+                device_id TEXT PRIMARY KEY REFERENCES devices(id),
+                prev_tls_cert_fp TEXT NOT NULL,
+                grace_until INTEGER NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS enroll_codes (
                 code_hash TEXT PRIMARY KEY,
@@ -518,11 +525,33 @@ impl MailboxStore {
             ));
         };
 
-        if !bool::from(
+        let primary_matches = bool::from(
             expected_fp
                 .as_bytes()
                 .ct_eq(presented_cert_fp.as_str().as_bytes()),
-        ) {
+        );
+        let grace_matches = if primary_matches {
+            false
+        } else {
+            let now = now_unix();
+            let grace_fp: Option<String> = conn
+                .query_row(
+                    "SELECT prev_tls_cert_fp FROM device_cert_grace
+                     WHERE device_id = ?1 AND grace_until > ?2",
+                    params![id_str, now],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            grace_fp
+                .map(|fp| {
+                    bool::from(
+                        fp.as_bytes()
+                            .ct_eq(presented_cert_fp.as_str().as_bytes()),
+                    )
+                })
+                .unwrap_or(false)
+        };
+        if !primary_matches && !grace_matches {
             return Err(ServerError::Forbidden(
                 "invalid or revoked device credentials".into(),
             ));
@@ -631,6 +660,63 @@ impl MailboxStore {
         revoke_device_in_tx(&tx, target_device, now)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Zero-downtime client mTLS certificate rotation (`POST /v1/devices/rotate-cert`):
+    /// verifies an Ed25519 signature by the device's registered `IK_sign` over the new certificate
+    /// fingerprint, updates `devices.tls_cert_fp`, and keeps the previous fingerprint accepted in
+    /// `device_cert_grace` for 10 minutes so in-flight TLS sessions complete seamlessly.
+    pub fn rotate_device_cert(
+        &self,
+        auth: &AuthenticatedDevice,
+        req: &RotateCertRequest,
+    ) -> Result<RotateCertResponse, ServerError> {
+        let new_fp = cert_pem_fingerprint(&req.new_tls_cert_pem)?;
+        let now = now_unix();
+        let grace_until = now + 600;
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let Some(ik_sign_pub) = registered_ik_sign_pub(&tx, auth.device_id)? else {
+            return Err(ServerError::Forbidden(
+                "device has no registered identity key".into(),
+            ));
+        };
+        let vk = decode_verifying_key(&ik_sign_pub)
+            .map_err(|_| ServerError::Storage("corrupt device ik_sign_pub".into()))?;
+        let signed_bytes = canonical_rotate_cert_bytes(auth.device_id, &new_fp);
+        verify_ed25519(&vk, &signed_bytes, &req.signature).map_err(|_| {
+            ServerError::Forbidden("invalid Ed25519 signature on certificate rotation".into())
+        })?;
+
+        let old_fp: String = tx.query_row(
+            "SELECT tls_cert_fp FROM devices WHERE id = ?1 AND active = 1",
+            params![auth.device_id.to_string()],
+            |r| r.get(0),
+        )?;
+
+        if old_fp != new_fp.as_str() {
+            tx.execute(
+                "INSERT INTO device_cert_grace(device_id, prev_tls_cert_fp, grace_until)
+                 VALUES(?1, ?2, ?3)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                   prev_tls_cert_fp = excluded.prev_tls_cert_fp,
+                   grace_until = excluded.grace_until",
+                params![auth.device_id.to_string(), old_fp, grace_until],
+            )?;
+            tx.execute(
+                "UPDATE devices SET tls_cert_fp = ?1 WHERE id = ?2",
+                params![new_fp.as_str(), auth.device_id.to_string()],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(RotateCertResponse {
+            device_id: auth.device_id,
+            new_tls_cert_fp: new_fp,
+            grace_until,
+        })
     }
 
     /// Revokes a device (mailbox host owner action), marks its pending deliveries as `revoked=1`,
@@ -2510,6 +2596,10 @@ impl MailboxStore {
         )?;
         tx.execute(
             "DELETE FROM media_blobs WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        tx.execute(
+            "DELETE FROM device_cert_grace WHERE grace_until <= ?1",
             params![now],
         )?;
 

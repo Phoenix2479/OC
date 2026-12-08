@@ -13,14 +13,15 @@ use oc_crypto::{
     verify_prekey_bundle, wrap_content_key,
 };
 use oc_proto::{
-    Address, BlobId, BodyAadContext, ClaimId, ConnectionState, ConversationId, ConversationKind,
-    DeliveryStatus, DeviceId, EmailAddress, EnrollClaimRequest, EnrollUri, EpochId,
-    GrantPermitRequest, InboxEnvelope, IpcEvent, IssueInviteCodeResponse, MAX_MEDIA_BLOB_BYTES,
-    MailboxId, MediaAttachmentMeta, MediaPermitWire, MessageId, MessageKind, PeerDeviceStatus,
-    PermitId, PermitsResponse, PlaintextFrame, PrekeyBundle, ProfileName, RosterDeviceEntry,
-    SendMessageRequest, ServerStreamEvent, Sha256Hex, StatusSnapshot, SuiteId,
-    sanitize_media_filename,
+    Address, BlobId, BodyAadContext, CERT_EXPIRY_WARN_DAYS, ClaimId, ConnectionState,
+    ConversationId, ConversationKind, DeliveryStatus, DeviceId, EmailAddress, EnrollClaimRequest,
+    EnrollUri, EpochId, GrantPermitRequest, InboxEnvelope, IpcEvent, IssueInviteCodeResponse,
+    MAX_MEDIA_BLOB_BYTES, MailboxId, MediaAttachmentMeta, MediaPermitWire, MessageId, MessageKind,
+    PeerDeviceStatus, PermitId, PermitsResponse, PlaintextFrame, PrekeyBundle, ProfileName,
+    RosterDeviceEntry, RotateCertRequest, SendMessageRequest, ServerStreamEvent, Sha256Hex,
+    StatusSnapshot, SuiteId, canonical_rotate_cert_bytes, sanitize_media_filename,
 };
+use rustls_pki_types::pem::PemObject as _;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -234,6 +235,30 @@ impl DaemonEngine {
     pub async fn status_snapshot(&self) -> anyhow::Result<StatusSnapshot> {
         let bundle = self.secrets.lock().await;
         let conn = *self.connection.read().await;
+        let now_secs = now_millis() / 1000;
+        let client_days = oc_crypto::cert_days_remaining(&bundle.client_tls_cert_pem, now_secs);
+        let server_days = if bundle.server_cert_pin.is_some() && !bundle.server_cert_pem.is_empty()
+        {
+            oc_crypto::cert_days_remaining(&bundle.server_cert_pem, now_secs)
+        } else {
+            None
+        };
+        let mut warnings = Vec::new();
+        if let Some(d) = client_days
+            && d <= CERT_EXPIRY_WARN_DAYS
+        {
+            warnings.push(format!(
+                "client TLS cert expires in {d} days — run `ochat device rotate-cert`"
+            ));
+        }
+        if let Some(d) = server_days
+            && d <= CERT_EXPIRY_WARN_DAYS
+        {
+            warnings.push(format!(
+                "pinned server TLS cert expires in {d} days — coordinate server cert renewal"
+            ));
+        }
+        let cert_warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         Ok(StatusSnapshot {
             mailbox_id: self.cfg.mailbox_id.clone(),
             profile: bundle.device_secrets.profile.clone(),
@@ -241,7 +266,71 @@ impl DaemonEngine {
             mailbox_url: bundle.mailbox_url.clone(),
             connection: conn,
             total_unread: self.store.total_unread_for_mailbox(&self.cfg.mailbox_id)?,
+            cert_days_remaining: client_days,
+            cert_warning,
         })
+    }
+
+    /// Zero-downtime rotation of this device's client mTLS certificate AND signed prekeys
+    /// (`SPK_dh` + `SPK_pq`, keeping prior SPKs for in-flight offline handshakes).
+    ///
+    /// 1. Signs `canonical_rotate_cert_bytes(device_id, new_fp)` with `IK_sign` and calls
+    ///    `POST /v1/devices/rotate-cert` (server keeps old cert accepted for 10 min grace).
+    /// 2. Hot-swaps the live `MailboxClient` TLS identity in-place (zero daemon restart).
+    /// 3. Rotates `SPK` and uploads the fresh signed `PrekeyBundle` over the NEW mTLS cert,
+    ///    proving live connectivity before persisting the updated secret bundle to `KeyStore`.
+    pub async fn rotate_device_credentials(
+        &self,
+    ) -> anyhow::Result<(Sha256Hex, u32, Option<i64>)> {
+        let (device_id, new_cert_pem, new_key_pem, new_fp, sig) = {
+            let bundle = self.secrets.lock().await;
+            let device_id = bundle.device_secrets.device_id;
+            let (new_cert_pem, new_key_pem) = generate_client_tls_cert(device_id)?;
+            let new_der = rustls_pki_types::CertificateDer::from_pem_slice(new_cert_pem.as_bytes())
+                .map_err(|e| anyhow::anyhow!("generated invalid cert PEM: {e}"))?;
+            let new_fp = oc_crypto::sha256_digest_hex(new_der.as_ref());
+            let signable = canonical_rotate_cert_bytes(device_id, &new_fp);
+            let sig = bundle.device_secrets.sign(&signable);
+            (device_id, new_cert_pem, new_key_pem, new_fp, sig)
+        };
+
+        let _rot = self
+            .client
+            .rotate_cert(&RotateCertRequest {
+                new_tls_cert_pem: new_cert_pem.clone(),
+                signature: sig,
+            })
+            .await?;
+
+        self.client
+            .swap_client_tls_cert(new_cert_pem.clone(), new_key_pem.clone())?;
+
+        let (updated_bundle, prekey_bundle, new_spk_id) = {
+            let mut guard = self.secrets.lock().await;
+            guard.client_tls_cert_pem = new_cert_pem.clone();
+            guard.client_tls_key_pem = new_key_pem;
+            guard.device_secrets.rotate_signed_prekey()?;
+            let (pb, max_opk) = guard
+                .device_secrets
+                .prekey_bundle_new_opks(Some(new_cert_pem.clone()));
+            guard.device_secrets.uploaded_up_to_opk_id = max_opk;
+            let spk_id = guard.device_secrets.spk_id;
+            (guard.clone(), pb, spk_id)
+        };
+
+        self.keystore.save(&updated_bundle).await?;
+        // Upload fresh SPK bundle over the NEW mTLS client certificate!
+        self.client.put_prekey_bundle(&prekey_bundle).await?;
+
+        let days = oc_crypto::cert_days_remaining(&new_cert_pem, now_millis() / 1000);
+        tracing::info!(
+            %device_id,
+            new_tls_cert_fp = %new_fp,
+            spk_id = new_spk_id,
+            days_remaining = ?days,
+            "completed zero-downtime client TLS cert & signed prekey rotation"
+        );
+        Ok((new_fp, new_spk_id, days))
     }
 
     /// Explicitly pins a peer's (or own additional) device after validating key encodings,

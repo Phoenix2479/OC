@@ -1,0 +1,39 @@
+[Unit]
+Description=OC Blind Encrypted Mailbox Server (loopback proxy mode)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=oc-server
+Group=oc-server
+Environment=OC_PROFILE_QUOTA_MB=50
+ExecStart=/usr/bin/oc-server --state /var/lib/oc-server serve --bind 127.0.0.1:8444 --proxy-mode
+Restart=on-failure
+RestartSec=3
+
+# Strict filesystem & privilege sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/oc-server
+UMask=0077
+
+# Resource guardrails
+MemoryMax=128M
+TasksMax=64
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

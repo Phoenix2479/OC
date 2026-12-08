@@ -19,8 +19,8 @@ use oc_proto::{
     GrantPermitRequest, GroupRoster, HTTP_AUTH_DEVICE_HEADER, HTTP_AUTH_MAX_SKEW_SECS,
     HTTP_AUTH_SIGNATURE_HEADER, HTTP_AUTH_TIMESTAMP_HEADER, HTTP_MEDIA_PERMIT_HEADER,
     InboxResponse, InviteRequest, MAX_MEDIA_BLOB_BYTES, MessageId, PermitId, PrekeyBundle,
-    ProfileName, ReceiptsRequest, ReceiptsResponse, SendMessageRequest, ServerStreamEvent,
-    Sha256Hex, canonical_http_auth_bytes,
+    ProfileName, ReceiptsRequest, ReceiptsResponse, RotateCertRequest, SendMessageRequest,
+    ServerStreamEvent, Sha256Hex, canonical_http_auth_bytes,
 };
 use rustls::ServerConfig;
 use serde::Deserialize;
@@ -78,6 +78,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/enroll/claim", post(enroll_claim))
         .route("/v1/keys/bundle", put(put_bundle))
         .route("/v1/roster", put(put_roster))
+        .route("/v1/devices/rotate-cert", post(rotate_device_cert))
         .route("/v1/devices/{device_id}/revoke", post(revoke_own_device))
         .route("/v1/keys/devices/{profile}", get(get_profile_devices))
         .route("/v1/contacts", get(get_contacts))
@@ -500,6 +501,20 @@ async fn put_roster(
         },
     );
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn rotate_device_cert(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Json(req): Json<RotateCertRequest>,
+) -> Result<impl IntoResponse, ServerError> {
+    let auth = authenticate(&state, &headers, &extensions).await?;
+    let store = Arc::clone(&state.store);
+    let res = tokio::task::spawn_blocking(move || store.rotate_device_cert(&auth, &req))
+        .await
+        .map_err(|e| ServerError::Storage(e.to_string()))??;
+    Ok(Json(res))
 }
 
 async fn revoke_own_device(
