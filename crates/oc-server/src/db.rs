@@ -8,12 +8,13 @@ use oc_crypto::encoding::random_bytes;
 use oc_crypto::identity::{decode_verifying_key, verify_ed25519};
 use oc_crypto::{sha256_digest_hex, validate_roster_entry_keys, verify_prekey_bundle};
 use oc_proto::{
-    AcceptInviteResponse, Address, ContactsResponse, ConversationId, ConversationKind,
+    AcceptInviteResponse, Address, BlobId, ContactsResponse, ConversationId, ConversationKind,
     ConversationSummaryWire, DeliveryStatus, DeviceBundlesResponse, DeviceId, DeviceRoster,
-    EmailAddress, EnrollClaimRequest, EnrollClaimResponse, EpochId, GroupRoster, InboxEnvelope,
-    IssueInviteCodeResponse, MAX_RECEIPT_BATCH, MessageId, MessageKind, OneTimePrekey, PermitId,
+    EmailAddress, EnrollClaimRequest, EnrollClaimResponse, EpochId, GrantPermitRequest,
+    GroupRoster, InboxEnvelope, IssueInviteCodeResponse, MAX_MEDIA_BLOB_BYTES, MAX_RECEIPT_BATCH,
+    MediaPermitWire, MessageId, MessageKind, OneTimePrekey, PermitId, PermitsResponse,
     PrekeyBundle, ProfileName, ReceiptItem, SendMessageRequest, SendMessageResponse, Sha256Hex,
-    StaleDevicesError, SuiteId, WrappedKeyEntry,
+    StaleDevicesError, SuiteId, UploadBlobResponse, WrappedKeyEntry,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use subtle::ConstantTimeEq;
@@ -258,6 +259,35 @@ impl MailboxStore {
                 last_error TEXT,
                 created_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS media_permits (
+                permit_id TEXT PRIMARY KEY,
+                grantor TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                epoch TEXT NOT NULL,
+                allow_file INTEGER NOT NULL,
+                allow_voice INTEGER NOT NULL,
+                online_only INTEGER NOT NULL DEFAULT 0,
+                max_bytes INTEGER,
+                created_at INTEGER NOT NULL,
+                UNIQUE(grantor, sender)
+            );
+
+            CREATE TABLE IF NOT EXISTS media_blobs (
+                blob_id TEXT PRIMARY KEY,
+                uploader_profile TEXT NOT NULL,
+                uploader_device TEXT NOT NULL REFERENCES devices(id),
+                permit_id TEXT NOT NULL,
+                message_sender TEXT,
+                message_id TEXT,
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                ciphertext BLOB NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_media_blobs_permit ON media_blobs(permit_id);
+            CREATE INDEX IF NOT EXISTS idx_media_blobs_expires ON media_blobs(expires_at);
             ",
         )?;
         Ok(())
@@ -937,6 +967,20 @@ impl MailboxStore {
             "DELETE FROM approvals WHERE (owner = ?1 AND peer = ?2) OR (owner = ?2 AND peer = ?1)",
             params![profile.as_str(), peer.as_str()],
         )?;
+        // Also revoke any directional media permits & delete their encrypted blobs between this pair.
+        tx.execute(
+            "DELETE FROM media_blobs
+             WHERE permit_id IN (
+                 SELECT permit_id FROM media_permits
+                 WHERE (grantor = ?1 AND sender = ?2) OR (grantor = ?2 AND sender = ?1)
+             )",
+            params![profile.as_str(), peer.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM media_permits
+             WHERE (grantor = ?1 AND sender = ?2) OR (grantor = ?2 AND sender = ?1)",
+            params![profile.as_str(), peer.as_str()],
+        )?;
 
         let targets = ContactNotifyTargets {
             own_devices: active_devices_for_profile(&tx, profile)?,
@@ -1477,22 +1521,378 @@ impl MailboxStore {
         ))
     }
 
+    /// Grants (or replaces with a fresh `PermitId`) a directional media permit allowing `sender`
+    /// to send `File` and/or `Voice` messages to `grantor` under their active mutual DM epoch.
+    pub fn grant_media_permit(
+        &self,
+        grantor: &ProfileName,
+        sender: &ProfileName,
+        req: &GrantPermitRequest,
+    ) -> Result<(MediaPermitWire, ContactNotifyTargets), ServerError> {
+        if grantor == sender {
+            return Err(ServerError::BadRequest(
+                "cannot grant a media permit to yourself".into(),
+            ));
+        }
+        if !req.allow_file && !req.allow_voice {
+            return Err(ServerError::BadRequest(
+                "permit must allow file and/or voice (use revoke to disable)".into(),
+            ));
+        }
+        if let Some(cap) = req.max_bytes
+            && (cap == 0 || cap as usize > MAX_MEDIA_BLOB_BYTES)
+        {
+            return Err(ServerError::BadRequest(format!(
+                "max_bytes must be between 1 and {MAX_MEDIA_BLOB_BYTES}"
+            )));
+        }
+
+        let now = now_unix();
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let active = active_relationships_in_conn(&tx, grantor)?;
+        let Some(&epoch) = active.get(sender) else {
+            return Err(ServerError::Forbidden(
+                "mutual approved contact relationship required before granting a media permit"
+                    .into(),
+            ));
+        };
+
+        if let Some(old_permit) = tx
+            .query_row(
+                "SELECT permit_id FROM media_permits WHERE grantor = ?1 AND sender = ?2",
+                params![grantor.as_str(), sender.as_str()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            purge_permit_messages(&tx, &old_permit, now)?;
+            tx.execute(
+                "DELETE FROM media_blobs WHERE permit_id = ?1",
+                params![old_permit],
+            )?;
+            tx.execute(
+                "DELETE FROM media_permits WHERE permit_id = ?1",
+                params![old_permit],
+            )?;
+        }
+
+        let permit_id = PermitId::new_v4();
+        tx.execute(
+            "INSERT INTO media_permits(
+                permit_id, grantor, sender, epoch, allow_file, allow_voice, online_only, max_bytes, created_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                permit_id.to_string(),
+                grantor.as_str(),
+                sender.as_str(),
+                epoch.to_string(),
+                i64::from(req.allow_file),
+                i64::from(req.allow_voice),
+                i64::from(req.online_only),
+                req.max_bytes.map(|v| v as i64),
+                now
+            ],
+        )?;
+
+        let targets = ContactNotifyTargets {
+            own_devices: active_devices_for_profile(&tx, grantor)?,
+            peer_devices: active_devices_for_profile(&tx, sender)?,
+        };
+        tx.commit()?;
+
+        Ok((
+            MediaPermitWire {
+                permit_id,
+                grantor: grantor.clone(),
+                sender: sender.clone(),
+                epoch,
+                allow_file: req.allow_file,
+                allow_voice: req.allow_voice,
+                online_only: req.online_only,
+                max_bytes: req.max_bytes,
+                created_at: now,
+            },
+            targets,
+        ))
+    }
+
+    /// Revokes `sender`'s directional media permit from `grantor`, immediately cancelling any
+    /// undelivered media envelopes and deleting their encrypted blobs.
+    pub fn revoke_media_permit(
+        &self,
+        grantor: &ProfileName,
+        sender: &ProfileName,
+    ) -> Result<ContactNotifyTargets, ServerError> {
+        let now = now_unix();
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if let Some(old_permit) = tx
+            .query_row(
+                "SELECT permit_id FROM media_permits WHERE grantor = ?1 AND sender = ?2",
+                params![grantor.as_str(), sender.as_str()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            purge_permit_messages(&tx, &old_permit, now)?;
+            tx.execute(
+                "DELETE FROM media_blobs WHERE permit_id = ?1",
+                params![old_permit],
+            )?;
+            tx.execute(
+                "DELETE FROM media_permits WHERE permit_id = ?1",
+                params![old_permit],
+            )?;
+        }
+
+        let targets = ContactNotifyTargets {
+            own_devices: active_devices_for_profile(&tx, grantor)?,
+            peer_devices: active_devices_for_profile(&tx, sender)?,
+        };
+        tx.commit()?;
+        Ok(targets)
+    }
+
+    /// Lists all active directional media permits granted by or to `profile`.
+    pub fn list_media_permits(
+        &self,
+        profile: &ProfileName,
+    ) -> Result<PermitsResponse, ServerError> {
+        let conn = self.connect()?;
+        let load = |col: &str| -> Result<Vec<MediaPermitWire>, ServerError> {
+            let sql = format!(
+                "SELECT permit_id, grantor, sender, epoch, allow_file, allow_voice, online_only, max_bytes, created_at
+                 FROM media_permits WHERE {col} = ?1 ORDER BY created_at DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![profile.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, i64>(8)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (pid, g, s, ep, af, av, oo, mb, ca) = row?;
+                out.push(MediaPermitWire {
+                    permit_id: pid
+                        .parse()
+                        .map_err(|_| ServerError::Storage("corrupt permit_id".into()))?,
+                    grantor: ProfileName::parse(g)?,
+                    sender: ProfileName::parse(s)?,
+                    epoch: ep
+                        .parse()
+                        .map_err(|_| ServerError::Storage("corrupt epoch".into()))?,
+                    allow_file: af != 0,
+                    allow_voice: av != 0,
+                    online_only: oo != 0,
+                    max_bytes: mb.map(|v| v.max(0) as u64),
+                    created_at: ca,
+                });
+            }
+            Ok(out)
+        };
+        Ok(PermitsResponse {
+            granted_by_me: load("grantor")?,
+            granted_to_me: load("sender")?,
+        })
+    }
+
+    /// Stores an encrypted out-of-band media blob (`PUT /v1/blobs/{blob_id}`) authorized by an
+    /// active directional permit and counted against the uploader's pending storage quota.
+    pub fn put_media_blob(
+        &self,
+        auth: &AuthenticatedDevice,
+        blob_id: BlobId,
+        permit_id: PermitId,
+        ciphertext: &[u8],
+    ) -> Result<UploadBlobResponse, ServerError> {
+        if ciphertext.is_empty() {
+            return Err(ServerError::BadRequest("media blob must not be empty".into()));
+        }
+        if ciphertext.len() > MAX_MEDIA_BLOB_BYTES {
+            return Err(ServerError::PayloadTooLarge(format!(
+                "media blob exceeds {MAX_MEDIA_BLOB_BYTES} byte limit"
+            )));
+        }
+
+        let now = now_unix();
+        let sha256 = sha256_digest_hex(ciphertext);
+        let size_bytes = ciphertext.len() as i64;
+
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if let Some((old_dev, old_sha, old_size)) = tx
+            .query_row(
+                "SELECT uploader_device, sha256, size_bytes FROM media_blobs WHERE blob_id = ?1",
+                params![blob_id.to_string()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+            )
+            .optional()?
+        {
+            if old_dev == auth.device_id.to_string() && old_sha == sha256.as_str() {
+                return Ok(UploadBlobResponse {
+                    blob_id,
+                    size_bytes: old_size as u64,
+                    sha256,
+                });
+            }
+            return Err(ServerError::Conflict(
+                "blob_id already exists with different contents".into(),
+            ));
+        }
+
+        let permit_row: Option<(String, String, Option<i64>)> = tx
+            .query_row(
+                "SELECT grantor, epoch, max_bytes FROM media_permits
+                 WHERE permit_id = ?1 AND sender = ?2",
+                params![permit_id.to_string(), auth.profile.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((grantor_str, permit_epoch, max_bytes)) = permit_row else {
+            return Err(ServerError::Forbidden(
+                "no active directional media permit for this upload".into(),
+            ));
+        };
+        let grantor = ProfileName::parse(grantor_str)?;
+        let active = active_relationships_in_conn(&tx, &auth.profile)?;
+        if active.get(&grantor).map(|e| e.to_string()).as_deref() != Some(permit_epoch.as_str()) {
+            return Err(ServerError::Forbidden(
+                "media permit no longer matches active relationship epoch".into(),
+            ));
+        }
+        if let Some(cap) = max_bytes
+            && size_bytes > cap
+        {
+            return Err(ServerError::PayloadTooLarge(format!(
+                "media blob exceeds recipient permit max_bytes ({cap})"
+            )));
+        }
+
+        let used_msgs: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(payload_bytes), 0) FROM messages
+             WHERE sender_profile = ?1 AND purged = 0",
+            params![auth.profile.as_str()],
+            |r| r.get(0),
+        )?;
+        let used_blobs: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM media_blobs
+             WHERE uploader_profile = ?1 AND expires_at > ?2",
+            params![auth.profile.as_str(), now],
+            |r| r.get(0),
+        )?;
+        if used_msgs + used_blobs + size_bytes > self.profile_quota_bytes {
+            return Err(ServerError::PayloadTooLarge(
+                "per-profile pending mailbox storage quota exceeded".into(),
+            ));
+        }
+
+        tx.execute(
+            "INSERT INTO media_blobs(
+                blob_id, uploader_profile, uploader_device, permit_id, message_sender, message_id,
+                sha256, size_bytes, ciphertext, created_at, expires_at
+             ) VALUES(?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                blob_id.to_string(),
+                auth.profile.as_str(),
+                auth.device_id.to_string(),
+                permit_id.to_string(),
+                sha256.as_str(),
+                size_bytes,
+                ciphertext,
+                now,
+                now + 3600
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(UploadBlobResponse {
+            blob_id,
+            size_bytes: size_bytes as u64,
+            sha256,
+        })
+    }
+
+    /// Downloads an encrypted media blob (`GET /v1/blobs/{blob_id}`), strictly authorized to the
+    /// uploader or a target device listed on the bound message's `deliveries` table.
+    pub fn get_media_blob(
+        &self,
+        auth: &AuthenticatedDevice,
+        blob_id: BlobId,
+    ) -> Result<Vec<u8>, ServerError> {
+        let now = now_unix();
+        let conn = self.connect()?;
+        let row: Option<(String, Option<String>, Option<String>, Vec<u8>)> = conn
+            .query_row(
+                "SELECT uploader_profile, message_sender, message_id, ciphertext
+                 FROM media_blobs
+                 WHERE blob_id = ?1 AND expires_at > ?2",
+                params![blob_id.to_string(), now],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((uploader_profile, msg_sender, msg_id, ciphertext)) = row else {
+            return Err(ServerError::NotFound(
+                "media blob not found or expired".into(),
+            ));
+        };
+
+        if uploader_profile == auth.profile.as_str() {
+            return Ok(ciphertext);
+        }
+        if let (Some(ms), Some(mid)) = (msg_sender, msg_id) {
+            let allowed: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM deliveries
+                     WHERE device = ?1 AND sender = ?2 AND id = ?3 AND revoked = 0 AND expired = 0",
+                    params![auth.device_id.to_string(), ms, mid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if allowed.is_some() {
+                return Ok(ciphertext);
+            }
+        }
+        Err(ServerError::Forbidden(
+            "device is not authorized to download this media blob".into(),
+        ))
+    }
+
     /// Accepts an encrypted message (`POST /v1/messages`) with:
-    /// - Rejecting Milestone 2 media kinds (`File`/`Voice`) until permits exist,
+    /// - Directional media permit, online-only presence, and blob ownership enforcement for `File`/`Voice`,
     /// - Strict `self_sync == (target_profile == auth.profile)` check and >=1 recipient target,
     /// - Idempotent `(sender, id)` check including `suite_id`,
     /// - Atomic `409 StaleDevices` rejection if ANY target device is inactive/revoked,
-    /// - Full serialized payload accounting against the 50 MiB per-profile quota.
+    /// - Full serialized payload + media blob accounting against the 50 MiB per-profile quota.
     pub fn accept_message(
         &self,
         auth: &AuthenticatedDevice,
         req: &SendMessageRequest,
     ) -> Result<AcceptedMessageEffect, ServerError> {
-        if req.kind != MessageKind::Text {
-            return Err(ServerError::BadRequest(
-                "file and voice messages require Milestone 2 media permits".into(),
-            ));
-        }
+        self.accept_message_with_presence(auth, req, |_| true)
+    }
+
+    pub fn accept_message_with_presence<F>(
+        &self,
+        auth: &AuthenticatedDevice,
+        req: &SendMessageRequest,
+        is_any_online: F,
+    ) -> Result<AcceptedMessageEffect, ServerError>
+    where
+        F: Fn(&[DeviceId]) -> bool,
+    {
         req.validate()?;
         let body_bytes = STANDARD
             .decode(&req.encrypted_body)
@@ -1568,7 +1968,7 @@ impl MailboxStore {
             )
             .optional()?;
 
-        let Some((_conv_kind, active_epoch, is_active)) = conv_row else {
+        let Some((conv_kind, active_epoch, is_active)) = conv_row else {
             return Ok(AcceptedMessageEffect {
                 response: SendMessageResponse::Cancelled { cancelled: true },
                 envelopes_to_push: vec![],
@@ -1592,6 +1992,87 @@ impl MailboxStore {
             return Err(ServerError::Forbidden(
                 "sender is not a member of this conversation".into(),
             ));
+        }
+
+        let mut bound_blob: Option<(BlobId, bool)> = None;
+        if req.kind != MessageKind::Text {
+            if conv_kind != "dm" {
+                return Err(ServerError::Forbidden(
+                    "directional media permits apply to 1-on-1 conversations".into(),
+                ));
+            }
+            let Some(permit_id) = req.permit else {
+                return Err(ServerError::Forbidden("media permit required".into()));
+            };
+            let Some(blob_id) = req.blob_id else {
+                return Err(ServerError::BadRequest("blob_id required for media".into()));
+            };
+            let Some(peer_str) = members.iter().find(|m| m.as_str() != auth.profile.as_str())
+            else {
+                return Err(ServerError::Forbidden("no recipient found".into()));
+            };
+            let permit_row: Option<(String, i64, i64, i64)> = tx
+                .query_row(
+                    "SELECT epoch, allow_file, allow_voice, online_only
+                     FROM media_permits
+                     WHERE permit_id = ?1 AND grantor = ?2 AND sender = ?3",
+                    params![permit_id.to_string(), peer_str, auth.profile.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((permit_epoch, allow_file, allow_voice, online_only_int)) = permit_row else {
+                return Err(ServerError::Forbidden(
+                    "missing or revoked directional media permit from recipient".into(),
+                ));
+            };
+            if permit_epoch != active_epoch {
+                return Err(ServerError::Forbidden(
+                    "media permit does not match active conversation epoch".into(),
+                ));
+            }
+            if req.kind == MessageKind::File && allow_file == 0 {
+                return Err(ServerError::Forbidden(
+                    "recipient media permit does not allow file transfers".into(),
+                ));
+            }
+            if req.kind == MessageKind::Voice && allow_voice == 0 {
+                return Err(ServerError::Forbidden(
+                    "recipient media permit does not allow voice notes".into(),
+                ));
+            }
+            let online_only = online_only_int != 0;
+            if online_only {
+                let peer_prof = ProfileName::parse(peer_str.clone())?;
+                let peer_devs = active_devices_for_profile(&tx, &peer_prof)?;
+                if !is_any_online(&peer_devs) {
+                    return Err(ServerError::Conflict(
+                        "recipient_offline: recipient's media permit requires them to be online"
+                            .into(),
+                    ));
+                }
+            }
+            let blob_row: Option<(String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT uploader_device, permit_id, message_id
+                     FROM media_blobs WHERE blob_id = ?1 AND expires_at > ?2",
+                    params![blob_id.to_string(), now],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((up_dev, up_permit, existing_mid)) = blob_row else {
+                return Err(ServerError::BadRequest(
+                    "referenced media blob does not exist or expired".into(),
+                ));
+            };
+            if up_dev != auth.device_id.to_string()
+                || up_permit != permit_id.to_string()
+                || existing_mid.is_some()
+            {
+                return Err(ServerError::Forbidden(
+                    "media blob does not belong to this device/permit or is already bound".into(),
+                ));
+            }
+            bound_blob = Some((blob_id, online_only));
         }
 
         // 3. Atomic StaleDevices check + strict self_sync ownership verification.
@@ -1655,14 +2136,20 @@ impl MailboxStore {
             ));
         }
 
-        // 4. Enforce per-profile pending storage quota.
+        // 4. Enforce per-profile pending storage quota (messages + encrypted blobs).
         let used_bytes: i64 = tx.query_row(
             "SELECT COALESCE(SUM(payload_bytes), 0) FROM messages
              WHERE sender_profile = ?1 AND purged = 0",
             params![auth.profile.as_str()],
             |r| r.get(0),
         )?;
-        if used_bytes + payload_bytes > self.profile_quota_bytes {
+        let used_blobs: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM media_blobs
+             WHERE uploader_profile = ?1 AND expires_at > ?2",
+            params![auth.profile.as_str(), now],
+            |r| r.get(0),
+        )?;
+        if used_bytes + used_blobs + payload_bytes > self.profile_quota_bytes {
             return Err(ServerError::PayloadTooLarge(
                 "per-profile pending mailbox storage quota exceeded".into(),
             ));
@@ -1691,6 +2178,25 @@ impl MailboxStore {
             ],
         )?;
         let seq = tx.last_insert_rowid();
+
+        if let Some((blob_id, online_only)) = bound_blob {
+            let blob_ttl = if online_only {
+                now + 300
+            } else {
+                now + TOMBSTONE_RETENTION_SECS
+            };
+            tx.execute(
+                "UPDATE media_blobs
+                 SET message_sender = ?1, message_id = ?2, expires_at = ?3
+                 WHERE blob_id = ?4",
+                params![
+                    auth.device_id.to_string(),
+                    req.id.to_string(),
+                    blob_ttl,
+                    blob_id.to_string()
+                ],
+            )?;
+        }
 
         let mut envelopes_to_push = Vec::with_capacity(serialized_wrappers.len());
         for (entry, wrapped_json) in serialized_wrappers {
@@ -1751,6 +2257,7 @@ impl MailboxStore {
                AND d.received = 0 AND d.rejected = 0 AND d.revoked = 0 AND d.expired = 0
                AND m.purged = 0 AND m.expires_at > ?2
                AND c.active = 1 AND c.epoch = m.epoch
+               AND (m.permit IS NULL OR EXISTS (SELECT 1 FROM media_permits mp WHERE mp.permit_id = m.permit))
                AND m.seq > ?3
              ORDER BY m.seq ASC
              LIMIT ?4",
@@ -2000,6 +2507,10 @@ impl MailboxStore {
         tx.execute(
             "DELETE FROM mail_jobs WHERE status != 'pending' AND created_at <= ?1",
             params![tombstone_cutoff],
+        )?;
+        tx.execute(
+            "DELETE FROM media_blobs WHERE expires_at <= ?1",
+            params![now],
         )?;
 
         tx.commit()?;
@@ -2311,23 +2822,44 @@ fn purge_conversation_messages(
     Ok(())
 }
 
+fn purge_permit_messages(
+    tx: &Transaction<'_>,
+    permit_id: &str,
+    now: i64,
+) -> Result<(), ServerError> {
+    tx.execute(
+        "UPDATE deliveries SET wrapped_key_json = NULL
+         WHERE (sender, id) IN (
+             SELECT sender, id FROM messages
+             WHERE permit = ?1 AND purged = 0
+         ) AND received = 0",
+        params![permit_id],
+    )?;
+    tx.execute(
+        "UPDATE messages SET encrypted_body = NULL, payload_bytes = 0, purged = 1, purged_at = ?2
+         WHERE permit = ?1 AND purged = 0",
+        params![permit_id, now],
+    )?;
+    Ok(())
+}
+
 fn compute_receipt_status(
     conn: &Connection,
     sender: DeviceId,
     mid: MessageId,
 ) -> Result<Option<DeliveryStatus>, ServerError> {
-    let msg_row: Option<(String, String, i64, String)> = conn
+    let msg_row: Option<(String, String, i64, String, Option<String>)> = conn
         .query_row(
-            "SELECT m.conversation_id, m.epoch, c.active, c.epoch
+            "SELECT m.conversation_id, m.epoch, c.active, c.epoch, m.permit
              FROM messages m
              JOIN conversations c ON c.id = m.conversation_id
              WHERE m.sender = ?1 AND m.id = ?2",
             params![sender.to_string(), mid.to_string()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
 
-    let Some((_conv_id, msg_epoch, conv_active, cur_epoch)) = msg_row else {
+    let Some((_conv_id, msg_epoch, conv_active, cur_epoch, msg_permit)) = msg_row else {
         return Ok(None);
     };
 
@@ -2346,6 +2878,18 @@ fn compute_receipt_status(
     }
     if conv_active == 0 || cur_epoch != msg_epoch {
         return Ok(Some(DeliveryStatus::Cancelled));
+    }
+    if let Some(ref pid) = msg_permit {
+        let permit_alive: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM media_permits WHERE permit_id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if permit_alive.is_none() {
+            return Ok(Some(DeliveryStatus::Cancelled));
+        }
     }
     let non_revoked: Vec<_> = rows.iter().filter(|(_, _, rev, _)| *rev == 0).collect();
     if !rows.is_empty() && non_revoked.is_empty() {

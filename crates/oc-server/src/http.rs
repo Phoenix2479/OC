@@ -15,11 +15,12 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use oc_proto::{
-    AcceptInviteRequest, ConversationId, DeviceId, DeviceRoster, EnrollClaimRequest, GroupRoster,
-    HTTP_AUTH_DEVICE_HEADER, HTTP_AUTH_MAX_SKEW_SECS, HTTP_AUTH_SIGNATURE_HEADER,
-    HTTP_AUTH_TIMESTAMP_HEADER, InboxResponse, InviteRequest, MessageId, PrekeyBundle, ProfileName,
-    ReceiptsRequest, ReceiptsResponse, SendMessageRequest, ServerStreamEvent, Sha256Hex,
-    canonical_http_auth_bytes,
+    AcceptInviteRequest, BlobId, ConversationId, DeviceId, DeviceRoster, EnrollClaimRequest,
+    GrantPermitRequest, GroupRoster, HTTP_AUTH_DEVICE_HEADER, HTTP_AUTH_MAX_SKEW_SECS,
+    HTTP_AUTH_SIGNATURE_HEADER, HTTP_AUTH_TIMESTAMP_HEADER, HTTP_MEDIA_PERMIT_HEADER,
+    InboxResponse, InviteRequest, MAX_MEDIA_BLOB_BYTES, MessageId, PermitId, PrekeyBundle,
+    ProfileName, ReceiptsRequest, ReceiptsResponse, SendMessageRequest, ServerStreamEvent,
+    Sha256Hex, canonical_http_auth_bytes,
 };
 use rustls::ServerConfig;
 use serde::Deserialize;
@@ -85,6 +86,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/invites", post(create_invite))
         .route("/v1/invites/code", post(create_invite_code))
         .route("/v1/invites/accept", post(accept_invite))
+        .route("/v1/permits", get(list_permits))
+        .route("/v1/permits/{sender}/grant", post(grant_permit))
+        .route("/v1/permits/{sender}/revoke", post(revoke_permit))
+        .route("/v1/blobs/{blob_id}", put(put_blob).get(get_blob))
         .route(
             "/v1/conversations",
             get(list_conversations).post(create_group_conversation),
@@ -97,7 +102,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/receipts", post(post_receipts))
         .route("/v1/stream", get(ws_stream))
         .layer(middleware::from_fn(capture_request_auth_meta))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(MAX_MEDIA_BLOB_BYTES))
         .with_state(state)
 }
 
@@ -121,9 +126,14 @@ async fn capture_request_auth_meta(req: Request<Body>, next: Next) -> Result<Res
     }
 
     let (mut parts, body) = req.into_parts();
-    let bytes = axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES)
+    let max_body = if path_and_query.starts_with("/v1/blobs/") {
+        MAX_MEDIA_BLOB_BYTES
+    } else {
+        MAX_REQUEST_BODY_BYTES
+    };
+    let bytes = axum::body::to_bytes(body, max_body)
         .await
-        .map_err(|_| ServerError::PayloadTooLarge("request body exceeds 2 MiB limit".into()))?;
+        .map_err(|_| ServerError::PayloadTooLarge("request body exceeds size limit".into()))?;
     let body_sha256 = oc_crypto::sha256_digest_hex(&bytes).as_str().to_owned();
     parts.extensions.insert(RequestAuthMeta {
         method,
@@ -747,6 +757,119 @@ async fn update_group_roster(
     Ok(Json(summary))
 }
 
+async fn list_permits(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+) -> Result<impl IntoResponse, ServerError> {
+    let auth = authenticate(&state, &headers, &extensions).await?;
+    let store = Arc::clone(&state.store);
+    let permits = tokio::task::spawn_blocking(move || store.list_media_permits(&auth.profile))
+        .await
+        .map_err(|e| ServerError::Storage(e.to_string()))??;
+    Ok(Json(permits))
+}
+
+async fn grant_permit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Path(sender_raw): Path<String>,
+    Json(req): Json<GrantPermitRequest>,
+) -> Result<impl IntoResponse, ServerError> {
+    let auth = authenticate(&state, &headers, &extensions).await?;
+    let sender = ProfileName::parse(sender_raw)?;
+    let grantor = auth.profile.clone();
+    let sender_clone = sender.clone();
+    let store = Arc::clone(&state.store);
+    let (permit, targets) =
+        tokio::task::spawn_blocking(move || store.grant_media_permit(&grantor, &sender_clone, &req))
+            .await
+            .map_err(|e| ServerError::Storage(e.to_string()))??;
+
+    let ev = ServerStreamEvent::PermitUpdated {
+        grantor: auth.profile,
+        sender,
+        permit_id: Some(permit.permit_id),
+    };
+    state.hub.notify_devices(&targets.own_devices, ev.clone());
+    state.hub.notify_devices(&targets.peer_devices, ev);
+    Ok(Json(permit))
+}
+
+async fn revoke_permit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Path(sender_raw): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    let auth = authenticate(&state, &headers, &extensions).await?;
+    let sender = ProfileName::parse(sender_raw)?;
+    let grantor = auth.profile.clone();
+    let sender_clone = sender.clone();
+    let store = Arc::clone(&state.store);
+    let targets =
+        tokio::task::spawn_blocking(move || store.revoke_media_permit(&grantor, &sender_clone))
+            .await
+            .map_err(|e| ServerError::Storage(e.to_string()))??;
+
+    let ev = ServerStreamEvent::PermitUpdated {
+        grantor: auth.profile,
+        sender,
+        permit_id: None,
+    };
+    state.hub.notify_devices(&targets.own_devices, ev.clone());
+    state.hub.notify_devices(&targets.peer_devices, ev);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn put_blob(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Path(blob_raw): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse, ServerError> {
+    let auth = authenticate(&state, &headers, &extensions).await?;
+    let blob_id: BlobId = blob_raw
+        .parse()
+        .map_err(|_| ServerError::BadRequest("invalid blob UUID".into()))?;
+    let permit_raw = headers
+        .get(HTTP_MEDIA_PERMIT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ServerError::Forbidden("missing X-OC-Permit header".into()))?;
+    let permit_id: PermitId = permit_raw
+        .parse()
+        .map_err(|_| ServerError::BadRequest("invalid X-OC-Permit UUID".into()))?;
+
+    let store = Arc::clone(&state.store);
+    let res =
+        tokio::task::spawn_blocking(move || store.put_media_blob(&auth, blob_id, permit_id, &body))
+            .await
+            .map_err(|e| ServerError::Storage(e.to_string()))??;
+    Ok(Json(res))
+}
+
+async fn get_blob(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Path(blob_raw): Path<String>,
+) -> Result<impl IntoResponse, ServerError> {
+    let auth = authenticate(&state, &headers, &extensions).await?;
+    let blob_id: BlobId = blob_raw
+        .parse()
+        .map_err(|_| ServerError::BadRequest("invalid blob UUID".into()))?;
+    let store = Arc::clone(&state.store);
+    let bytes = tokio::task::spawn_blocking(move || store.get_media_blob(&auth, blob_id))
+        .await
+        .map_err(|e| ServerError::Storage(e.to_string()))??;
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+        bytes,
+    ))
+}
+
 async fn post_message(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -755,9 +878,14 @@ async fn post_message(
 ) -> Result<impl IntoResponse, ServerError> {
     let auth = authenticate(&state, &headers, &extensions).await?;
     let store = Arc::clone(&state.store);
-    let effect = tokio::task::spawn_blocking(move || store.accept_message(&auth, &req))
-        .await
-        .map_err(|e| ServerError::Storage(e.to_string()))??;
+    let hub_check = Arc::clone(&state.hub);
+    let effect = tokio::task::spawn_blocking(move || {
+        store.accept_message_with_presence(&auth, &req, move |devs| {
+            hub_check.is_any_device_online(devs)
+        })
+    })
+    .await
+    .map_err(|e| ServerError::Storage(e.to_string()))??;
 
     for (target_device, envelope) in effect.envelopes_to_push {
         state.hub.notify_device(

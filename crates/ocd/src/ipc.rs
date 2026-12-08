@@ -350,6 +350,73 @@ async fn dispatch_command(hub: &Arc<DaemonHub>, req: IpcRequest) -> IpcResponse 
                     .await
                     .map(|()| IpcResponseData::Ok)
             }
+            IpcCommand::GrantMediaPermit {
+                sender,
+                allow_file,
+                allow_voice,
+                online_only,
+                max_bytes,
+            } => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine
+                    .grant_media_permit(&sender, allow_file, allow_voice, online_only, max_bytes)
+                    .await
+                    .map(IpcResponseData::Permit)
+            }
+            IpcCommand::RevokeMediaPermit { sender } => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine
+                    .revoke_media_permit(&sender)
+                    .await
+                    .map(|()| IpcResponseData::Ok)
+            }
+            IpcCommand::ListMediaPermits => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine
+                    .list_media_permits()
+                    .await
+                    .map(IpcResponseData::Permits)
+            }
+            IpcCommand::SendMedia {
+                conversation_id,
+                kind,
+                path,
+                duration_ms,
+                caption,
+                reply_to,
+            } => {
+                let engine = hub.engine_for_conversation(conversation_id).await?;
+                engine
+                    .send_media(
+                        conversation_id,
+                        kind,
+                        Path::new(&path),
+                        duration_ms,
+                        caption,
+                        reply_to,
+                    )
+                    .await
+                    .map(|id| IpcResponseData::Queued { id })
+            }
+            IpcCommand::DownloadMedia {
+                message_id,
+                output_dir,
+            } => {
+                let row = hub
+                    .store()
+                    .get_media_attachment(message_id)?
+                    .ok_or_else(|| anyhow::anyhow!("no media attachment found for {message_id}"))?;
+                let engine = hub.engine_for(Some(&row.mailbox_id)).await?;
+                let out_path = output_dir.as_deref().map(Path::new);
+                let (saved, meta) = engine.download_media(message_id, out_path).await?;
+                Ok(IpcResponseData::MediaSaved {
+                    message_id,
+                    path: saved.display().to_string(),
+                    filename: meta.filename,
+                    mime_type: meta.mime_type,
+                    size_bytes: meta.size_bytes,
+                })
+            }
             IpcCommand::Subscribe => Ok(IpcResponseData::Ok),
         }
     }

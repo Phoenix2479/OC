@@ -1,14 +1,17 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use oc_proto::{
-    Address, BodyAadContext, ConversationId, DeviceId, EpochId, InboxEnvelope, MessageId,
+    Address, BlobId, BodyAadContext, ConversationId, DeviceId, EpochId, InboxEnvelope, MessageId,
     MessageKind, PermitId, PlaintextFrame, PqxdhInitHeader, Sha256Hex, SuiteId, WrappedKeyEntry,
     WrapperAadContext,
 };
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::encoding::{b64std_decode, b64std_encode, random_bytes, sha256_bytes, sha256_hex};
+use crate::encoding::{
+    b64std_decode, b64std_encode, b64url_decode_fixed, b64url_encode, random_bytes, sha256_bytes,
+    sha256_hex,
+};
 use crate::error::CryptoError;
 use crate::ratchet::RatchetSession;
 
@@ -250,4 +253,76 @@ pub fn decrypt_inbox_envelope(
 /// Computes the canonical SHA-256 hex digest of raw bytes (exported for server/cert pin checks).
 pub fn sha256_digest_hex(data: &[u8]) -> Sha256Hex {
     sha256_hex(data)
+}
+
+/// Encrypted out-of-band media blob (Phase 2C) ready for blind upload to `PUT /v1/blobs/{blob_id}`.
+pub struct EncryptedMediaBlob {
+    pub blob_key_b64: String,
+    pub ciphertext: Vec<u8>,
+    pub sha256: Sha256Hex,
+}
+
+fn media_blob_aad(blob_id: BlobId, permit_id: PermitId) -> Vec<u8> {
+    format!("OC-v1-MEDIA-BLOB:{blob_id}:{permit_id}").into_bytes()
+}
+
+/// Encrypts raw media bytes (original-quality photo, file, or Opus voice note) under a fresh
+/// single-use 32-byte ChaCha20-Poly1305 key bound to `(blob_id, permit_id)`.
+pub fn encrypt_media_blob(
+    blob_id: BlobId,
+    permit_id: PermitId,
+    plaintext: &[u8],
+) -> Result<EncryptedMediaBlob, CryptoError> {
+    let key = Zeroizing::new(random_bytes::<32>()?);
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
+    let nonce = Nonce::from([0u8; 12]);
+    let aad = media_blob_aad(blob_id, permit_id);
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CryptoError::EncryptFailed)?;
+    let sha256 = sha256_hex(&ciphertext);
+    Ok(EncryptedMediaBlob {
+        blob_key_b64: b64url_encode(key.as_slice()),
+        ciphertext,
+        sha256,
+    })
+}
+
+/// Verifies `SHA-256(ciphertext) == expected_sha256` in constant time, then decrypts the media
+/// blob under `(blob_id, permit_id)` AAD.
+pub fn decrypt_media_blob(
+    blob_id: BlobId,
+    permit_id: PermitId,
+    blob_key_b64: &str,
+    expected_sha256: &Sha256Hex,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let actual_hex = sha256_hex(ciphertext);
+    if !bool::from(
+        actual_hex
+            .as_str()
+            .as_bytes()
+            .ct_eq(expected_sha256.as_str().as_bytes()),
+    ) {
+        return Err(CryptoError::BodyHashMismatch);
+    }
+    let key = Zeroizing::new(b64url_decode_fixed::<32>(blob_key_b64)?);
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
+    let nonce = Nonce::from([0u8; 12]);
+    let aad = media_blob_aad(blob_id, permit_id);
+    cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CryptoError::DecryptFailed)
 }

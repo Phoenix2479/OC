@@ -12,6 +12,13 @@ pub const MAX_WRAPPED_KEYS: usize = 256;
 /// Maximum number of members in a Milestone 1 small group conversation.
 pub const MAX_GROUP_MEMBERS: usize = 50;
 
+/// Maximum encrypted media blob size accepted by `oc-server` by default (25 MiB).
+/// Preserves original-quality photos and Opus voice notes without forced downscaling.
+pub const MAX_MEDIA_BLOB_BYTES: usize = 25 * 1024 * 1024;
+
+/// Maximum UTF-8 byte length of a sanitized media attachment filename.
+pub const MAX_MEDIA_FILENAME_BYTES: usize = 128;
+
 /// Versioned end-to-end encryption cipher suite identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
@@ -93,4 +100,58 @@ pub fn validate_chat_text(text: &str) -> Result<(), ProtoError> {
         ));
     }
     Ok(())
+}
+
+/// Strictly validates a media attachment filename against path traversal (`..`, `/`, `\`),
+/// hidden dotfiles (leading `.`), control characters, and oversize names.
+pub fn validate_media_filename(name: &str) -> Result<(), ProtoError> {
+    if name.is_empty() || name.len() > MAX_MEDIA_FILENAME_BYTES {
+        return Err(ProtoError::InvalidEnvelope(format!(
+            "media filename must be 1..={MAX_MEDIA_FILENAME_BYTES} bytes"
+        )));
+    }
+    if name.starts_with('.') || name.contains("..") || name.contains('/') || name.contains('\\') {
+        return Err(ProtoError::InvalidEnvelope(
+            "media filename contains forbidden path or dotfile sequence".into(),
+        ));
+    }
+    if name.chars().any(|c| {
+        let cp = c as u32;
+        cp < 32 || (127..=159).contains(&cp)
+    }) {
+        return Err(ProtoError::InvalidEnvelope(
+            "media filename contains disallowed control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Sanitizes an arbitrary filename/path into a safe leaf filename guaranteed to pass
+/// [`validate_media_filename`] (never containing `/`, `\`, `..`, leading `.`, or control chars).
+pub fn sanitize_media_filename(raw: &str) -> String {
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = leaf
+        .chars()
+        .filter(|&c| {
+            let cp = c as u32;
+            cp >= 32 && !(127..=159).contains(&cp) && c != '/' && c != '\\'
+        })
+        .collect();
+    let collapsed = cleaned.replace("..", "_");
+    let trimmed = collapsed.trim_start_matches('.').trim();
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > MAX_MEDIA_FILENAME_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty()
+        || out.chars().all(|c| c == '_' || c == '.')
+        || validate_media_filename(&out).is_err()
+    {
+        "attachment.bin".to_owned()
+    } else {
+        out
+    }
 }

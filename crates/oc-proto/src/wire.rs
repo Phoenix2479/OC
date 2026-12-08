@@ -6,12 +6,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ProtoError;
 use crate::id::{
-    Address, ClaimId, ConversationId, DeviceId, EmailAddress, EpochId, MessageId, PermitId,
+    Address, BlobId, ClaimId, ConversationId, DeviceId, EmailAddress, EpochId, MessageId, PermitId,
     ProfileName, Sha256Hex,
 };
 use crate::roster::{DeviceRoster, GroupRoster, PrekeyBundle};
 use crate::validate::{
     ConversationKind, DeliveryStatus, MAX_WRAPPED_KEYS, MessageKind, SuiteId, validate_chat_text,
+    validate_media_filename,
 };
 
 /// Inner plaintext frame serialized inside Layer A (`encrypted_body`).
@@ -35,6 +36,51 @@ pub const ML_KEM_768_CT_BYTES: usize = 1088;
 /// `content_key (32B) || body_hash (32B) || Poly1305 tag (16B) = 80B`.
 pub const WRAPPED_KEY_CT_BYTES: usize = 80;
 
+/// E2EE metadata serialized inside `PlaintextFrame.body` for `MessageKind::File` and `Voice`.
+///
+/// The mailbox server never sees `blob_key`, `filename`, `mime_type`, or `caption`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaAttachmentMeta {
+    pub blob_id: BlobId,
+    /// Base64url-encoded 32-byte single-use ChaCha20-Poly1305 key decrypting the blob.
+    pub blob_key: String,
+    /// SHA-256 hex digest of the encrypted blob ciphertext stored on `oc-server`.
+    pub blob_sha256: Sha256Hex,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
+
+impl MediaAttachmentMeta {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        validate_media_filename(&self.filename)?;
+        check_b64url_len(&self.blob_key, 32, "media.blob_key")?;
+        if self.mime_type.is_empty()
+            || self.mime_type.len() > 128
+            || !self.mime_type.contains('/')
+            || !self
+                .mime_type
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b';')
+        {
+            return Err(ProtoError::InvalidEnvelope("invalid media mime_type".into()));
+        }
+        if self.size_bytes == 0 {
+            return Err(ProtoError::InvalidEnvelope(
+                "media size_bytes must be > 0".into(),
+            ));
+        }
+        if let Some(ref cap) = self.caption {
+            validate_chat_text(cap)?;
+        }
+        Ok(())
+    }
+}
+
 impl PlaintextFrame {
     pub fn text(sent_at_ms: i64, body: String, reply_to: Option<MessageId>) -> Result<Self, ProtoError> {
         validate_chat_text(&body)?;
@@ -47,6 +93,40 @@ impl PlaintextFrame {
         })
     }
 
+    pub fn media(
+        kind: MessageKind,
+        sent_at_ms: i64,
+        meta: &MediaAttachmentMeta,
+        reply_to: Option<MessageId>,
+    ) -> Result<Self, ProtoError> {
+        if kind == MessageKind::Text {
+            return Err(ProtoError::InvalidEnvelope(
+                "media frame must have kind File or Voice".into(),
+            ));
+        }
+        meta.validate()?;
+        let body = serde_json::to_string(meta)
+            .map_err(|e| ProtoError::InvalidEnvelope(format!("media meta serialize: {e}")))?;
+        validate_chat_text(&body)?;
+        Ok(Self {
+            v: 1,
+            kind,
+            sent_at_ms,
+            body,
+            reply_to,
+        })
+    }
+
+    pub fn parse_media(&self) -> Result<Option<MediaAttachmentMeta>, ProtoError> {
+        if self.kind == MessageKind::Text {
+            return Ok(None);
+        }
+        let meta: MediaAttachmentMeta = serde_json::from_str(&self.body)
+            .map_err(|e| ProtoError::InvalidEnvelope(format!("invalid media metadata JSON: {e}")))?;
+        meta.validate()?;
+        Ok(Some(meta))
+    }
+
     pub fn validate(&self) -> Result<(), ProtoError> {
         if self.v != 1 {
             return Err(ProtoError::InvalidEnvelope(format!(
@@ -55,6 +135,9 @@ impl PlaintextFrame {
             )));
         }
         validate_chat_text(&self.body)?;
+        if self.kind != MessageKind::Text {
+            let _ = self.parse_media()?;
+        }
         Ok(())
     }
 }
@@ -198,6 +281,9 @@ pub struct SendMessageRequest {
     pub kind: MessageKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permit: Option<PermitId>,
+    /// Optional out-of-band encrypted media blob UUID (required for `File`/`Voice`, forbidden for `Text`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_id: Option<BlobId>,
     /// Base64-encoded shared Layer A ciphertext.
     pub encrypted_body: String,
     /// SHA-256 hex digest of the decoded `encrypted_body` bytes.
@@ -207,14 +293,14 @@ pub struct SendMessageRequest {
 
 impl SendMessageRequest {
     pub fn validate(&self) -> Result<(), ProtoError> {
-        if self.kind == MessageKind::Text && self.permit.is_some() {
+        if self.kind == MessageKind::Text && (self.permit.is_some() || self.blob_id.is_some()) {
             return Err(ProtoError::InvalidEnvelope(
-                "text messages must not carry a media permit".into(),
+                "text messages must not carry a media permit or blob_id".into(),
             ));
         }
-        if self.kind != MessageKind::Text && self.permit.is_none() {
+        if self.kind != MessageKind::Text && (self.permit.is_none() || self.blob_id.is_none()) {
             return Err(ProtoError::InvalidEnvelope(
-                "file and voice messages require a media permit".into(),
+                "file and voice messages require both a media permit and a blob_id".into(),
             ));
         }
         let body_bytes = STANDARD
@@ -368,6 +454,50 @@ pub const HTTP_AUTH_DEVICE_HEADER: &str = "x-oc-device-id";
 pub const HTTP_AUTH_TIMESTAMP_HEADER: &str = "x-oc-timestamp";
 pub const HTTP_AUTH_SIGNATURE_HEADER: &str = "x-oc-signature";
 pub const HTTP_AUTH_MAX_SKEW_SECS: i64 = 60;
+pub const HTTP_MEDIA_PERMIT_HEADER: &str = "x-oc-permit";
+
+/// `POST /v1/permits/{sender}/grant` request body (Phase 2C).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantPermitRequest {
+    pub allow_file: bool,
+    pub allow_voice: bool,
+    /// When `true`, `sender` may only deliver media while the recipient is actively online.
+    #[serde(default)]
+    pub online_only: bool,
+    /// Optional recipient-configured maximum encrypted blob size (bytes). `None` = server default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+/// Active directional media permit metadata returned by `oc-server`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaPermitWire {
+    pub permit_id: PermitId,
+    pub grantor: ProfileName,
+    pub sender: ProfileName,
+    pub epoch: EpochId,
+    pub allow_file: bool,
+    pub allow_voice: bool,
+    pub online_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    pub created_at: i64,
+}
+
+/// `GET /v1/permits` response listing directional permits granted by and to the caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermitsResponse {
+    pub granted_by_me: Vec<MediaPermitWire>,
+    pub granted_to_me: Vec<MediaPermitWire>,
+}
+
+/// `PUT /v1/blobs/{blob_id}` upload acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadBlobResponse {
+    pub blob_id: BlobId,
+    pub size_bytes: u64,
+    pub sha256: Sha256Hex,
+}
 
 /// Canonical bytes signed by a device's `IK_sign` (Ed25519) for authenticated HTTP/WS requests
 /// (enforced in `--proxy-mode` behind nginx where TLS terminates at the reverse proxy).
@@ -442,5 +572,11 @@ pub enum ServerStreamEvent {
     RosterUpdated {
         profile: ProfileName,
         roster_seq: u64,
+    },
+    PermitUpdated {
+        grantor: ProfileName,
+        sender: ProfileName,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permit_id: Option<PermitId>,
     },
 }

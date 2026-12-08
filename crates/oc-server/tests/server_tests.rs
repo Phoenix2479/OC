@@ -361,6 +361,7 @@ async fn live_websocket_pqxdh_delivery_receipt_push_idempotency_and_auto_purge()
         epoch: dm.epoch,
         kind: MessageKind::Text,
         permit: None,
+        blob_id: None,
         encrypted_body: body.encrypted_body_b64.clone(),
         body_hash: body.body_hash.clone(),
         wrapped_keys: vec![wrapped],
@@ -525,6 +526,7 @@ async fn atomic_409_stale_devices_on_revoked_target_and_clean_rewrap() {
         epoch: dm.epoch,
         kind: MessageKind::Text,
         permit: None,
+        blob_id: None,
         encrypted_body: oc_crypto::encoding::b64std_encode(raw_body),
         body_hash: oc_crypto::sha256_digest_hex(raw_body),
         wrapped_keys: vec![
@@ -725,6 +727,7 @@ async fn email_invites_anti_enumeration_removal_cancellation_and_30_day_expiry()
         epoch: dm.epoch,
         kind: MessageKind::Text,
         permit: None,
+        blob_id: None,
         encrypted_body: oc_crypto::encoding::b64std_encode(raw),
         body_hash: oc_crypto::sha256_digest_hex(raw),
         wrapped_keys: vec![WrappedKeyEntry {
@@ -1061,6 +1064,7 @@ async fn pre_1f_server_hardening_regressions() {
         epoch: dm.epoch,
         kind: MessageKind::Text,
         permit: None,
+        blob_id: None,
         encrypted_body: oc_crypto::encoding::b64std_encode(raw),
         body_hash: oc_crypto::sha256_digest_hex(raw),
         wrapped_keys: vec![WrappedKeyEntry {
@@ -1114,6 +1118,7 @@ async fn pre_1f_server_hardening_regressions() {
         epoch: dm.epoch,
         kind: MessageKind::Text,
         permit: None,
+        blob_id: None,
         encrypted_body: oc_crypto::encoding::b64std_encode(raw),
         body_hash: oc_crypto::sha256_digest_hex(raw),
         wrapped_keys: vec![

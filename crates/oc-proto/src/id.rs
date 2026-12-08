@@ -329,6 +329,10 @@ uuid_newtype!(
     "Directional, revocable media permission UUIDv4 (Milestone 2)."
 );
 uuid_newtype!(
+    BlobId,
+    "Encrypted out-of-band media blob UUIDv4 (Phase 2C)."
+);
+uuid_newtype!(
     ClaimId,
     "Client-generated UUIDv4 for idempotent first-time enrollment claim retries."
 );
