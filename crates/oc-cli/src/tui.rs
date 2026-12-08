@@ -9,7 +9,7 @@ use crossterm::terminal::{
 use oc_crypto::format_safety_blocks;
 use oc_proto::{
     ConnectionState, ConversationId, ConversationKind, ConversationView, DeliveryStatus,
-    EmailAddress, IpcCommand, IpcEvent, IpcResponseData, MessageView, PeerDeviceStatus,
+    EmailAddress, IpcCommand, IpcEvent, IpcResponseData, MailboxId, MessageView, PeerDeviceStatus,
     ProfileName, StatusSnapshot,
 };
 use ratatui::backend::CrosstermBackend;
@@ -40,6 +40,8 @@ pub struct VerifyOverlay {
 /// Pure, testable UI state for the `oc` interactive terminal chat.
 pub struct TuiState {
     pub status: Option<StatusSnapshot>,
+    pub mailboxes: Vec<StatusSnapshot>,
+    pub default_mailbox: Option<MailboxId>,
     pub conversations: Vec<ConversationView>,
     pub filter: String,
     pub selected_idx: usize,
@@ -64,6 +66,8 @@ impl TuiState {
     pub fn new() -> Self {
         Self {
             status: None,
+            mailboxes: Vec::new(),
+            default_mailbox: None,
             conversations: Vec::new(),
             filter: String::new(),
             selected_idx: 0,
@@ -209,8 +213,21 @@ impl TuiState {
                 ));
                 None
             }
-            IpcEvent::ConnectionChanged { state, detail } => {
-                if let Some(ref mut st) = self.status {
+            IpcEvent::ConnectionChanged {
+                mailbox_id,
+                state,
+                detail,
+            } => {
+                if let Some(ref mid) = mailbox_id {
+                    if let Some(mb) = self.mailboxes.iter_mut().find(|m| &m.mailbox_id == mid) {
+                        mb.connection = state;
+                    }
+                    if let Some(ref mut st) = self.status
+                        && &st.mailbox_id == mid
+                    {
+                        st.connection = state;
+                    }
+                } else if let Some(ref mut st) = self.status {
                     st.connection = state;
                 }
                 if let Some(d) = detail {
@@ -385,8 +402,33 @@ impl TuiState {
                     )),
                 }
             }
+            "/mailbox" => {
+                if arg.is_empty() {
+                    if self.mailboxes.is_empty() {
+                        Ok(ComposerAction::Notice("No mailboxes loaded.".into()))
+                    } else {
+                        let list: Vec<String> = self
+                            .mailboxes
+                            .iter()
+                            .map(|m| format!("{} ({} · {:?})", m.mailbox_id, m.profile, m.connection))
+                            .collect();
+                        Ok(ComposerAction::Notice(format!(
+                            "Mailboxes: {} — switch target with `/mailbox <id>`",
+                            list.join(", ")
+                        )))
+                    }
+                } else {
+                    let mid = MailboxId::parse(arg).map_err(|e| e.to_string())?;
+                    if !self.mailboxes.is_empty()
+                        && !self.mailboxes.iter().any(|m| m.mailbox_id == mid)
+                    {
+                        return Err(format!("Unknown mailbox '{mid}'. Run `/mailbox` to list."));
+                    }
+                    Ok(ComposerAction::SetMailbox(mid))
+                }
+            }
             "/help" => Ok(ComposerAction::Notice(
-                "Commands: /invite-code  /invite [email]  /accept <token>  /email <addr>  /approve  /remove  /verify [peer] [id|prefix|#n]  /group <create|add|remove|info>  /quit"
+                "Commands: /invite-code  /invite [email]  /accept <token>  /email <addr>  /approve  /remove  /verify [peer] [id|prefix|#n]  /group <create|add|remove|info>  /mailbox [id]  /quit"
                     .into(),
             )),
             other => Err(format!("Unknown command '{other}'. Type /help for commands.")),
@@ -430,6 +472,28 @@ impl TuiState {
                 "Prefix '{trimmed}' is ambiguous ({n} devices match); enter more characters or open `/verify`"
             )),
         }
+    }
+
+    /// Returns the mailbox to target for mailbox-scoped slash commands (active conversation's
+    /// mailbox if one is selected, otherwise the user's explicit `/mailbox` selection).
+    pub fn command_mailbox_id(&self) -> Option<MailboxId> {
+        self.active_conversation
+            .and_then(|cid| self.conversations.iter().find(|c| c.conversation_id == cid))
+            .map(|c| c.mailbox_id.clone())
+            .or_else(|| self.default_mailbox.clone())
+    }
+
+    pub fn has_multiple_mailboxes(&self) -> bool {
+        if self.mailboxes.len() > 1 {
+            return true;
+        }
+        if let Some(first) = self.conversations.first() {
+            return self
+                .conversations
+                .iter()
+                .any(|c| c.mailbox_id != first.mailbox_id);
+        }
+        false
     }
 
     /// Switches focus from Picker to Composer (works even when the conversation list is empty
@@ -480,6 +544,7 @@ pub enum ComposerAction {
     Noop,
     Quit,
     Notice(String),
+    SetMailbox(MailboxId),
     Ipc(IpcCommand),
     VerifyPrefix {
         peer: ProfileName,
@@ -494,6 +559,11 @@ pub async fn run_tui(socket_path: &Path, initial_target: Option<&str>) -> anyhow
 
     if let Ok(IpcResponseData::Status(st)) = ipc.request(IpcCommand::Status).await {
         state.status = Some(st);
+    }
+    if let Ok(IpcResponseData::Mailboxes { mailboxes }) =
+        ipc.request(IpcCommand::ListMailboxes).await
+    {
+        state.mailboxes = mailboxes;
     }
     if let Ok(IpcResponseData::Conversations { conversations }) =
         ipc.request(IpcCommand::ListConversations).await
@@ -741,9 +811,19 @@ async fn run_event_loop(
                                 Ok(ComposerAction::Noop) => {}
                                 Ok(ComposerAction::Quit) => state.should_quit = true,
                                 Ok(ComposerAction::Notice(msg)) => state.notice = Some(msg),
+                                Ok(ComposerAction::SetMailbox(mid)) => {
+                                    state.default_mailbox = Some(mid.clone());
+                                    state.notice = Some(format!(
+                                        "Target mailbox set to '{mid}' (used for /invite-code, /accept, /approve, /group create)."
+                                    ));
+                                }
                                 Ok(ComposerAction::VerifyPrefix { peer, selector }) => {
+                                    let target_mb = state.command_mailbox_id();
                                     match ipc
-                                        .request(IpcCommand::ListPeerDevices { peer: peer.clone() })
+                                        .request_for_mailbox(
+                                            target_mb.clone(),
+                                            IpcCommand::ListPeerDevices { peer: peer.clone() },
+                                        )
                                         .await
                                     {
                                         Ok(IpcResponseData::PeerDevices { devices, .. }) => {
@@ -754,11 +834,14 @@ async fn run_event_loop(
                                                     let device_id = dev.device_id;
                                                     let fp = dev.fingerprint.clone();
                                                     match ipc
-                                                        .request(IpcCommand::VerifyDevice {
-                                                            peer: peer.clone(),
-                                                            device_id,
-                                                            expected_fingerprint: Some(fp),
-                                                        })
+                                                        .request_for_mailbox(
+                                                            target_mb,
+                                                            IpcCommand::VerifyDevice {
+                                                                peer: peer.clone(),
+                                                                device_id,
+                                                                expected_fingerprint: Some(fp),
+                                                            },
+                                                        )
                                                         .await
                                                     {
                                                         Ok(IpcResponseData::DeviceFingerprint {
@@ -805,7 +888,16 @@ async fn run_event_loop(
                                 }
                                 Ok(ComposerAction::Ipc(cmd)) => {
                                     let reload_cid = state.active_conversation;
-                                    match ipc.request(cmd).await {
+                                    let target_mb = match &cmd {
+                                        IpcCommand::AcceptInvite { .. }
+                                        | IpcCommand::IssueInviteCode
+                                        | IpcCommand::CreateGroup { .. } => state
+                                            .default_mailbox
+                                            .clone()
+                                            .or_else(|| state.command_mailbox_id()),
+                                        _ => state.command_mailbox_id(),
+                                    };
+                                    match ipc.request_for_mailbox(target_mb, cmd).await {
                                         Ok(IpcResponseData::PeerDevices {
                                             peer,
                                             roster_seq,
@@ -932,6 +1024,7 @@ fn render_ui(f: &mut Frame<'_>, state: &TuiState) {
     );
     f.render_widget(filter_box, left_chunks[0]);
 
+    let multi_mb = state.has_multiple_mailboxes();
     let filtered = state.filtered_conversations();
     let items: Vec<ListItem<'_>> = filtered
         .iter()
@@ -939,6 +1032,11 @@ fn render_ui(f: &mut Frame<'_>, state: &TuiState) {
         .map(|(i, conv)| {
             let marker = if i == state.selected_idx { ">" } else { " " };
             let dot = if conv.unread_count > 0 { "●" } else { "○" };
+            let mb_tag = if multi_mb {
+                format!(" [{}]", conv.mailbox_id)
+            } else {
+                String::new()
+            };
             let badge = if conv.unread_count > 0 {
                 format!(" ({})", conv.unread_count)
             } else if !conv.active {
@@ -968,7 +1066,7 @@ fn render_ui(f: &mut Frame<'_>, state: &TuiState) {
             };
             ListItem::new(vec![
                 Line::from(Span::styled(
-                    format!("{marker} {dot} {prefix}{}{badge}", conv.title),
+                    format!("{marker} {dot} {prefix}{}{mb_tag}{badge}", conv.title),
                     style,
                 )),
                 Line::from(Span::styled(preview, Style::default().fg(Color::DarkGray))),

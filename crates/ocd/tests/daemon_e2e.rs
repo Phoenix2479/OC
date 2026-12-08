@@ -8,7 +8,7 @@ use oc_server::{
     AppState, MailboxStore, RateLimiter, StreamHub, bind_tcp_listener, build_router,
     build_server_tls_config, generate_server_cert, serve_tls,
 };
-use ocd::{DaemonConfig, DaemonEngine, KeyStoreMode, serve_ipc_socket};
+use ocd::{DaemonConfig, DaemonEngine, DaemonHub, KeyStoreMode, serve_ipc_hub, serve_ipc_socket};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, oneshot};
@@ -271,23 +271,20 @@ async fn five_daemon_e2e_self_sync_reboot_revocation_isolation_and_ipc() {
     let mut lines = BufReader::new(r).lines();
 
     // Set contact email for charlie via IPC & list_conversations to verify email exposure!
-    let set_email_req = serde_json::to_string(&IpcRequest {
-        id: 1,
-        command: IpcCommand::SetContactEmail {
+    let set_email_req = serde_json::to_string(&IpcRequest::new(
+        1,
+        IpcCommand::SetContactEmail {
             peer: p_charlie.clone(),
             email: EmailAddress::parse("charlie@example.test").unwrap(),
         },
-    })
+    ))
     .unwrap();
     w.write_all(format!("{set_email_req}\n").as_bytes()).await.unwrap();
     let resp1: IpcResponse = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert!(resp1.ok);
 
-    let list_req = serde_json::to_string(&IpcRequest {
-        id: 2,
-        command: IpcCommand::ListConversations,
-    })
-    .unwrap();
+    let list_req =
+        serde_json::to_string(&IpcRequest::new(2, IpcCommand::ListConversations)).unwrap();
     w.write_all(format!("{list_req}\n").as_bytes()).await.unwrap();
     let resp2: IpcResponse = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert!(resp2.ok);
@@ -301,11 +298,7 @@ async fn five_daemon_e2e_self_sync_reboot_revocation_isolation_and_ipc() {
     );
 
     // Subscribe to live IPC events on bob1, remove alice, and prove bob <-> charlie is isolated & live!
-    let sub_req = serde_json::to_string(&IpcRequest {
-        id: 3,
-        command: IpcCommand::Subscribe,
-    })
-    .unwrap();
+    let sub_req = serde_json::to_string(&IpcRequest::new(3, IpcCommand::Subscribe)).unwrap();
     w.write_all(format!("{sub_req}\n").as_bytes()).await.unwrap();
     let resp3: IpcResponse = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert!(resp3.ok);
@@ -1158,11 +1151,7 @@ async fn phase_2a_daemon_copy_paste_invite_code_and_ipc_roundtrip() {
     let stream = UnixStream::connect(&sock_path).await.unwrap();
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
-    let req = serde_json::to_string(&IpcRequest {
-        id: 1,
-        command: IpcCommand::IssueInviteCode,
-    })
-    .unwrap();
+    let req = serde_json::to_string(&IpcRequest::new(1, IpcCommand::IssueInviteCode)).unwrap();
     w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
     let mut line = String::new();
     reader.read_line(&mut line).await.unwrap();
@@ -1200,6 +1189,229 @@ async fn phase_2a_daemon_copy_paste_invite_code_and_ipc_roundtrip() {
         .unwrap();
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].body, "Zero-SMTP invite works!");
+
+    let _ = ipc_stop_tx.send(());
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn phase_2b_multi_mailbox_single_daemon_unified_ipc_and_hot_reload() {
+    // Two completely independent oc-server mailboxes!
+    let srv_primary = HarnessServer::start().await;
+    let srv_work = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-e2e-2b-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let alice_state = work_dir.join("alice_multi");
+    let primary_id = MailboxId::primary();
+    let work_id = MailboxId::parse("work").unwrap();
+
+    // 1. Alice enrolls on her `primary` mailbox first.
+    let mut cfg_primary = daemon_cfg(&alice_state);
+    cfg_primary.mailbox_id = primary_id.clone();
+    let _alice_p = DaemonEngine::enroll_with_uri(
+        cfg_primary.clone(),
+        ProfileName::parse("alice").unwrap(),
+        &srv_primary.enroll_uri("alice"),
+    )
+    .await
+    .unwrap();
+
+    // Bob is on srv_primary; Carol is on srv_work!
+    let bob = enroll_daemon(&srv_primary, &work_dir, "bob", "bob").await;
+    let carol = enroll_daemon(&srv_work, &work_dir, "carol", "carol").await;
+
+    // 2. Start ONE unified DaemonHub + IPC socket for Alice (initially only `primary`).
+    let hub = DaemonHub::open_all(daemon_cfg(&alice_state)).await.unwrap();
+    let sock = work_dir.join("alice.sock");
+    let (ipc_stop_tx, ipc_stop_rx) = oneshot::channel();
+    let hub_ipc = Arc::clone(&hub);
+    let sock_srv = sock.clone();
+    tokio::spawn(async move {
+        let _ = serve_ipc_hub(&sock_srv, hub_ipc, ipc_stop_rx).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3. Alice pairs a SECOND mailbox (`work`) into the SAME state dir and hot-reloads via IPC!
+    let mut cfg_work = daemon_cfg(&alice_state);
+    cfg_work.mailbox_id = work_id.clone();
+    let _alice_w = DaemonEngine::enroll_with_uri(
+        cfg_work,
+        ProfileName::parse("alice").unwrap(),
+        &srv_work.enroll_uri("alice"),
+    )
+    .await
+    .unwrap();
+
+    let stream = UnixStream::connect(&sock).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+
+    let send_ipc = |id: u64, mb: Option<MailboxId>, cmd: IpcCommand| {
+        serde_json::to_string(&IpcRequest::for_mailbox(id, mb, cmd)).unwrap() + "\n"
+    };
+
+    // Hot-reload via ReloadMailboxes -> both `primary` and `work` are now live in ONE DaemonHub!
+    w.write_all(send_ipc(1, None, IpcCommand::ReloadMailboxes).as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let reload_resp: IpcResponse = serde_json::from_str(&line).unwrap();
+    assert!(reload_resp.ok);
+    let Some(IpcResponseData::Mailboxes { mailboxes }) = reload_resp.data else {
+        panic!("expected Mailboxes response");
+    };
+    assert_eq!(mailboxes.len(), 2);
+    assert_eq!(mailboxes[0].mailbox_id, primary_id);
+    assert_eq!(mailboxes[1].mailbox_id, work_id);
+
+    // 4. Connect Alice<->Bob on `primary` and Alice<->Carol on `work` using mailbox-scoped IPC!
+    let bob_code = bob.issue_invite_code().await.unwrap().token;
+    let carol_code = carol.issue_invite_code().await.unwrap().token;
+
+    w.write_all(
+        send_ipc(
+            2,
+            Some(primary_id.clone()),
+            IpcCommand::AcceptInvite { token: bob_code },
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(serde_json::from_str::<IpcResponse>(&line).unwrap().ok);
+
+    w.write_all(
+        send_ipc(
+            3,
+            Some(work_id.clone()),
+            IpcCommand::AcceptInvite { token: carol_code },
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(serde_json::from_str::<IpcResponse>(&line).unwrap().ok);
+
+    // Pin Bob on `primary`, Carol on `work`, and Alice on both Bob & Carol.
+    let alice_p_eng = hub.engine_for(Some(&primary_id)).await.unwrap();
+    let alice_w_eng = hub.engine_for(Some(&work_id)).await.unwrap();
+    let alice_prof = ProfileName::parse("alice").unwrap();
+    let bob_prof = ProfileName::parse("bob").unwrap();
+    let carol_prof = ProfileName::parse("carol").unwrap();
+
+    alice_p_eng
+        .pin_trusted_device_sync(&bob_prof, bob.own_roster_entry().await)
+        .unwrap();
+    bob.pin_trusted_device_sync(&alice_prof, alice_p_eng.own_roster_entry().await)
+        .unwrap();
+    alice_w_eng
+        .pin_trusted_device_sync(&carol_prof, carol.own_roster_entry().await)
+        .unwrap();
+    carol
+        .pin_trusted_device_sync(&alice_prof, alice_w_eng.own_roster_entry().await)
+        .unwrap();
+
+    // 5. ListConversations returns BOTH conversations in ONE unified view with distinct mailbox_ids!
+    w.write_all(send_ipc(4, None, IpcCommand::ListConversations).as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    let conv_resp: IpcResponse = serde_json::from_str(&line).unwrap();
+    let Some(IpcResponseData::Conversations { conversations }) = conv_resp.data else {
+        panic!("expected Conversations");
+    };
+    let bob_conv = conversations
+        .iter()
+        .find(|c| c.title == "bob" && c.mailbox_id == primary_id)
+        .expect("bob on primary");
+    let carol_conv = conversations
+        .iter()
+        .find(|c| c.title == "carol" && c.mailbox_id == work_id)
+        .expect("carol on work");
+
+    // 6. SendText via IPC automatically routes to the right server solely by conversation_id!
+    w.write_all(
+        send_ipc(
+            5,
+            None,
+            IpcCommand::SendText {
+                conversation_id: bob_conv.conversation_id,
+                text: "Hello Bob on primary!".into(),
+                reply_to: None,
+            },
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(serde_json::from_str::<IpcResponse>(&line).unwrap().ok);
+
+    w.write_all(
+        send_ipc(
+            6,
+            None,
+            IpcCommand::SendText {
+                conversation_id: carol_conv.conversation_id,
+                text: "Hello Carol on work!".into(),
+                reply_to: None,
+            },
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    line.clear();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(serde_json::from_str::<IpcResponse>(&line).unwrap().ok);
+
+    // Sync both mailboxes & peers and verify strict isolation and delivery!
+    hub.sync_all_once().await.unwrap();
+    bob.sync_once().await.unwrap();
+    carol.sync_once().await.unwrap();
+
+    let bob_msgs = bob
+        .store()
+        .get_messages(bob_conv.conversation_id, None, 10)
+        .unwrap();
+    assert_eq!(bob_msgs.len(), 1);
+    assert_eq!(bob_msgs[0].body, "Hello Bob on primary!");
+
+    let carol_msgs = carol
+        .store()
+        .get_messages(carol_conv.conversation_id, None, 10)
+        .unwrap();
+    assert_eq!(carol_msgs.len(), 1);
+    assert_eq!(carol_msgs[0].body, "Hello Carol on work!");
+
+    // Both Bob and Carol reply simultaneously -> Alice receives both in ONE unified store!
+    bob.send_text(bob_conv.conversation_id, "Reply from Bob".into(), None)
+        .await
+        .unwrap();
+    carol
+        .send_text(carol_conv.conversation_id, "Reply from Carol".into(), None)
+        .await
+        .unwrap();
+    hub.sync_all_once().await.unwrap();
+
+    let alice_bob_msgs = hub
+        .store()
+        .get_messages(bob_conv.conversation_id, None, 10)
+        .unwrap();
+    assert_eq!(alice_bob_msgs.last().unwrap().body, "Reply from Bob");
+    let alice_carol_msgs = hub
+        .store()
+        .get_messages(carol_conv.conversation_id, None, 10)
+        .unwrap();
+    assert_eq!(alice_carol_msgs.last().unwrap().body, "Reply from Carol");
 
     let _ = ipc_stop_tx.send(());
     let _ = std::fs::remove_dir_all(&work_dir);

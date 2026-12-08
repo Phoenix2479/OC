@@ -8,6 +8,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::engine::DaemonEngine;
+use crate::hub::DaemonHub;
 
 const IPC_QUEUE_CAPACITY: usize = 256;
 
@@ -15,11 +16,21 @@ fn current_process_uid() -> anyhow::Result<u32> {
     Ok(std::fs::metadata("/proc/self")?.uid())
 }
 
-/// Runs the local same-user Unix domain socket IPC server (`0600`, `SO_PEERCRED` UID verified,
-/// 1 MiB NDJSON line cap, bounded per-client queue) until `shutdown_rx` resolves.
+/// Runs the local same-user Unix domain socket IPC server for a single `DaemonEngine`.
 pub async fn serve_ipc_socket(
     socket_path: &Path,
     engine: Arc<DaemonEngine>,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> anyhow::Result<()> {
+    serve_ipc_hub(socket_path, DaemonHub::from_single(engine), shutdown_rx).await
+}
+
+/// Runs the local same-user Unix domain socket IPC server (`0600`, `SO_PEERCRED` UID verified,
+/// 1 MiB NDJSON line cap, bounded per-client queue) backed by a multi-mailbox `DaemonHub`
+/// until `shutdown_rx` resolves.
+pub async fn serve_ipc_hub(
+    socket_path: &Path,
+    hub: Arc<DaemonHub>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
     if let Some(parent) = socket_path.parent() {
@@ -67,9 +78,9 @@ pub async fn serve_ipc_socket(
                     );
                     continue;
                 }
-                let engine_clone = Arc::clone(&engine);
+                let hub_clone = Arc::clone(&hub);
                 tokio::spawn(async move {
-                    handle_connection(stream, engine_clone).await;
+                    handle_connection(stream, hub_clone).await;
                 });
             }
         }
@@ -79,7 +90,7 @@ pub async fn serve_ipc_socket(
     Ok(())
 }
 
-async fn handle_connection(stream: UnixStream, engine: Arc<DaemonEngine>) {
+async fn handle_connection(stream: UnixStream, hub: Arc<DaemonHub>) {
     let (read_half, mut write_half) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<String>(IPC_QUEUE_CAPACITY);
 
@@ -138,7 +149,7 @@ async fn handle_connection(stream: UnixStream, engine: Arc<DaemonEngine>) {
         };
 
         let is_subscribe = matches!(req.command, IpcCommand::Subscribe);
-        let resp = dispatch_command(&engine, req).await;
+        let resp = dispatch_command(&hub, req).await;
         if let Ok(line) = serde_json::to_string(&resp)
             && tx.send(line).await.is_err()
         {
@@ -146,7 +157,7 @@ async fn handle_connection(stream: UnixStream, engine: Arc<DaemonEngine>) {
         }
 
         if is_subscribe && resp.ok && subscribed_handle.is_none() {
-            let mut ev_rx = engine.subscribe_events();
+            let mut ev_rx = hub.subscribe_events();
             let ev_tx = tx.clone();
             subscribed_handle = Some(tokio::spawn(async move {
                 loop {
@@ -173,121 +184,176 @@ async fn handle_connection(stream: UnixStream, engine: Arc<DaemonEngine>) {
     let _ = writer.await;
 }
 
-async fn dispatch_command(engine: &Arc<DaemonEngine>, req: IpcRequest) -> IpcResponse {
+async fn dispatch_command(hub: &Arc<DaemonHub>, req: IpcRequest) -> IpcResponse {
     let id = req.id;
-    let res: anyhow::Result<IpcResponseData> = match req.command {
-        IpcCommand::Status => engine.status_snapshot().await.map(IpcResponseData::Status),
-        IpcCommand::ListConversations => engine
-            .store()
-            .list_conversation_views()
-            .map(|conversations| IpcResponseData::Conversations { conversations }),
-        IpcCommand::GetMessages {
-            conversation_id,
-            before_seq,
-            limit,
-        } => engine
-            .store()
-            .get_messages(conversation_id, before_seq, limit)
-            .map(|messages| IpcResponseData::Messages { messages }),
-        IpcCommand::SendText {
-            conversation_id,
-            text,
-            reply_to,
-        } => engine
-            .queue_text_and_notify(conversation_id, text, reply_to)
-            .await
-            .map(|mid| IpcResponseData::Queued { id: mid }),
-        IpcCommand::MarkRead { conversation_id } => engine
-            .store()
-            .mark_read(conversation_id)
-            .map(|()| IpcResponseData::Ok),
-        IpcCommand::CreateGroup { name, members } => engine
-            .create_group(name, members)
-            .await
-            .map(|_| IpcResponseData::Ok),
-        IpcCommand::AddGroupMember { group_id, member } => engine
-            .add_group_member(group_id, member)
-            .await
-            .map(|()| IpcResponseData::Ok),
-        IpcCommand::RemoveGroupMember { group_id, member } => engine
-            .remove_group_member(group_id, member)
-            .await
-            .map(|()| IpcResponseData::Ok),
-        IpcCommand::ApproveContact { peer } => engine
-            .approve_contact(&peer)
-            .await
-            .map(|()| IpcResponseData::Ok),
-        IpcCommand::RemoveContact { peer } => engine
-            .remove_contact(&peer)
-            .await
-            .map(|()| IpcResponseData::Ok),
-        IpcCommand::InviteEmail { email } => engine
-            .invite_email(email)
-            .await
-            .map(|()| IpcResponseData::Ok),
-        IpcCommand::IssueInviteCode => engine
-            .issue_invite_code()
-            .await
-            .map(|res| IpcResponseData::InviteCode {
-                token: res.token,
-                expires_at: res.expires_at,
-            }),
-        IpcCommand::AcceptInvite { token } => engine
-            .accept_invite(token)
-            .await
-            .map(|_| IpcResponseData::Ok),
-        IpcCommand::SetContactEmail { peer, email } => engine
-            .set_contact_email(&peer, &email)
-            .map(|()| IpcResponseData::Ok),
-        IpcCommand::VerifyDevice {
-            peer,
-            device_id,
-            expected_fingerprint,
-        } => engine
-            .verify_device(&peer, device_id, expected_fingerprint)
-            .await
-            .map(|(fingerprint, trusted)| IpcResponseData::DeviceFingerprint {
+    let target_mailbox = req.mailbox_id;
+    let res: anyhow::Result<IpcResponseData> = async {
+        match req.command {
+            IpcCommand::Status => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine.status_snapshot().await.map(IpcResponseData::Status)
+            }
+            IpcCommand::ListMailboxes => hub
+                .list_mailboxes()
+                .await
+                .map(|mailboxes| IpcResponseData::Mailboxes { mailboxes }),
+            IpcCommand::ReloadMailboxes => hub
+                .reload_mailboxes()
+                .await
+                .map(|mailboxes| IpcResponseData::Mailboxes { mailboxes }),
+            IpcCommand::ListConversations => hub
+                .store()
+                .list_conversation_views()
+                .map(|conversations| IpcResponseData::Conversations { conversations }),
+            IpcCommand::GetMessages {
+                conversation_id,
+                before_seq,
+                limit,
+            } => hub
+                .store()
+                .get_messages(conversation_id, before_seq, limit)
+                .map(|messages| IpcResponseData::Messages { messages }),
+            IpcCommand::SendText {
+                conversation_id,
+                text,
+                reply_to,
+            } => {
+                let engine = hub.engine_for_conversation(conversation_id).await?;
+                engine
+                    .queue_text_and_notify(conversation_id, text, reply_to)
+                    .await
+                    .map(|mid| IpcResponseData::Queued { id: mid })
+            }
+            IpcCommand::MarkRead { conversation_id } => hub
+                .store()
+                .mark_read(conversation_id)
+                .map(|()| IpcResponseData::Ok),
+            IpcCommand::CreateGroup { name, members } => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine
+                    .create_group(name, members)
+                    .await
+                    .map(|_| IpcResponseData::Ok)
+            }
+            IpcCommand::AddGroupMember { group_id, member } => {
+                let engine = hub.engine_for_conversation(group_id).await?;
+                engine
+                    .add_group_member(group_id, member)
+                    .await
+                    .map(|()| IpcResponseData::Ok)
+            }
+            IpcCommand::RemoveGroupMember { group_id, member } => {
+                let engine = hub.engine_for_conversation(group_id).await?;
+                engine
+                    .remove_group_member(group_id, member)
+                    .await
+                    .map(|()| IpcResponseData::Ok)
+            }
+            IpcCommand::ApproveContact { peer } => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine
+                    .approve_contact(&peer)
+                    .await
+                    .map(|()| IpcResponseData::Ok)
+            }
+            IpcCommand::RemoveContact { peer } => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine
+                    .remove_contact(&peer)
+                    .await
+                    .map(|()| IpcResponseData::Ok)
+            }
+            IpcCommand::InviteEmail { email } => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine.invite_email(email).await.map(|()| IpcResponseData::Ok)
+            }
+            IpcCommand::IssueInviteCode => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine
+                    .issue_invite_code()
+                    .await
+                    .map(|res| IpcResponseData::InviteCode {
+                        token: res.token,
+                        expires_at: res.expires_at,
+                    })
+            }
+            IpcCommand::AcceptInvite { token } => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine
+                    .accept_invite(token)
+                    .await
+                    .map(|_| IpcResponseData::Ok)
+            }
+            IpcCommand::SetContactEmail { peer, email } => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine
+                    .set_contact_email(&peer, &email)
+                    .map(|()| IpcResponseData::Ok)
+            }
+            IpcCommand::VerifyDevice {
                 peer,
                 device_id,
-                fingerprint,
-                trusted,
-            }),
-        IpcCommand::ListPeerDevices { peer } => engine
-            .list_peer_devices(&peer)
-            .await
-            .map(|(roster_seq, devices)| IpcResponseData::PeerDevices {
-                peer,
-                roster_seq,
-                devices,
-            }),
-        IpcCommand::PinDevice { peer, entry } => {
-            let device_id = entry.device_id;
-            let fingerprint = oc_crypto::safety_fingerprint(
-                &peer,
-                entry.device_id,
-                &entry.ik_sign_pub,
-                &entry.ik_dh_pub,
-            );
-            engine
-                .pin_trusted_device(&peer, entry)
-                .await
-                .map(|()| IpcResponseData::DeviceFingerprint {
-                    peer,
-                    device_id,
-                    fingerprint,
-                    trusted: true,
-                })
+                expected_fingerprint,
+            } => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine
+                    .verify_device(&peer, device_id, expected_fingerprint)
+                    .await
+                    .map(|(fingerprint, trusted)| IpcResponseData::DeviceFingerprint {
+                        peer,
+                        device_id,
+                        fingerprint,
+                        trusted,
+                    })
+            }
+            IpcCommand::ListPeerDevices { peer } => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine
+                    .list_peer_devices(&peer)
+                    .await
+                    .map(|(roster_seq, devices)| IpcResponseData::PeerDevices {
+                        peer,
+                        roster_seq,
+                        devices,
+                    })
+            }
+            IpcCommand::PinDevice { peer, entry } => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                let device_id = entry.device_id;
+                let fingerprint = oc_crypto::safety_fingerprint(
+                    &peer,
+                    entry.device_id,
+                    &entry.ik_sign_pub,
+                    &entry.ik_dh_pub,
+                );
+                engine
+                    .pin_trusted_device(&peer, entry)
+                    .await
+                    .map(|()| IpcResponseData::DeviceFingerprint {
+                        peer,
+                        device_id,
+                        fingerprint,
+                        trusted: true,
+                    })
+            }
+            IpcCommand::AuthorizeOwnDevice { entry } => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine
+                    .publish_own_device_roster(vec![entry], vec![])
+                    .await
+                    .map(|()| IpcResponseData::Ok)
+            }
+            IpcCommand::RevokeOwnDevice { device_id } => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                engine
+                    .revoke_own_device(device_id)
+                    .await
+                    .map(|()| IpcResponseData::Ok)
+            }
+            IpcCommand::Subscribe => Ok(IpcResponseData::Ok),
         }
-        IpcCommand::AuthorizeOwnDevice { entry } => engine
-            .publish_own_device_roster(vec![entry], vec![])
-            .await
-            .map(|()| IpcResponseData::Ok),
-        IpcCommand::RevokeOwnDevice { device_id } => engine
-            .revoke_own_device(device_id)
-            .await
-            .map(|()| IpcResponseData::Ok),
-        IpcCommand::Subscribe => Ok(IpcResponseData::Ok),
-    };
+    }
+    .await;
 
     match res {
         Ok(data) => IpcResponse {

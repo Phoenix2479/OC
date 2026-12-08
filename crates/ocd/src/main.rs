@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
-use ocd::{DaemonConfig, DaemonEngine, KeyStoreMode, serve_ipc_socket};
+use ocd::{DaemonConfig, DaemonHub, KeyStoreMode, serve_ipc_hub};
 use tokio::sync::oneshot;
 
 #[derive(Debug, Parser)]
@@ -112,16 +112,16 @@ async fn main() -> anyhow::Result<()> {
     }
     cfg.notifications_enabled = !cli.no_notifications;
 
-    let engine = DaemonEngine::open(cfg).await?;
+    let hub = DaemonHub::open_all(cfg).await?;
 
     let (ws_stop_tx, ws_stop_rx) = oneshot::channel();
     let (ipc_stop_tx, ipc_stop_rx) = oneshot::channel();
 
-    let sync_handle = tokio::spawn(Arc::clone(&engine).run_sync_loop(ws_stop_rx));
-    let ipc_engine = Arc::clone(&engine);
+    let sync_handle = tokio::spawn(Arc::clone(&hub).run_sync_loops(ws_stop_rx));
+    let ipc_hub = Arc::clone(&hub);
     let sock_clone = socket_path.clone();
     let ipc_handle =
-        tokio::spawn(async move { serve_ipc_socket(&sock_clone, ipc_engine, ipc_stop_rx).await });
+        tokio::spawn(async move { serve_ipc_hub(&sock_clone, ipc_hub, ipc_stop_rx).await });
 
     tracing::info!(socket = %socket_path.display(), "ocd running");
     wait_for_shutdown_signal().await;
