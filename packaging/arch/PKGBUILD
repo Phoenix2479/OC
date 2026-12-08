@@ -1,0 +1,60 @@
+# Maintainer: Phoenix2479 <reddishfirebird@gmail.com>
+pkgname=oc-chat
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Private, low-RAM, Hybrid Post-Quantum end-to-end encrypted messaging stack for Omarchy"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Phoenix2479/OC"
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'sqlite')
+makedepends=('cargo')
+optdepends=(
+  'libnotify: desktop notifications for incoming encrypted messages'
+  'gnome-keyring: freedesktop Secret Service keyring (oo7) backend'
+  'nginx: public HTTPS reverse proxy for oc-server --proxy-mode'
+)
+source=(
+  'ocd.service'
+  'oc-server.service'
+  'oc-server.sysusers'
+  'oc-server.tmpfiles'
+)
+sha256sums=(
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+)
+
+build() {
+  local repo_root="${OC_REPO_ROOT:-$(cd "${startdir}/../.." && pwd)}"
+  export CARGO_TARGET_DIR="${srcdir}/target"
+  export RUSTFLAGS="-D warnings"
+  cargo build --manifest-path "${repo_root}/Cargo.toml" --release --locked --workspace
+}
+
+check() {
+  local repo_root="${OC_REPO_ROOT:-$(cd "${startdir}/../.." && pwd)}"
+  export CARGO_TARGET_DIR="${srcdir}/target"
+  cargo test --manifest-path "${repo_root}/Cargo.toml" --release --locked --workspace
+}
+
+package() {
+  local repo_root="${OC_REPO_ROOT:-$(cd "${startdir}/../.." && pwd)}"
+  local bin_dir="${srcdir}/target/release"
+
+  install -Dm755 "${bin_dir}/oc"        "${pkgdir}/usr/bin/oc"
+  install -Dm755 "${bin_dir}/ochat"     "${pkgdir}/usr/bin/ochat"
+  install -Dm755 "${bin_dir}/ocd"       "${pkgdir}/usr/bin/ocd"
+  install -Dm755 "${bin_dir}/oc-server" "${pkgdir}/usr/bin/oc-server"
+
+  install -Dm644 "${srcdir}/ocd.service"        "${pkgdir}/usr/lib/systemd/user/ocd.service"
+  install -Dm644 "${srcdir}/oc-server.service"  "${pkgdir}/usr/lib/systemd/system/oc-server.service"
+  install -Dm644 "${srcdir}/oc-server.sysusers" "${pkgdir}/usr/lib/sysusers.d/oc-server.conf"
+  install -Dm644 "${srcdir}/oc-server.tmpfiles" "${pkgdir}/usr/lib/tmpfiles.d/oc-server.conf"
+
+  install -Dm644 "${repo_root}/README.md"          "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  install -Dm644 "${repo_root}/docs/PROTOCOL.md"   "${pkgdir}/usr/share/doc/${pkgname}/PROTOCOL.md"
+  install -Dm644 "${repo_root}/docs/VPS-DEPLOY.md" "${pkgdir}/usr/share/doc/${pkgname}/VPS-DEPLOY.md"
+  install -Dm644 "${repo_root}/docs/OPERATIONS.md" "${pkgdir}/usr/share/doc/${pkgname}/OPERATIONS.md"
+}

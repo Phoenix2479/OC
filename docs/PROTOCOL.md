@@ -178,6 +178,7 @@ All routes except `/v1/health` and `/v1/enroll/claim` require **both** `Authoriz
 | `/v1/enroll/claim` | `POST` | Enrollment code | First-time device enrollment (idempotent via `claim_id` for 5 min) |
 | `/v1/keys/bundle` | `PUT` | Device | Upload/rotate signed `PrekeyBundle` and replenish one-time prekeys |
 | `/v1/roster` | `PUT` | Device | Publish a new signed `DeviceRoster` (`roster_seq + 1`) for own profile |
+| `/v1/devices/rotate-cert` | `POST` | Device | Zero-downtime client mTLS cert rotation signed by `IK_sign` (10 min old-cert grace, Phase 2D) |
 | `/v1/devices/{device_id}/revoke` | `POST` | Device | Revoke another device belonging to own profile (after publishing signed `DeviceRoster` removing it) |
 | `/v1/keys/devices/{profile}` | `GET` | Device | Fetch latest signed `DeviceRoster` + active device `PrekeyBundle`s (`?pop_opk=1` default pops 1 OPK/device; `?pop_opk=0` for read-only roster sync) |
 | `/v1/contacts` | `GET` | Device | Return active mutual relationships `{ peer -> epoch }` and pending requests |
@@ -186,6 +187,10 @@ All routes except `/v1/health` and `/v1/enroll/claim` require **both** `Authoriz
 | `/v1/invites` | `POST` | Device | Queue a 24h single-use email invitation (anti-enumeration; 60s cooldown; async mail worker) |
 | `/v1/invites/code` | `POST` | Device | Issue a zero-SMTP, single-use 24h copy-paste contact invite token (`/accept <token>`, Phase 2A) |
 | `/v1/invites/accept` | `POST` | Device | Redeem single-use invite token (email or copy-paste code) on signed-in profile → fresh mutual `epoch` |
+| `/v1/permits` | `GET` | Device | List active directional media permits granted by and to caller (Phase 2C) |
+| `/v1/permits/{sender}/grant` | `POST` | Device | Grant/replace directional media permit (`allow_file`, `allow_voice`, `online_only`, optional `max_bytes`) |
+| `/v1/permits/{sender}/revoke` | `POST` | Device | Revoke directional media permit (cancels undelivered media & deletes server blobs) |
+| `/v1/blobs/{blob_id}` | `PUT` / `GET` | Device | Upload (`X-OC-Permit`, max 25 MiB, E2EE ciphertext) or download authorized encrypted media blob |
 | `/v1/conversations` | `GET` / `POST` | Device | List active conversations (DMs & groups) or create group with signed `GroupRoster` (Phase 1G) |
 | `/v1/conversations/{id}/roster` | `PUT` | Device | Publish signed `GroupRoster` update (`group_epoch + 1`) for member add/remove (Phase 1G) |
 | `/v1/messages` | `POST` | Device | Submit message (`encrypted_body` + per-target `wrapped_keys[]`; idempotent by `(sender, id)`) |
@@ -257,7 +262,8 @@ Messages are **NDJSON** (one JSON object per line, max 1 MiB per line).
 > **Trust boundary note:** Any process running as your OS user (including `oc`, a future Qt Quick GUI, shell scripts, or a local AI agent) can connect to this socket, read decrypted history and contact emails, and send messages as you.
 
 ### Commands (Client → `ocd`)
-- `{"id": 1, "cmd": "status"}` → connection state (`connected`/`reconnecting`/`offline`), own profile, device ID, mailbox URL, unread totals
+- `{"id": 1, "cmd": "status"}` → connection state (`connected`/`reconnecting`/`offline`), own profile, device ID, mailbox URL, unread totals, and cert expiry days/warnings (optional top-level `"mailbox_id"` routes any mailbox-scoped command to a specific paired mailbox)
+- `{"id": 1a, "cmd": "list_mailboxes"}` / `{"id": 1b, "cmd": "reload_mailboxes"}` → list all connected mailboxes or hot-load newly paired mailboxes in `DaemonHub` (Phase 2B)
 - `{"id": 2, "cmd": "list_conversations"}` → DMs and groups (`mailbox_id`, `conversation_id`, `kind`, `title`, `members`, optional `email`, `active`, `verified`, `unread_count`, `last_message_preview`, `last_event_at_ms`)
 - `{"id": 3, "cmd": "get_messages", "conversation_id": "...", "before_seq": null, "limit": 50}` → local decrypted timeline
 - `{"id": 4, "cmd": "send_text", "conversation_id": "...", "text": "hello"}` → atomic ratchet + outbox commit, dispatches via `ocd`
@@ -273,6 +279,9 @@ Messages are **NDJSON** (one JSON object per line, max 1 MiB per line).
 - `{"id": 14, "cmd": "pin_device", "peer": "bob", "entry": {...}}` → pin a peer's verified `RosterDeviceEntry` live inside `ocd` and drain any held envelopes
 - `{"id": 15, "cmd": "authorize_own_device", "entry": {...}}` → sign and publish an updated `DeviceRoster` endorsing a new own device
 - `{"id": 16, "cmd": "revoke_own_device", "device_id": "..."}` → sign and publish an updated `DeviceRoster` revoking another own device, then revoke it on `oc-server`
+- `{"id": 16a, "cmd": "rotate_cert"}` → zero-downtime client mTLS cert + signed prekey (SPK) rotation (Phase 2D)
+- `{"id": 16b, "cmd": "grant_media_permit", "sender": "alice", "allow_file": true, "allow_voice": true, "online_only": false}` / `revoke_media_permit` / `list_media_permits` (Phase 2C)
+- `{"id": 16c, "cmd": "send_media", "conversation_id": "...", "kind": "file|voice", "path": "..."}` / `{"id": 16d, "cmd": "download_media", "message_id": "..."}` → E2EE original-quality media upload and safe `0600` non-executable download (Phase 2C)
 - `{"id": 17, "cmd": "subscribe"}` → subscribes this client connection to live push events
 
 ### Events (`ocd` → Subscribed Clients)

@@ -417,6 +417,18 @@ async fn dispatch_command(hub: &Arc<DaemonHub>, req: IpcRequest) -> IpcResponse 
                     size_bytes: meta.size_bytes,
                 })
             }
+            IpcCommand::RotateCert => {
+                let engine = hub.engine_for(target_mailbox.as_ref()).await?;
+                let device_id = engine.own_device_id().await;
+                let (new_tls_cert_fp, spk_id, cert_days_remaining) =
+                    engine.rotate_device_credentials().await?;
+                Ok(IpcResponseData::CertRotated {
+                    device_id,
+                    new_tls_cert_fp,
+                    spk_id,
+                    cert_days_remaining,
+                })
+            }
             IpcCommand::Subscribe => Ok(IpcResponseData::Ok),
         }
     }

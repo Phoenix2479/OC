@@ -15,6 +15,7 @@ pub mod identity;
 pub mod pqxdh;
 pub mod ratchet;
 pub mod roster;
+pub mod x509;
 
 pub use envelope::{
     EncryptedBody, EncryptedMediaBlob, WrapContext, decrypt_inbox_envelope, decrypt_media_blob,
@@ -37,6 +38,7 @@ pub use roster::{
     sign_device_roster, sign_group_roster, validate_roster_entry_keys,
     verify_device_roster_update, verify_group_roster_update,
 };
+pub use x509::{cert_days_remaining, x509_der_not_after_unix, x509_pem_not_after_unix};
 
 /// Returns the default cipher suite targeted by Milestone 1.
 pub fn default_suite() -> SuiteId {

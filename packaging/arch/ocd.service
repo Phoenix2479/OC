@@ -1,0 +1,14 @@
+[Unit]
+Description=OC Encrypted Messaging Daemon
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ocd
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

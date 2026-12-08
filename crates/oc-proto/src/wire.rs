@@ -499,6 +499,30 @@ pub struct UploadBlobResponse {
     pub sha256: Sha256Hex,
 }
 
+/// Threshold (days) below which `ocd` and `oc-server` warn about upcoming certificate expiry.
+pub const CERT_EXPIRY_WARN_DAYS: i64 = 30;
+
+/// `POST /v1/devices/rotate-cert` request for zero-downtime client TLS certificate rotation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotateCertRequest {
+    pub new_tls_cert_pem: String,
+    /// Ed25519 signature by the device's `IK_sign` over `canonical_rotate_cert_bytes(...)`.
+    pub signature: String,
+}
+
+/// `POST /v1/devices/rotate-cert` response confirming rotation and old-cert grace expiry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotateCertResponse {
+    pub device_id: DeviceId,
+    pub new_tls_cert_fp: Sha256Hex,
+    pub grace_until: i64,
+}
+
+/// Canonical bytes signed by a device's `IK_sign` to authorize rotating its mTLS certificate.
+pub fn canonical_rotate_cert_bytes(device_id: DeviceId, new_tls_cert_fp: &Sha256Hex) -> Vec<u8> {
+    format!("OC-v1-ROTATE-CERT\n{device_id}\n{new_tls_cert_fp}").into_bytes()
+}
+
 /// Canonical bytes signed by a device's `IK_sign` (Ed25519) for authenticated HTTP/WS requests
 /// (enforced in `--proxy-mode` behind nginx where TLS terminates at the reverse proxy).
 pub fn canonical_http_auth_bytes(

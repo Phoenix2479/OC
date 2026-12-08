@@ -141,6 +141,8 @@ pub enum IpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_dir: Option<String>,
     },
+    /// Zero-downtime rotation of this device's client mTLS certificate and signed prekey (SPK).
+    RotateCert,
     Subscribe,
 }
 
@@ -164,6 +166,10 @@ pub struct StatusSnapshot {
     pub mailbox_url: String,
     pub connection: ConnectionState,
     pub total_unread: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_days_remaining: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +265,13 @@ pub enum IpcResponseData {
         filename: String,
         mime_type: String,
         size_bytes: u64,
+    },
+    CertRotated {
+        device_id: DeviceId,
+        new_tls_cert_fp: Sha256Hex,
+        spk_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_days_remaining: Option<i64>,
     },
 }
 

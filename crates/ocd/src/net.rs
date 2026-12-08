@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use oc_crypto::{DeviceRequestSigner, sha256_digest_hex};
@@ -9,8 +9,9 @@ use oc_proto::{
     HTTP_AUTH_DEVICE_HEADER, HTTP_AUTH_SIGNATURE_HEADER, HTTP_AUTH_TIMESTAMP_HEADER,
     HTTP_MEDIA_PERMIT_HEADER, InboxEnvelope, InboxResponse, InviteRequest,
     IssueInviteCodeResponse, MediaPermitWire, MessageId, PermitId, PermitsResponse, PrekeyBundle,
-    ProfileName, ReceiptsRequest, ReceiptsResponse, SendMessageRequest, SendMessageResponse,
-    Sha256Hex, StaleDevicesError, UploadBlobResponse, canonical_http_auth_bytes,
+    ProfileName, ReceiptsRequest, ReceiptsResponse, RotateCertRequest, RotateCertResponse,
+    SendMessageRequest, SendMessageResponse, Sha256Hex, StaleDevicesError, UploadBlobResponse,
+    canonical_http_auth_bytes,
 };
 use reqwest::Method;
 use serde::Serialize;
@@ -40,11 +41,10 @@ pub struct MailboxClient {
     base_url: String,
     ws_url: String,
     server_cert_pin: Option<Sha256Hex>,
-    client_tls_cert_pem: String,
-    client_tls_key_pem: String,
+    client_tls_pem: Arc<StdRwLock<(String, String)>>,
     bearer_token: String,
     signer: DeviceRequestSigner,
-    http: reqwest::Client,
+    http: Arc<StdRwLock<reqwest::Client>>,
 }
 
 impl MailboxClient {
@@ -77,12 +77,35 @@ impl MailboxClient {
             base_url,
             ws_url,
             server_cert_pin,
-            client_tls_cert_pem,
-            client_tls_key_pem,
+            client_tls_pem: Arc::new(StdRwLock::new((client_tls_cert_pem, client_tls_key_pem))),
             bearer_token,
             signer,
-            http,
+            http: Arc::new(StdRwLock::new(http)),
         })
+    }
+
+    fn http_client(&self) -> reqwest::Client {
+        self.http.read().expect("http client lock poisoned").clone()
+    }
+
+    /// Hot-swaps the active client mTLS certificate & key in-place for zero-downtime cert rotation.
+    pub fn swap_client_tls_cert(
+        &self,
+        new_cert_pem: String,
+        new_key_pem: String,
+    ) -> anyhow::Result<()> {
+        let tls_cfg = build_client_tls_config(
+            self.server_cert_pin.clone(),
+            Some((&new_cert_pem, &new_key_pem)),
+        )?;
+        let new_http = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls_cfg)
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()?;
+        *self.client_tls_pem.write().expect("tls lock poisoned") = (new_cert_pem, new_key_pem);
+        *self.http.write().expect("http lock poisoned") = new_http;
+        Ok(())
     }
 
     /// Unauthenticated, TLS 1.3 bootstrap claim (`POST /v1/enroll/claim`).
@@ -136,7 +159,7 @@ impl MailboxClient {
         let url = format!("{}{path_and_query}", self.base_url);
         let (dev_id, ts, sig) = self.sign_request_headers(method.as_str(), &url, &[])?;
         let resp = self
-            .http
+            .http_client()
             .request(method, &url)
             .bearer_auth(&self.bearer_token)
             .header(HTTP_AUTH_DEVICE_HEADER, dev_id)
@@ -157,7 +180,7 @@ impl MailboxClient {
         let body = serde_json::to_vec(payload)?;
         let (dev_id, ts, sig) = self.sign_request_headers(method.as_str(), &url, &body)?;
         let resp = self
-            .http
+            .http_client()
             .request(method, &url)
             .bearer_auth(&self.bearer_token)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -191,9 +214,14 @@ impl MailboxClient {
             HTTP_AUTH_SIGNATURE_HEADER,
             HeaderValue::from_str(&sig)?,
         );
+        let (cert_pem, key_pem) = self
+            .client_tls_pem
+            .read()
+            .expect("tls lock poisoned")
+            .clone();
         let tls_cfg = build_client_tls_config(
             self.server_cert_pin.clone(),
-            Some((&self.client_tls_cert_pem, &self.client_tls_key_pem)),
+            Some((&cert_pem, &key_pem)),
         )?;
         let connector = Connector::Rustls(Arc::new(tls_cfg));
         let (stream, _) =
@@ -434,7 +462,7 @@ impl MailboxClient {
         let url = format!("{}{path}", self.base_url);
         let (dev_id, ts, sig) = self.sign_request_headers("PUT", &url, ciphertext)?;
         let resp = self
-            .http
+            .http_client()
             .put(&url)
             .bearer_auth(&self.bearer_token)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -455,6 +483,14 @@ impl MailboxClient {
             .await?;
         let resp = ensure_ok(resp, "GET /v1/blobs").await?;
         Ok(resp.bytes().await?.to_vec())
+    }
+
+    pub async fn rotate_cert(&self, req: &RotateCertRequest) -> anyhow::Result<RotateCertResponse> {
+        let resp = self
+            .send_authed_json(Method::POST, "/v1/devices/rotate-cert", req)
+            .await?;
+        let resp = ensure_ok(resp, "POST /v1/devices/rotate-cert").await?;
+        Ok(resp.json().await?)
     }
 }
 

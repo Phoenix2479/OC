@@ -1584,3 +1584,74 @@ async fn phase_2c_directional_media_permits_online_only_revoke_regrant_and_safe_
     let _ = bob_ws.await;
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[tokio::test]
+async fn phase_2d_zero_downtime_cert_and_spk_rotation_and_expiry_reporting() {
+    let srv = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-e2e-2d-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let alice = enroll_daemon(&srv, &work_dir, "alice", "alice").await;
+    let bob = enroll_daemon(&srv, &work_dir, "bob", "bob").await;
+    let p_alice = ProfileName::parse("alice").unwrap();
+    let p_bob = ProfileName::parse("bob").unwrap();
+
+    alice.approve_contact(&p_bob).await.unwrap();
+    bob.approve_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+    bob.sync_once().await.unwrap();
+    alice
+        .pin_trusted_device_sync(&p_bob, bob.own_roster_entry().await)
+        .unwrap();
+    bob.pin_trusted_device_sync(&p_alice, alice.own_roster_entry().await)
+        .unwrap();
+
+    // 1. Fresh 365-day cert reports ~364-365 days remaining and no warning.
+    let status_before = alice.status_snapshot().await.unwrap();
+    let days = status_before.cert_days_remaining.expect("cert days parsed");
+    assert!((363..=366).contains(&days), "unexpected cert days: {days}");
+    assert!(status_before.cert_warning.is_none());
+
+    // 2. Zero-downtime rotation: rotates client mTLS cert + SPK (spk_id 1 -> 2) in-place!
+    let (new_fp, new_spk_id, rot_days) = alice.rotate_device_credentials().await.unwrap();
+    assert_eq!(new_spk_id, 2);
+    assert_eq!(new_fp.as_str().len(), 64);
+    assert!(rot_days.unwrap() >= 363);
+
+    // 3. Alice immediately sends & receives over the NEW mTLS cert without restarting!
+    let dm = alice
+        .store()
+        .list_conversation_views()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.title == "bob" && c.active)
+        .unwrap()
+        .conversation_id;
+    alice
+        .send_text(dm, "Sent right after zero-downtime cert rotation!".into(), None)
+        .await
+        .unwrap();
+    bob.sync_once().await.unwrap();
+    let bob_msgs = bob.store().get_messages(dm, None, 10).unwrap();
+    assert_eq!(
+        bob_msgs.last().unwrap().body,
+        "Sent right after zero-downtime cert rotation!"
+    );
+
+    // 4. Reopening Alice's daemon from persisted KeyStore continues seamlessly on the rotated cert!
+    drop(alice);
+    let alice_reopened = DaemonEngine::open(daemon_cfg(&work_dir.join("alice")))
+        .await
+        .unwrap();
+    bob.send_text(dm, "Reply after Alice reopened on rotated cert!".into(), None)
+        .await
+        .unwrap();
+    alice_reopened.sync_once().await.unwrap();
+    let alice_msgs = alice_reopened.store().get_messages(dm, None, 10).unwrap();
+    assert_eq!(
+        alice_msgs.last().unwrap().body,
+        "Reply after Alice reopened on rotated cert!"
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

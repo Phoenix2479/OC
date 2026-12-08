@@ -4,11 +4,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use oc_proto::{DeviceId, EmailAddress, EnrollUri, PrekeyBundle, ProfileName};
+use oc_proto::{
+    CERT_EXPIRY_WARN_DAYS, DeviceId, EmailAddress, EnrollUri, PrekeyBundle, ProfileName,
+};
 use oc_server::{
-    AppState, MailTransport, MailboxStore, RateLimiter, StreamHub, bind_tcp_listener, build_router,
-    build_server_tls_config, load_or_create_server_cert, serve_proxy_http, serve_tls,
-    spawn_expiry_worker, spawn_mail_worker,
+    AppState, MailTransport, MailboxStore, RateLimitConfig, RateLimiter, StreamHub,
+    bind_tcp_listener, build_router, build_server_tls_config, load_or_create_server_cert, now_unix,
+    serve_proxy_http, serve_tls, spawn_expiry_worker, spawn_mail_worker,
 };
 use serde_json::json;
 use tokio::sync::{Notify, oneshot};
@@ -48,7 +50,21 @@ enum Command {
         /// Use /usr/sbin/sendmail instead of the default private outgoing/ pickup maildir.
         #[arg(long)]
         sendmail: bool,
+        /// Maximum pending storage quota per profile in MiB (messages + encrypted media blobs).
+        #[arg(long, env = "OC_PROFILE_QUOTA_MB", default_value_t = 50)]
+        profile_quota_mb: u64,
+        /// Per-device authenticated request burst limit.
+        #[arg(long, env = "OC_RATE_DEVICE_BURST", default_value_t = 240)]
+        rate_limit_device_burst: u32,
+        /// Per-device sustained authenticated requests per second.
+        #[arg(long, env = "OC_RATE_DEVICE_RPS", default_value_t = 15)]
+        rate_limit_device_rps: u32,
+        /// Per-IP unauthenticated `/v1/enroll/claim` burst limit.
+        #[arg(long, env = "OC_RATE_ENROLL_BURST", default_value_t = 8)]
+        rate_limit_enroll_burst: u32,
     },
+    /// Inspect server-cert.pem SHA-256 fingerprint and remaining days (exits non-zero if <= 30 days).
+    CertStatus,
     /// Generate a 15-minute single-use oc-enroll:// URI for a profile's new device.
     InviteDevice {
         profile: String,
@@ -114,7 +130,6 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&state_dir)?;
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
     let db_path = state_dir.join("mailbox.db");
-    let store = Arc::new(MailboxStore::open(&db_path)?);
 
     match cli.command {
         Command::Serve {
@@ -124,7 +139,19 @@ async fn main() -> anyhow::Result<()> {
             proxy_mode,
             mail_from,
             sendmail,
+            profile_quota_mb,
+            rate_limit_device_burst,
+            rate_limit_device_rps,
+            rate_limit_enroll_burst,
         } => {
+            let quota_bytes = (profile_quota_mb.max(1) as i64) * 1024 * 1024;
+            let store = Arc::new(MailboxStore::open(&db_path)?.with_quota_bytes(quota_bytes));
+            let rate_limiter = Arc::new(RateLimiter::new(RateLimitConfig {
+                enroll_burst: f64::from(rate_limit_enroll_burst.max(1)),
+                enroll_refill_per_sec: 0.25,
+                device_burst: f64::from(rate_limit_device_burst.max(1)),
+                device_refill_per_sec: f64::from(rate_limit_device_rps.max(1)),
+            }));
             if proxy_mode && !bind.ip().is_loopback() {
                 anyhow::bail!(
                     "--proxy-mode may ONLY bind loopback (127.0.0.1 or ::1) behind nginx; refusing {bind}"
@@ -160,11 +187,12 @@ async fn main() -> anyhow::Result<()> {
                     mail_wake,
                     server_cert_pem: String::new(),
                     proxy_mode: true,
-                    rate_limiter: Arc::new(RateLimiter::default()),
+                    rate_limiter,
                 };
                 let router = build_router(app_state);
                 tracing::info!(
                     %bind,
+                    profile_quota_mb,
                     "oc-server listening in loopback --proxy-mode (Bearer + Ed25519 request-proof auth)"
                 );
                 serve_proxy_http(listener, router, shutdown_rx).await?;
@@ -191,6 +219,14 @@ async fn main() -> anyhow::Result<()> {
                 }
 
                 let cert = load_or_create_server_cert(&state_dir, &cn, &dns_names, &ips)?;
+                if let Some(days) = oc_crypto::cert_days_remaining(&cert.cert_pem, now_unix())
+                    && days <= CERT_EXPIRY_WARN_DAYS
+                {
+                    tracing::warn!(
+                        days_remaining = days,
+                        "server-cert.pem expires in {days} days — plan certificate renewal soon (see docs/OPERATIONS.md)"
+                    );
+                }
                 let tls_cfg = build_server_tls_config(&cert.cert_pem, &cert.key_pem)?;
 
                 let app_state = AppState {
@@ -199,16 +235,36 @@ async fn main() -> anyhow::Result<()> {
                     mail_wake,
                     server_cert_pem: cert.cert_pem,
                     proxy_mode: false,
-                    rate_limiter: Arc::new(RateLimiter::default()),
+                    rate_limiter,
                 };
                 let router = build_router(app_state);
 
                 tracing::info!(
                     %bind,
                     cert_pin = %cert.fingerprint,
+                    profile_quota_mb,
                     "oc-server TLS 1.3 mailbox listening"
                 );
                 serve_tls(listener, tls_cfg, router, shutdown_rx).await?;
+            }
+        }
+        Command::CertStatus => {
+            let cert_path = state_dir.join("server-cert.pem");
+            let cert_pem = std::fs::read_to_string(&cert_path).map_err(|_| {
+                anyhow::anyhow!(
+                    "server-cert.pem not found in {} (not used in --proxy-mode behind certbot/nginx)",
+                    state_dir.display()
+                )
+            })?;
+            let pin = oc_server::cert_pem_fingerprint(&cert_pem)?;
+            let days = oc_crypto::cert_days_remaining(&cert_pem, now_unix())
+                .ok_or_else(|| anyhow::anyhow!("failed to parse X.509 validity timestamp"))?;
+            println!("Server TLS pin:  sha256:{pin}");
+            println!("Days remaining:  {days}");
+            if days <= CERT_EXPIRY_WARN_DAYS {
+                anyhow::bail!(
+                    "WARNING: server-cert.pem has {days} days remaining (<= {CERT_EXPIRY_WARN_DAYS}d threshold)"
+                );
             }
         }
         Command::InviteDevice {
@@ -216,6 +272,7 @@ async fn main() -> anyhow::Result<()> {
             url,
             webpki,
         } => {
+            let store = MailboxStore::open(&db_path)?;
             let profile = ProfileName::parse(profile)?;
             let parsed_url = Url::parse(&url)?;
             let code = store.create_enroll_code(&profile)?;
@@ -235,6 +292,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{uri}");
         }
         Command::Enroll { bundle, ticket_out } => {
+            let store = MailboxStore::open(&db_path)?;
             let raw = std::fs::read_to_string(&bundle)?;
             let parsed: PrekeyBundle = serde_json::from_str(&raw)?;
             let token = store.enroll_device_direct(&parsed)?;
@@ -253,11 +311,13 @@ async fn main() -> anyhow::Result<()> {
             println!("Enrolled device {} for '{}'", parsed.device_id, parsed.profile);
         }
         Command::Revoke { device_id } => {
+            let store = MailboxStore::open(&db_path)?;
             let dev = device_id.parse::<DeviceId>()?;
             store.revoke_device(dev)?;
             println!("Revoked device {dev}");
         }
         Command::SetInviteEmail { profile, email } => {
+            let store = MailboxStore::open(&db_path)?;
             let p = ProfileName::parse(profile)?;
             let e = EmailAddress::parse(&email)?;
             store.bind_invite_email(&p, &e)?;
