@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use oc_crypto::DeviceSecrets;
-use oc_proto::{ClaimId, MailboxId, ProfileName, Sha256Hex};
+use oc_proto::{ClaimId, DeviceId, MailboxId, ProfileName, Sha256Hex};
 use serde::{Deserialize, Serialize};
 
 /// All sensitive per-mailbox device credentials stored in the OS keyring (`oo7`) or
@@ -37,6 +37,18 @@ pub struct PendingEnrollment {
     pub device_secrets: DeviceSecrets,
     pub client_tls_cert_pem: String,
     pub client_tls_key_pem: String,
+}
+
+/// Write-ahead state persisted (`0600`, fsync'd) BEFORE calling `POST /v1/devices/rotate-cert`
+/// so a crash between server commit and keystore update can never lock out a device even after
+/// the 10-minute old-cert grace window expires.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PendingCertRotation {
+    pub mailbox_id: MailboxId,
+    pub device_id: DeviceId,
+    pub new_tls_cert_pem: String,
+    pub new_tls_key_pem: String,
+    pub new_tls_cert_fp: Sha256Hex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +90,11 @@ impl KeyStore {
             .join(format!("pending-enroll.{}.json", mailbox_id.as_str()))
     }
 
+    fn pending_cert_rotation_path(&self, mailbox_id: &MailboxId) -> PathBuf {
+        self.state_dir
+            .join(format!("pending-cert-rot.{}.json", mailbox_id.as_str()))
+    }
+
     fn keyring_attrs(mailbox_id: &MailboxId) -> Vec<(&'static str, String)> {
         vec![
             ("application", "oc-daemon".to_owned()),
@@ -114,6 +131,31 @@ impl KeyStore {
 
     pub fn clear_pending_enrollment(&self, mailbox_id: &MailboxId) {
         let _ = std::fs::remove_file(self.pending_enrollment_path(mailbox_id));
+    }
+
+    pub fn save_pending_cert_rotation(&self, pending: &PendingCertRotation) -> anyhow::Result<()> {
+        let json = serde_json::to_vec(pending)?;
+        write_private_atomic(
+            &self.state_dir,
+            &self.pending_cert_rotation_path(&pending.mailbox_id),
+            &json,
+        )
+    }
+
+    pub fn load_pending_cert_rotation(
+        &self,
+        mailbox_id: &MailboxId,
+    ) -> anyhow::Result<Option<PendingCertRotation>> {
+        let path = self.pending_cert_rotation_path(mailbox_id);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(&path)?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    pub fn clear_pending_cert_rotation(&self, mailbox_id: &MailboxId) {
+        let _ = std::fs::remove_file(self.pending_cert_rotation_path(mailbox_id));
     }
 
     pub async fn save(&self, bundle: &AccountSecretBundle) -> anyhow::Result<()> {

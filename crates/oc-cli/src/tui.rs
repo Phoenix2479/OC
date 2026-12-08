@@ -45,6 +45,7 @@ pub struct TuiState {
     pub conversations: Vec<ConversationView>,
     pub filter: String,
     pub selected_idx: usize,
+    pub active_mailbox: Option<MailboxId>,
     pub active_conversation: Option<ConversationId>,
     pub messages: Vec<MessageView>,
     /// Lines scrolled up from the bottom of the message pane (0 = auto-pinned to latest).
@@ -71,6 +72,7 @@ impl TuiState {
             conversations: Vec::new(),
             filter: String::new(),
             selected_idx: 0,
+            active_mailbox: None,
             active_conversation: None,
             messages: Vec::new(),
             scroll_from_bottom: 0,
@@ -134,6 +136,7 @@ impl TuiState {
         if let Some((idx, conv)) = found {
             self.filter.clear();
             self.selected_idx = idx;
+            self.active_mailbox = Some(conv.mailbox_id.clone());
             self.active_conversation = Some(conv.conversation_id);
             self.scroll_from_bottom = 0;
             self.focus = FocusPane::Composer;
@@ -145,30 +148,54 @@ impl TuiState {
         None
     }
 
+    fn matches_active_conv(&self, mailbox_id: Option<&MailboxId>, cid: ConversationId) -> bool {
+        if self.active_conversation != Some(cid) {
+            return false;
+        }
+        match (mailbox_id, self.active_mailbox.as_ref()) {
+            (Some(ev_mb), Some(act_mb)) => ev_mb == act_mb,
+            _ => true,
+        }
+    }
+
+    fn active_conversation_view(&self) -> Option<&ConversationView> {
+        let cid = self.active_conversation?;
+        if let Some(ref mb) = self.active_mailbox {
+            self.conversations
+                .iter()
+                .find(|c| c.conversation_id == cid && &c.mailbox_id == mb)
+        } else {
+            self.conversations.iter().find(|c| c.conversation_id == cid)
+        }
+    }
+
     /// Applies an incoming live `IpcEvent` from `ocd` to the TUI state.
     /// Returns `Some(conversation_id)` when an incoming message arrived directly in the
     /// currently open composer chat so the caller can send `MarkRead` to `ocd`.
     pub fn apply_event(&mut self, event: IpcEvent) -> Option<ConversationId> {
         match event {
             IpcEvent::MessageReceived {
+                mailbox_id,
                 conversation_id,
                 message,
             } => {
-                let viewing_live = self.active_conversation == Some(conversation_id)
+                let viewing_live = self.matches_active_conv(mailbox_id.as_ref(), conversation_id)
                     && self.focus == FocusPane::Composer;
                 let incoming_in_live_chat = viewing_live && !message.outgoing;
-                if let Some(conv) = self
-                    .conversations
-                    .iter_mut()
-                    .find(|c| c.conversation_id == conversation_id)
-                {
+                if let Some(conv) = self.conversations.iter_mut().find(|c| {
+                    c.conversation_id == conversation_id
+                        && mailbox_id
+                            .as_ref()
+                            .map(|mb| &c.mailbox_id == mb)
+                            .unwrap_or(true)
+                }) {
                     conv.last_message_preview = Some(message.body.clone());
                     conv.last_event_at_ms = Some(message.timestamp_ms);
                     if !viewing_live && !message.outgoing {
                         conv.unread_count += 1;
                     }
                 }
-                if self.active_conversation == Some(conversation_id)
+                if self.matches_active_conv(mailbox_id.as_ref(), conversation_id)
                     && !self.messages.iter().any(|m| m.id == message.id)
                 {
                     self.messages.push(message);
@@ -176,11 +203,12 @@ impl TuiState {
                 incoming_in_live_chat.then_some(conversation_id)
             }
             IpcEvent::MessageStatus {
+                mailbox_id,
                 conversation_id,
                 id,
                 status,
             } => {
-                if self.active_conversation == Some(conversation_id)
+                if self.matches_active_conv(mailbox_id.as_ref(), conversation_id)
                     && let Some(msg) = self.messages.iter_mut().find(|m| m.id == id)
                 {
                     msg.status = status;
@@ -188,11 +216,10 @@ impl TuiState {
                 None
             }
             IpcEvent::ContactUpdated { conversation } => {
-                if let Some(existing) = self
-                    .conversations
-                    .iter_mut()
-                    .find(|c| c.conversation_id == conversation.conversation_id)
-                {
+                if let Some(existing) = self.conversations.iter_mut().find(|c| {
+                    c.conversation_id == conversation.conversation_id
+                        && c.mailbox_id == conversation.mailbox_id
+                }) {
                     *existing = conversation;
                 } else {
                     self.conversations.push(conversation);
@@ -470,15 +497,52 @@ impl TuiState {
                 }))
             }
             "/save" => {
-                if arg.is_empty() {
-                    return Err("Usage: /save <message-id>".into());
-                }
-                let message_id: oc_proto::MessageId = arg
-                    .parse()
-                    .map_err(|_| format!("Invalid message UUID '{arg}'"))?;
+                let mut parts = arg.splitn(2, char::is_whitespace);
+                let selector = parts.next().unwrap_or("").trim();
+                let output_dir = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let message_id = if selector.is_empty() {
+                    self.messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.kind != oc_proto::MessageKind::Text)
+                        .map(|m| m.id)
+                        .ok_or_else(|| {
+                            "No media attachment in this conversation (or pass `/save <id-prefix>`)"
+                                .to_owned()
+                        })?
+                } else if let Ok(full) = selector.parse::<oc_proto::MessageId>() {
+                    full
+                } else {
+                    let lower = selector.to_ascii_lowercase();
+                    let matches: Vec<_> = self
+                        .messages
+                        .iter()
+                        .filter(|m| {
+                            m.kind != oc_proto::MessageKind::Text
+                                && m.id.to_string().to_ascii_lowercase().starts_with(&lower)
+                        })
+                        .collect();
+                    match matches.len() {
+                        0 => {
+                            return Err(format!(
+                                "No media attachment matching '{selector}' in this conversation"
+                            ));
+                        }
+                        1 => matches[0].id,
+                        n => {
+                            return Err(format!(
+                                "Prefix '{selector}' is ambiguous ({n} attachments match); enter more characters"
+                            ));
+                        }
+                    }
+                };
                 Ok(ComposerAction::Ipc(IpcCommand::DownloadMedia {
                     message_id,
-                    output_dir: None,
+                    output_dir,
                 }))
             }
             "/mailbox" => {
@@ -507,7 +571,7 @@ impl TuiState {
                 }
             }
             "/help" => Ok(ComposerAction::Notice(
-                "Commands: /invite-code  /accept <tok>  /approve  /remove  /verify  /group <create|add|remove|info>  /permit <grant|revoke|list>  /send-file <path>  /send-voice <path>  /save <id>  /mailbox [id]  /quit"
+                "Commands: /invite-code  /accept <tok>  /approve  /remove  /verify  /group <create|add|remove|info>  /permit <grant|revoke|list>  /send-file <path>  /send-voice <path>  /save [id] [dir]  /mailbox [id]  /quit"
                     .into(),
             )),
             other => Err(format!("Unknown command '{other}'. Type /help for commands.")),
@@ -556,9 +620,9 @@ impl TuiState {
     /// Returns the mailbox to target for mailbox-scoped slash commands (active conversation's
     /// mailbox if one is selected, otherwise the user's explicit `/mailbox` selection).
     pub fn command_mailbox_id(&self) -> Option<MailboxId> {
-        self.active_conversation
-            .and_then(|cid| self.conversations.iter().find(|c| c.conversation_id == cid))
-            .map(|c| c.mailbox_id.clone())
+        self.active_mailbox
+            .clone()
+            .or_else(|| self.active_conversation_view().map(|c| c.mailbox_id.clone()))
             .or_else(|| self.default_mailbox.clone())
     }
 
@@ -583,8 +647,7 @@ impl TuiState {
 
     fn active_dm_peer(&self) -> Result<ProfileName, String> {
         let conv = self
-            .active_conversation
-            .and_then(|cid| self.conversations.iter().find(|c| c.conversation_id == cid))
+            .active_conversation_view()
             .ok_or_else(|| "Select a DM conversation first".to_owned())?;
         if conv.kind != ConversationKind::Dm {
             return Err("Active conversation is a group, not a DM".to_owned());
@@ -594,13 +657,61 @@ impl TuiState {
 
     fn active_group_id(&self) -> Result<ConversationId, String> {
         let conv = self
-            .active_conversation
-            .and_then(|cid| self.conversations.iter().find(|c| c.conversation_id == cid))
+            .active_conversation_view()
             .ok_or_else(|| "Select a group conversation first".to_owned())?;
         if conv.kind != ConversationKind::Group {
             return Err("Active conversation is a DM, not a group".to_owned());
         }
         Ok(conv.conversation_id)
+    }
+}
+
+/// Resolves a conversation target name cleanly across 1..N mailboxes, refusing to guess when
+/// multiple active conversations share the same title across different mailboxes.
+pub fn resolve_unique_conversation<'a>(
+    conversations: &'a [ConversationView],
+    target: &str,
+    selected_mailbox: Option<&MailboxId>,
+    require_active: bool,
+) -> Result<&'a ConversationView, String> {
+    let active_matches: Vec<&ConversationView> = conversations
+        .iter()
+        .filter(|c| {
+            c.active
+                && c.title.eq_ignore_ascii_case(target)
+                && selected_mailbox
+                    .map(|m| &c.mailbox_id == m)
+                    .unwrap_or(true)
+        })
+        .collect();
+
+    let candidates = if !active_matches.is_empty() || require_active {
+        active_matches
+    } else {
+        conversations
+            .iter()
+            .filter(|c| {
+                c.title.eq_ignore_ascii_case(target)
+                    && selected_mailbox
+                        .map(|m| &c.mailbox_id == m)
+                        .unwrap_or(true)
+            })
+            .collect()
+    };
+
+    match candidates.len() {
+        0 => Err(format!("no conversation matching '{target}'")),
+        1 => Ok(candidates[0]),
+        _ => {
+            let mbs: Vec<String> = candidates
+                .iter()
+                .map(|c| format!("[{}]", c.mailbox_id))
+                .collect();
+            Err(format!(
+                "ambiguous recipient '{target}' matches multiple mailboxes ({}) — pass `--mailbox <id>`",
+                mbs.join(", ")
+            ))
+        }
     }
 }
 
@@ -652,11 +763,13 @@ pub async fn run_tui(socket_path: &Path, initial_target: Option<&str>) -> anyhow
 
     if let Some(target) = initial_target {
         if let Some(cid) = state.select_by_target(target) {
-            open_conversation(&ipc, &mut state, cid).await;
+            let mb = state.active_mailbox.clone();
+            open_conversation(&ipc, &mut state, mb, cid).await;
         }
     } else if let Some(first) = state.selected_conversation() {
         let cid = first.conversation_id;
-        load_conversation_preview(&ipc, &mut state, cid).await;
+        let mb = Some(first.mailbox_id.clone());
+        load_conversation_preview(&ipc, &mut state, mb, cid).await;
     }
 
     enable_raw_mode()?;
@@ -673,16 +786,21 @@ pub async fn run_tui(socket_path: &Path, initial_target: Option<&str>) -> anyhow
 async fn load_conversation_preview(
     ipc: &LiveIpcSession,
     state: &mut TuiState,
+    mb: Option<MailboxId>,
     cid: ConversationId,
 ) {
+    state.active_mailbox = mb.clone();
     state.active_conversation = Some(cid);
     state.scroll_from_bottom = 0;
     if let Ok(IpcResponseData::Messages { messages }) = ipc
-        .request(IpcCommand::GetMessages {
-            conversation_id: cid,
-            before_seq: None,
-            limit: 100,
-        })
+        .request_for_mailbox(
+            mb,
+            IpcCommand::GetMessages {
+                conversation_id: cid,
+                before_seq: None,
+                limit: 100,
+            },
+        )
         .await
     {
         state.messages = messages;
@@ -693,19 +811,22 @@ async fn load_conversation_preview(
 async fn open_conversation(
     ipc: &LiveIpcSession,
     state: &mut TuiState,
+    mb: Option<MailboxId>,
     cid: ConversationId,
 ) {
-    load_conversation_preview(ipc, state, cid).await;
+    load_conversation_preview(ipc, state, mb.clone(), cid).await;
     let _ = ipc
-        .request(IpcCommand::MarkRead {
-            conversation_id: cid,
-        })
+        .request_for_mailbox(
+            mb.clone(),
+            IpcCommand::MarkRead {
+                conversation_id: cid,
+            },
+        )
         .await;
-    if let Some(c) = state
-        .conversations
-        .iter_mut()
-        .find(|c| c.conversation_id == cid)
-    {
+    if let Some(c) = state.conversations.iter_mut().find(|c| {
+        c.conversation_id == cid
+            && mb.as_ref().map(|m| &c.mailbox_id == m).unwrap_or(true)
+    }) {
         c.unread_count = 0;
     }
 }
@@ -719,9 +840,12 @@ async fn run_event_loop(
         while let Ok(ev) = ipc.events_rx.try_recv() {
             if let Some(cid_to_mark) = state.apply_event(ev) {
                 let _ = ipc
-                    .request(IpcCommand::MarkRead {
-                        conversation_id: cid_to_mark,
-                    })
+                    .request_for_mailbox(
+                        state.active_mailbox.clone(),
+                        IpcCommand::MarkRead {
+                            conversation_id: cid_to_mark,
+                        },
+                    )
                     .await;
             }
         }
@@ -767,11 +891,14 @@ async fn run_event_loop(
                             });
                             if let Some((peer, device_id, expected_fp)) = target {
                                 match ipc
-                                    .request(IpcCommand::VerifyDevice {
-                                        peer: peer.clone(),
-                                        device_id,
-                                        expected_fingerprint: Some(expected_fp),
-                                    })
+                                    .request_for_mailbox(
+                                        state.command_mailbox_id(),
+                                        IpcCommand::VerifyDevice {
+                                            peer: peer.clone(),
+                                            device_id,
+                                            expected_fingerprint: Some(expected_fp),
+                                        },
+                                    )
                                     .await
                                 {
                                     Ok(IpcResponseData::DeviceFingerprint {
@@ -786,7 +913,8 @@ async fn run_event_loop(
                                             format_safety_blocks(&fingerprint)
                                         ));
                                         if let Some(cid) = state.active_conversation {
-                                            open_conversation(ipc, state, cid).await;
+                                            let mb = state.active_mailbox.clone();
+                                            open_conversation(ipc, state, mb, cid).await;
                                         }
                                     }
                                     Ok(_) => {
@@ -824,8 +952,9 @@ async fn run_event_loop(
                                 state.filter.clear();
                                 state.clamp_selection();
                                 if let Some(c) = state.selected_conversation() {
+                                    let mb = Some(c.mailbox_id.clone());
                                     let cid = c.conversation_id;
-                                    load_conversation_preview(ipc, state, cid).await;
+                                    load_conversation_preview(ipc, state, mb, cid).await;
                                 }
                             }
                         }
@@ -833,8 +962,9 @@ async fn run_event_loop(
                             if state.selected_idx > 0 {
                                 state.selected_idx -= 1;
                                 if let Some(c) = state.selected_conversation() {
+                                    let mb = Some(c.mailbox_id.clone());
                                     let cid = c.conversation_id;
-                                    load_conversation_preview(ipc, state, cid).await;
+                                    load_conversation_preview(ipc, state, mb, cid).await;
                                 }
                             }
                         }
@@ -843,15 +973,17 @@ async fn run_event_loop(
                             if state.selected_idx + 1 < len {
                                 state.selected_idx += 1;
                                 if let Some(c) = state.selected_conversation() {
+                                    let mb = Some(c.mailbox_id.clone());
                                     let cid = c.conversation_id;
-                                    load_conversation_preview(ipc, state, cid).await;
+                                    load_conversation_preview(ipc, state, mb, cid).await;
                                 }
                             }
                         }
                         KeyCode::Enter | KeyCode::Tab => {
                             if let Some(c) = state.selected_conversation() {
+                                let mb = Some(c.mailbox_id.clone());
                                 let cid = c.conversation_id;
-                                open_conversation(ipc, state, cid).await;
+                                open_conversation(ipc, state, mb, cid).await;
                             }
                             state.enter_composer();
                         }
@@ -859,8 +991,9 @@ async fn run_event_loop(
                             state.filter.pop();
                             state.clamp_selection();
                             if let Some(c) = state.selected_conversation() {
+                                let mb = Some(c.mailbox_id.clone());
                                 let cid = c.conversation_id;
-                                load_conversation_preview(ipc, state, cid).await;
+                                load_conversation_preview(ipc, state, mb, cid).await;
                             }
                         }
                         KeyCode::Char('/') if state.filter.is_empty() => {
@@ -871,8 +1004,9 @@ async fn run_event_loop(
                             state.filter.push(ch);
                             state.clamp_selection();
                             if let Some(c) = state.selected_conversation() {
+                                let mb = Some(c.mailbox_id.clone());
                                 let cid = c.conversation_id;
-                                load_conversation_preview(ipc, state, cid).await;
+                                load_conversation_preview(ipc, state, mb, cid).await;
                             }
                         }
                         _ => {}
@@ -936,8 +1070,12 @@ async fn run_event_loop(
                                                             if let Some(cid) =
                                                                 state.active_conversation
                                                             {
-                                                                open_conversation(ipc, state, cid)
-                                                                    .await;
+                                                                let mb =
+                                                                    state.active_mailbox.clone();
+                                                                open_conversation(
+                                                                    ipc, state, mb, cid,
+                                                                )
+                                                                .await;
                                                             }
                                                         }
                                                         Ok(_) => state.notice = None,
@@ -1042,7 +1180,8 @@ async fn run_event_loop(
                                             state.notice = None;
                                             state.scroll_from_bottom = 0;
                                             if let Some(cid) = reload_cid {
-                                                open_conversation(ipc, state, cid).await;
+                                                let mb = state.active_mailbox.clone();
+                                                open_conversation(ipc, state, mb, cid).await;
                                             }
                                         }
                                         Err(err) => {
@@ -1192,11 +1331,15 @@ fn render_ui(f: &mut Frame<'_>, state: &TuiState) {
         .split(body[1]);
 
     let conv_title = state
-        .active_conversation
-        .and_then(|cid| state.conversations.iter().find(|c| c.conversation_id == cid))
+        .active_conversation_view()
         .map(|c| {
+            let mb = if multi_mb {
+                format!(" [{}]", c.mailbox_id)
+            } else {
+                String::new()
+            };
             if c.kind == ConversationKind::Group {
-                format!("# {}  [Group · {} members]", c.title, c.members.len())
+                format!("# {}{mb}  [Group · {} members]", c.title, c.members.len())
             } else {
                 let email = c
                     .email
@@ -1204,7 +1347,7 @@ fn render_ui(f: &mut Frame<'_>, state: &TuiState) {
                     .map(|e| format!(" <{e}>"))
                     .unwrap_or_default();
                 let trust = if c.verified { "Verified" } else { "Unverified" };
-                format!("{}{}  [{trust}]", c.title, email)
+                format!("{}{}{mb}  [{trust}]", c.title, email)
             }
         })
         .unwrap_or_else(|| "No conversation selected".into());
@@ -1226,6 +1369,8 @@ fn render_ui(f: &mut Frame<'_>, state: &TuiState) {
                 DeliveryStatus::Expired => "Expired",
             };
             format!("  [{lbl} {}]", &m.id.to_string()[..8])
+        } else if m.kind != oc_proto::MessageKind::Text {
+            format!("  [/save {}]", &m.id.to_string()[..8])
         } else {
             String::new()
         };

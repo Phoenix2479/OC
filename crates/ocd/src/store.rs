@@ -7,8 +7,8 @@ use oc_crypto::RatchetSession;
 use oc_proto::{
     Address, ConversationId, ConversationKind, ConversationSummaryWire, ConversationView,
     DeliveryStatus, DeviceId, EmailAddress, EpochId, GroupRoster, InboxEnvelope, MailboxId,
-    MediaAttachmentMeta, MessageId, MessageKind, MessageView, PermitId, ProfileName,
-    RosterDeviceEntry, SendMessageRequest, Sha256Hex,
+    MediaAttachmentMeta, MediaPermitWire, MessageId, MessageKind, MessageView, PermitId,
+    ProfileName, RosterDeviceEntry, SendMessageRequest, Sha256Hex,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -85,8 +85,21 @@ pub struct MediaAttachmentRow {
     pub mailbox_id: MailboxId,
     pub conversation_id: ConversationId,
     pub permit_id: PermitId,
+    pub kind: MessageKind,
     pub meta: MediaAttachmentMeta,
     pub local_path: Option<String>,
+}
+
+/// Locally trusted record of a directional media permit that THIS device explicitly granted.
+/// Used on receive so a compromised server or lying sender can never bypass recipient consent.
+#[derive(Debug, Clone)]
+pub struct LocalGrantedPermit {
+    pub permit_id: PermitId,
+    pub epoch: EpochId,
+    pub allow_file: bool,
+    pub allow_voice: bool,
+    pub online_only: bool,
+    pub max_bytes: Option<u64>,
 }
 
 /// Local SQLite WAL store owned by `ocd`, namespaced by `mailbox_id`.
@@ -167,7 +180,7 @@ impl LocalStore {
 
             CREATE TABLE IF NOT EXISTS conversations (
                 mailbox_id TEXT NOT NULL,
-                conversation_id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
                 kind TEXT NOT NULL,
                 title TEXT NOT NULL,
                 members_json TEXT NOT NULL,
@@ -175,7 +188,8 @@ impl LocalStore {
                 epoch TEXT NOT NULL,
                 active INTEGER NOT NULL DEFAULT 1,
                 unread_count INTEGER NOT NULL DEFAULT 0,
-                group_roster_json TEXT
+                group_roster_json TEXT,
+                PRIMARY KEY(mailbox_id, conversation_id)
             );
 
             CREATE TABLE IF NOT EXISTS sessions (
@@ -215,7 +229,7 @@ impl LocalStore {
                 UNIQUE(mailbox_id, conversation_id, id)
             );
             CREATE INDEX IF NOT EXISTS idx_messages_conv_seq
-                ON messages(conversation_id, seq);
+                ON messages(mailbox_id, conversation_id, seq);
 
             CREATE TABLE IF NOT EXISTS quarantined (
                 mailbox_id TEXT NOT NULL,
@@ -253,15 +267,30 @@ impl LocalStore {
             );
 
             CREATE TABLE IF NOT EXISTS media_attachments (
-                message_id TEXT PRIMARY KEY,
                 mailbox_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
                 conversation_id TEXT NOT NULL,
                 permit_id TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'file',
                 meta_json TEXT NOT NULL,
-                local_path TEXT
+                local_path TEXT,
+                PRIMARY KEY(mailbox_id, message_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS local_granted_permits (
+                mailbox_id TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                permit_id TEXT NOT NULL,
+                epoch TEXT NOT NULL,
+                allow_file INTEGER NOT NULL,
+                allow_voice INTEGER NOT NULL,
+                online_only INTEGER NOT NULL DEFAULT 0,
+                max_bytes INTEGER,
+                PRIMARY KEY(mailbox_id, sender)
             );
             ",
         )?;
+        migrate_composite_keys_if_needed(&conn)?;
         Ok(())
     }
 
@@ -570,8 +599,9 @@ impl LocalStore {
         for cid in existing {
             if !active_ids.contains(&cid) {
                 tx.execute(
-                    "UPDATE conversations SET active = 0 WHERE conversation_id = ?1",
-                    params![cid],
+                    "UPDATE conversations SET active = 0
+                     WHERE mailbox_id = ?1 AND conversation_id = ?2",
+                    params![mailbox_id.as_str(), cid],
                 )?;
             }
         }
@@ -650,7 +680,7 @@ impl LocalStore {
                 "INSERT INTO conversations(
                     mailbox_id, conversation_id, kind, title, members_json, peer, epoch, active, group_roster_json
                  ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)
-                 ON CONFLICT(conversation_id) DO UPDATE SET
+                 ON CONFLICT(mailbox_id, conversation_id) DO UPDATE SET
                     title = excluded.title,
                     members_json = excluded.members_json,
                     peer = excluded.peer,
@@ -752,8 +782,97 @@ impl LocalStore {
             }
         }
 
+        tx.execute(
+            "DELETE FROM local_granted_permits WHERE mailbox_id = ?1 AND sender = ?2",
+            params![mailbox_id.as_str(), peer.as_str()],
+        )?;
+
         tx.commit()?;
         Ok(cancelled_msgs)
+    }
+
+    pub fn save_local_granted_permit(
+        &self,
+        mailbox_id: &MailboxId,
+        permit: &MediaPermitWire,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO local_granted_permits(
+                mailbox_id, sender, permit_id, epoch, allow_file, allow_voice, online_only, max_bytes
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(mailbox_id, sender) DO UPDATE SET
+               permit_id = excluded.permit_id,
+               epoch = excluded.epoch,
+               allow_file = excluded.allow_file,
+               allow_voice = excluded.allow_voice,
+               online_only = excluded.online_only,
+               max_bytes = excluded.max_bytes",
+            params![
+                mailbox_id.as_str(),
+                permit.sender.as_str(),
+                permit.permit_id.to_string(),
+                permit.epoch.to_string(),
+                i64::from(permit.allow_file),
+                i64::from(permit.allow_voice),
+                i64::from(permit.online_only),
+                permit.max_bytes.map(|v| v as i64)
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_local_granted_permit(
+        &self,
+        mailbox_id: &MailboxId,
+        sender: &ProfileName,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM local_granted_permits WHERE mailbox_id = ?1 AND sender = ?2",
+            params![mailbox_id.as_str(), sender.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_local_granted_permit(
+        &self,
+        mailbox_id: &MailboxId,
+        sender: &ProfileName,
+    ) -> anyhow::Result<Option<LocalGrantedPermit>> {
+        let conn = self.connect()?;
+        let row: Option<(String, String, i64, i64, i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT permit_id, epoch, allow_file, allow_voice, online_only, max_bytes
+                 FROM local_granted_permits WHERE mailbox_id = ?1 AND sender = ?2",
+                params![mailbox_id.as_str(), sender.as_str()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|(pid, ep, af, av, oo, mb)| {
+            Ok(LocalGrantedPermit {
+                permit_id: pid.parse()?,
+                epoch: ep.parse()?,
+                allow_file: af != 0,
+                allow_voice: av != 0,
+                online_only: oo != 0,
+                max_bytes: mb.map(|v| v.max(0) as u64),
+            })
+        })
+        .transpose()
     }
 
     pub fn is_epoch_revoked(
@@ -832,8 +951,9 @@ impl LocalStore {
         Ok(())
     }
 
-    pub fn get_conversation(
+    pub fn get_conversation_in(
         &self,
+        mailbox_id: &MailboxId,
         conversation_id: ConversationId,
     ) -> anyhow::Result<Option<LocalConversation>> {
         let conn = self.connect()?;
@@ -852,8 +972,8 @@ impl LocalStore {
             .query_row(
                 "SELECT mailbox_id, conversation_id, kind, title, members_json, peer, epoch,
                         active, unread_count, group_roster_json
-                 FROM conversations WHERE conversation_id = ?1",
-                params![conversation_id.to_string()],
+                 FROM conversations WHERE mailbox_id = ?1 AND conversation_id = ?2",
+                params![mailbox_id.as_str(), conversation_id.to_string()],
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -874,15 +994,53 @@ impl LocalStore {
         row.map(parse_local_conversation).transpose()
     }
 
+    pub fn find_conversations_by_id(
+        &self,
+        conversation_id: ConversationId,
+    ) -> anyhow::Result<Vec<LocalConversation>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT mailbox_id, conversation_id, kind, title, members_json, peer, epoch,
+                    active, unread_count, group_roster_json
+             FROM conversations WHERE conversation_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![conversation_id.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(parse_local_conversation(row?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_conversation(
+        &self,
+        conversation_id: ConversationId,
+    ) -> anyhow::Result<Option<LocalConversation>> {
+        Ok(self.find_conversations_by_id(conversation_id)?.into_iter().next())
+    }
+
     pub fn list_conversation_views(&self) -> anyhow::Result<Vec<ConversationView>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT c.mailbox_id, c.conversation_id, c.kind, c.title, c.members_json, c.peer,
                     c.epoch, c.active, c.unread_count, c.group_roster_json,
-                    (SELECT m.body FROM messages m WHERE m.conversation_id = c.conversation_id ORDER BY m.seq DESC LIMIT 1),
-                    (SELECT m.timestamp_ms FROM messages m WHERE m.conversation_id = c.conversation_id ORDER BY m.seq DESC LIMIT 1)
+                    (SELECT m.body FROM messages m WHERE m.mailbox_id = c.mailbox_id AND m.conversation_id = c.conversation_id ORDER BY m.seq DESC LIMIT 1),
+                    (SELECT m.timestamp_ms FROM messages m WHERE m.mailbox_id = c.mailbox_id AND m.conversation_id = c.conversation_id ORDER BY m.seq DESC LIMIT 1)
              FROM conversations c
-             ORDER BY c.active DESC, COALESCE((SELECT m.timestamp_ms FROM messages m WHERE m.conversation_id = c.conversation_id ORDER BY m.seq DESC LIMIT 1), 0) DESC, c.title ASC",
+             ORDER BY c.active DESC, COALESCE((SELECT m.timestamp_ms FROM messages m WHERE m.mailbox_id = c.mailbox_id AND m.conversation_id = c.conversation_id ORDER BY m.seq DESC LIMIT 1), 0) DESC, c.title ASC",
         )?;
 
         let rows = stmt.query_map([], |r| {
@@ -958,38 +1116,58 @@ impl LocalStore {
     }
 
     pub fn mark_read(&self, conversation_id: ConversationId) -> anyhow::Result<()> {
+        self.mark_read_in(None, conversation_id)
+    }
+
+    pub fn mark_read_in(
+        &self,
+        mailbox_id: Option<&MailboxId>,
+        conversation_id: ConversationId,
+    ) -> anyhow::Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE conversations SET unread_count = 0 WHERE conversation_id = ?1",
-            params![conversation_id.to_string()],
-        )?;
+        if let Some(mb) = mailbox_id {
+            tx.execute(
+                "UPDATE conversations SET unread_count = 0
+                 WHERE mailbox_id = ?1 AND conversation_id = ?2",
+                params![mb.as_str(), conversation_id.to_string()],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE conversations SET unread_count = 0 WHERE conversation_id = ?1",
+                params![conversation_id.to_string()],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn save_media_attachment(
         &self,
         mailbox_id: &MailboxId,
         conversation_id: ConversationId,
         message_id: MessageId,
         permit_id: PermitId,
+        kind: MessageKind,
         meta: &MediaAttachmentMeta,
         local_path: Option<&str>,
     ) -> anyhow::Result<()> {
         let meta_json = serde_json::to_string(meta)?;
+        let kind_str = kind_to_str(kind);
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT INTO media_attachments(message_id, mailbox_id, conversation_id, permit_id, meta_json, local_path)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(message_id) DO UPDATE SET
+            "INSERT INTO media_attachments(mailbox_id, message_id, conversation_id, permit_id, kind, meta_json, local_path)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(mailbox_id, message_id) DO UPDATE SET
                local_path = COALESCE(excluded.local_path, media_attachments.local_path)",
             params![
-                message_id.to_string(),
                 mailbox_id.as_str(),
+                message_id.to_string(),
                 conversation_id.to_string(),
                 permit_id.to_string(),
+                kind_str,
                 meta_json,
                 local_path
             ],
@@ -998,16 +1176,17 @@ impl LocalStore {
         Ok(())
     }
 
-    pub fn get_media_attachment(
+    pub fn get_media_attachment_in(
         &self,
+        mailbox_id: &MailboxId,
         message_id: MessageId,
     ) -> anyhow::Result<Option<MediaAttachmentRow>> {
         let conn = self.connect()?;
-        let row: Option<(String, String, String, String, String, Option<String>)> = conn
+        let row: Option<(String, String, String, String, String, String, Option<String>)> = conn
             .query_row(
-                "SELECT message_id, mailbox_id, conversation_id, permit_id, meta_json, local_path
-                 FROM media_attachments WHERE message_id = ?1",
-                params![message_id.to_string()],
+                "SELECT message_id, mailbox_id, conversation_id, permit_id, kind, meta_json, local_path
+                 FROM media_attachments WHERE mailbox_id = ?1 AND message_id = ?2",
+                params![mailbox_id.as_str(), message_id.to_string()],
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -1016,16 +1195,18 @@ impl LocalStore {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
                     ))
                 },
             )
             .optional()?;
-        row.map(|(mid, mb, cid, pid, meta_json, local_path)| {
+        row.map(|(mid, mb, cid, pid, kind, meta_json, local_path)| {
             Ok(MediaAttachmentRow {
                 message_id: mid.parse()?,
                 mailbox_id: MailboxId::parse(mb)?,
                 conversation_id: cid.parse()?,
                 permit_id: pid.parse()?,
+                kind: str_to_kind(&kind)?,
                 meta: serde_json::from_str(&meta_json)?,
                 local_path,
             })
@@ -1033,12 +1214,61 @@ impl LocalStore {
         .transpose()
     }
 
-    pub fn set_media_local_path(&self, message_id: MessageId, path: &str) -> anyhow::Result<()> {
+    pub fn find_media_attachments_by_id(
+        &self,
+        message_id: MessageId,
+    ) -> anyhow::Result<Vec<MediaAttachmentRow>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT message_id, mailbox_id, conversation_id, permit_id, kind, meta_json, local_path
+             FROM media_attachments WHERE message_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![message_id.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (mid, mb, cid, pid, kind, meta_json, local_path) = row?;
+            out.push(MediaAttachmentRow {
+                message_id: mid.parse()?,
+                mailbox_id: MailboxId::parse(mb)?,
+                conversation_id: cid.parse()?,
+                permit_id: pid.parse()?,
+                kind: str_to_kind(&kind)?,
+                meta: serde_json::from_str(&meta_json)?,
+                local_path,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_media_attachment(
+        &self,
+        message_id: MessageId,
+    ) -> anyhow::Result<Option<MediaAttachmentRow>> {
+        Ok(self.find_media_attachments_by_id(message_id)?.into_iter().next())
+    }
+
+    pub fn set_media_local_path(
+        &self,
+        mailbox_id: &MailboxId,
+        message_id: MessageId,
+        path: &str,
+    ) -> anyhow::Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "UPDATE media_attachments SET local_path = ?2 WHERE message_id = ?1",
-            params![message_id.to_string(), path],
+            "UPDATE media_attachments SET local_path = ?3
+             WHERE mailbox_id = ?1 AND message_id = ?2",
+            params![mailbox_id.as_str(), message_id.to_string(), path],
         )?;
         tx.commit()?;
         Ok(())
@@ -1611,8 +1841,8 @@ impl LocalStore {
             if !outgoing_self_sync {
                 tx.execute(
                     "UPDATE conversations SET unread_count = unread_count + 1
-                     WHERE conversation_id = ?1",
-                    params![conversation_id.to_string()],
+                     WHERE mailbox_id = ?1 AND conversation_id = ?2",
+                    params![mailbox_id.as_str(), conversation_id.to_string()],
                 )?;
             }
             Some(MessageView {
@@ -1641,25 +1871,18 @@ impl LocalStore {
         before_seq: Option<i64>,
         limit: u32,
     ) -> anyhow::Result<Vec<MessageView>> {
+        self.get_messages_in(None, conversation_id, before_seq, limit)
+    }
+
+    pub fn get_messages_in(
+        &self,
+        mailbox_id: Option<&MailboxId>,
+        conversation_id: ConversationId,
+        before_seq: Option<i64>,
+        limit: u32,
+    ) -> anyhow::Result<Vec<MessageView>> {
         let limit = i64::from(limit.clamp(1, 200));
         let conn = self.connect()?;
-        let mut stmt = if before_seq.is_some() {
-            conn.prepare(
-                "SELECT seq, id, conversation_id, sender, outgoing, kind, body, status, timestamp_ms, reply_to
-                 FROM messages
-                 WHERE conversation_id = ?1 AND seq < ?2
-                 ORDER BY seq DESC LIMIT ?3",
-            )?
-        } else {
-            conn.prepare(
-                "SELECT seq, id, conversation_id, sender, outgoing, kind, body, status, timestamp_ms, reply_to
-                 FROM messages
-                 WHERE conversation_id = ?1
-                 ORDER BY seq DESC LIMIT ?2",
-            )?
-        };
-
-        let mut rows_vec = Vec::new();
         let map_row = |r: &rusqlite::Row<'_>| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -1675,13 +1898,58 @@ impl LocalStore {
             ))
         };
 
-        if let Some(before) = before_seq {
-            for r in stmt.query_map(params![conversation_id.to_string(), before, limit], map_row)? {
-                rows_vec.push(r?);
+        let mut rows_vec = Vec::new();
+        match (mailbox_id, before_seq) {
+            (Some(mb), Some(before)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT seq, id, conversation_id, sender, outgoing, kind, body, status, timestamp_ms, reply_to
+                     FROM messages
+                     WHERE mailbox_id = ?1 AND conversation_id = ?2 AND seq < ?3
+                     ORDER BY seq DESC LIMIT ?4",
+                )?;
+                for r in stmt.query_map(
+                    params![mb.as_str(), conversation_id.to_string(), before, limit],
+                    map_row,
+                )? {
+                    rows_vec.push(r?);
+                }
             }
-        } else {
-            for r in stmt.query_map(params![conversation_id.to_string(), limit], map_row)? {
-                rows_vec.push(r?);
+            (Some(mb), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT seq, id, conversation_id, sender, outgoing, kind, body, status, timestamp_ms, reply_to
+                     FROM messages
+                     WHERE mailbox_id = ?1 AND conversation_id = ?2
+                     ORDER BY seq DESC LIMIT ?3",
+                )?;
+                for r in stmt.query_map(
+                    params![mb.as_str(), conversation_id.to_string(), limit],
+                    map_row,
+                )? {
+                    rows_vec.push(r?);
+                }
+            }
+            (None, Some(before)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT seq, id, conversation_id, sender, outgoing, kind, body, status, timestamp_ms, reply_to
+                     FROM messages
+                     WHERE conversation_id = ?1 AND seq < ?2
+                     ORDER BY seq DESC LIMIT ?3",
+                )?;
+                for r in stmt.query_map(params![conversation_id.to_string(), before, limit], map_row)?
+                {
+                    rows_vec.push(r?);
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT seq, id, conversation_id, sender, outgoing, kind, body, status, timestamp_ms, reply_to
+                     FROM messages
+                     WHERE conversation_id = ?1
+                     ORDER BY seq DESC LIMIT ?2",
+                )?;
+                for r in stmt.query_map(params![conversation_id.to_string(), limit], map_row)? {
+                    rows_vec.push(r?);
+                }
             }
         }
 
@@ -1831,4 +2099,84 @@ pub fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .expect("clock after epoch")
         .as_millis() as i64
+}
+
+/// Losslessly upgrades legacy single-column PK `conversations` / `media_attachments` tables
+/// (from Milestone 1 / early Phase 2) to composite `(mailbox_id, ...)` primary keys so two
+/// mailboxes sharing the same `conversation_id` (e.g., original + restored copy) never collide.
+fn migrate_composite_keys_if_needed(conn: &Connection) -> anyhow::Result<()> {
+    let mut conv_pks = 0usize;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(conversations)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(5))?;
+        for r in rows {
+            if r? > 0 {
+                conv_pks += 1;
+            }
+        }
+    }
+    if conv_pks == 1 {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE conversations_new (
+                 mailbox_id TEXT NOT NULL,
+                 conversation_id TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 members_json TEXT NOT NULL,
+                 peer TEXT,
+                 epoch TEXT NOT NULL,
+                 active INTEGER NOT NULL DEFAULT 1,
+                 unread_count INTEGER NOT NULL DEFAULT 0,
+                 group_roster_json TEXT,
+                 PRIMARY KEY(mailbox_id, conversation_id)
+             );
+             INSERT INTO conversations_new
+                 SELECT mailbox_id, conversation_id, kind, title, members_json, peer, epoch,
+                        active, unread_count, group_roster_json
+                 FROM conversations;
+             DROP TABLE conversations;
+             ALTER TABLE conversations_new RENAME TO conversations;
+             COMMIT;",
+        )?;
+    }
+
+    let mut has_kind_col = false;
+    let mut media_pks = 0usize;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(media_attachments)")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(5)?)))?;
+        for r in rows {
+            let (name, pk) = r?;
+            if name == "kind" {
+                has_kind_col = true;
+            }
+            if pk > 0 {
+                media_pks += 1;
+            }
+        }
+    }
+    if media_pks == 1 || !has_kind_col {
+        let select_kind = if has_kind_col { "kind" } else { "'file'" };
+        conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE media_attachments_new (
+                 mailbox_id TEXT NOT NULL,
+                 message_id TEXT NOT NULL,
+                 conversation_id TEXT NOT NULL,
+                 permit_id TEXT NOT NULL,
+                 kind TEXT NOT NULL DEFAULT 'file',
+                 meta_json TEXT NOT NULL,
+                 local_path TEXT,
+                 PRIMARY KEY(mailbox_id, message_id)
+             );
+             INSERT INTO media_attachments_new(mailbox_id, message_id, conversation_id, permit_id, kind, meta_json, local_path)
+                 SELECT mailbox_id, message_id, conversation_id, permit_id, {select_kind}, meta_json, local_path
+                 FROM media_attachments;
+             DROP TABLE media_attachments;
+             ALTER TABLE media_attachments_new RENAME TO media_attachments;
+             COMMIT;"
+        ))?;
+    }
+    Ok(())
 }

@@ -1803,6 +1803,22 @@ impl MailboxStore {
         permit_id: PermitId,
         ciphertext: &[u8],
     ) -> Result<UploadBlobResponse, ServerError> {
+        self.put_media_blob_with_presence(auth, blob_id, permit_id, ciphertext, |_| true)
+    }
+
+    /// Same as [`put_media_blob`], rejecting `online_only` uploads BEFORE writing any bytes to
+    /// SQLite if the recipient has no active WebSocket connection.
+    pub fn put_media_blob_with_presence<F>(
+        &self,
+        auth: &AuthenticatedDevice,
+        blob_id: BlobId,
+        permit_id: PermitId,
+        ciphertext: &[u8],
+        is_any_online: F,
+    ) -> Result<UploadBlobResponse, ServerError>
+    where
+        F: Fn(&[DeviceId]) -> bool,
+    {
         if ciphertext.is_empty() {
             return Err(ServerError::BadRequest("media blob must not be empty".into()));
         }
@@ -1839,15 +1855,15 @@ impl MailboxStore {
             ));
         }
 
-        let permit_row: Option<(String, String, Option<i64>)> = tx
+        let permit_row: Option<(String, String, i64, Option<i64>)> = tx
             .query_row(
-                "SELECT grantor, epoch, max_bytes FROM media_permits
+                "SELECT grantor, epoch, online_only, max_bytes FROM media_permits
                  WHERE permit_id = ?1 AND sender = ?2",
                 params![permit_id.to_string(), auth.profile.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((grantor_str, permit_epoch, max_bytes)) = permit_row else {
+        let Some((grantor_str, permit_epoch, online_only_int, max_bytes)) = permit_row else {
             return Err(ServerError::Forbidden(
                 "no active directional media permit for this upload".into(),
             ));
@@ -1858,6 +1874,15 @@ impl MailboxStore {
             return Err(ServerError::Forbidden(
                 "media permit no longer matches active relationship epoch".into(),
             ));
+        }
+        if online_only_int != 0 {
+            let grantor_devs = active_devices_for_profile(&tx, &grantor)?;
+            if !is_any_online(&grantor_devs) {
+                return Err(ServerError::Conflict(
+                    "recipient_offline: recipient's media permit requires them to be online"
+                        .into(),
+                ));
+            }
         }
         if let Some(cap) = max_bytes
             && size_bytes > cap
@@ -2131,6 +2156,13 @@ impl MailboxStore {
                 let peer_prof = ProfileName::parse(peer_str.clone())?;
                 let peer_devs = active_devices_for_profile(&tx, &peer_prof)?;
                 if !is_any_online(&peer_devs) {
+                    // Clean up any staged unbound blob uploaded just before recipient disconnected.
+                    tx.execute(
+                        "DELETE FROM media_blobs
+                         WHERE blob_id = ?1 AND uploader_device = ?2 AND message_id IS NULL",
+                        params![blob_id.to_string(), auth.device_id.to_string()],
+                    )?;
+                    tx.commit()?;
                     return Err(ServerError::Conflict(
                         "recipient_offline: recipient's media permit requires them to be online"
                             .into(),
@@ -2269,7 +2301,8 @@ impl MailboxStore {
             let blob_ttl = if online_only {
                 now + 300
             } else {
-                now + TOMBSTONE_RETENTION_SECS
+                // Match the 30-day message retention TTL so recipients offline >7 days can still download!
+                expires_at
             };
             tx.execute(
                 "UPDATE media_blobs
@@ -2559,20 +2592,36 @@ impl MailboxStore {
             )?;
         }
 
-        // Prune tombstones 7 days after `purged_at` (matching PROTOCOL.md Section 5.3).
+        // Prune tombstones 7 days after `purged_at` (matching PROTOCOL.md Section 5.3),
+        // keeping delivery authorization rows alive while a bound media blob is still unexpired
+        // so recipients who wait >7 days to run `/save` can still download within the 30-day TTL.
         let tombstone_cutoff = now - TOMBSTONE_RETENTION_SECS;
         tx.execute(
             "DELETE FROM deliveries
              WHERE (sender, id) IN (
-                 SELECT sender, id FROM messages
-                 WHERE purged = 1 AND COALESCE(purged_at, expires_at) <= ?1
+                 SELECT m.sender, m.id FROM messages m
+                 WHERE m.purged = 1
+                   AND COALESCE(m.purged_at, m.expires_at) <= ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM media_blobs mb
+                       WHERE mb.message_sender = m.sender
+                         AND mb.message_id = m.id
+                         AND mb.expires_at > ?2
+                   )
              )",
-            params![tombstone_cutoff],
+            params![tombstone_cutoff, now],
         )?;
         let pruned_count = tx.execute(
             "DELETE FROM messages
-             WHERE purged = 1 AND COALESCE(purged_at, expires_at) <= ?1",
-            params![tombstone_cutoff],
+             WHERE purged = 1
+               AND COALESCE(purged_at, expires_at) <= ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM media_blobs mb
+                   WHERE mb.message_sender = messages.sender
+                     AND mb.message_id = messages.id
+                     AND mb.expires_at > ?2
+               )",
+            params![tombstone_cutoff, now],
         )?;
 
         // Prune expired bootstrap codes, expired invitations, and finished mail jobs.
@@ -2622,6 +2671,14 @@ impl MailboxStore {
             )
             .optional()?;
         Ok(row.map(|(p, body)| p == 1 && body.is_none()))
+    }
+
+    /// Diagnostic helper returning the count of stored encrypted media blobs.
+    pub fn pending_media_blob_count(&self) -> Result<i64, ServerError> {
+        let conn = self.connect()?;
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM media_blobs", [], |r| r.get(0))?;
+        Ok(count)
     }
 }
 

@@ -376,6 +376,7 @@ fn ipc_and_server_stream_roundtrip() {
     assert_eq!(back, req);
 
     let ev = IpcEvent::MessageStatus {
+        mailbox_id: None,
         conversation_id: ConversationId::new_v4(),
         id: MessageId::new_v4(),
         status: DeliveryStatus::Expired,
@@ -431,4 +432,42 @@ fn phase_2c_media_filename_sanitization_and_attachment_meta_validation() {
     let frame = PlaintextFrame::media(MessageKind::Voice, 1_800_000_000_000, &meta, None).unwrap();
     assert!(frame.validate().is_ok());
     assert_eq!(frame.parse_media().unwrap(), Some(meta));
+}
+
+#[test]
+fn validate_ogg_opus_bytes_enforces_rfc7845_header() {
+    // Construct a minimal valid RFC 7845 Ogg Opus BOS page (27-byte header + 1 lacing byte + 19-byte OpusHead).
+    let mut valid = Vec::new();
+    valid.extend_from_slice(b"OggS"); // capture_pattern
+    valid.push(0); // stream_structure_version = 0
+    valid.push(0x02); // header_type_flag = BOS
+    valid.extend_from_slice(&[0u8; 20]); // granule(8) + serial(4) + seq(4) + crc(4)
+    valid.push(1); // page_segments = 1
+    valid.push(19); // segment length = 19 bytes (OpusHead)
+    valid.extend_from_slice(b"OpusHead");
+    valid.push(1); // version = 1 (major 0)
+    valid.push(1); // channels = 1 (mono)
+    valid.extend_from_slice(&[0x00, 0x00]); // pre-skip
+    valid.extend_from_slice(&48_000u32.to_le_bytes()); // input sample rate
+    valid.extend_from_slice(&[0x00, 0x00]); // output gain
+    valid.push(0); // channel mapping family
+    assert!(validate_ogg_opus_bytes(&valid).is_ok());
+
+    // Disguised shell script, PNG, truncated Ogg, Vorbis, zero channels, and wrong major version must fail!
+    assert!(validate_ogg_opus_bytes(b"#!/bin/sh\nrm -rf /\n").is_err());
+    assert!(validate_ogg_opus_bytes(b"\x89PNG\r\n\x1a\n0000000000000000000000000000000000000000").is_err());
+    assert!(validate_ogg_opus_bytes(&valid[..30]).is_err());
+    assert!(validate_ogg_opus_bytes(b"OggS\x00\x02OpusHead-fake-short-placeholder-bytes-000000000000000").is_err());
+
+    let mut bad_channels = valid.clone();
+    bad_channels[28 + 9] = 0; // channels = 0 invalid
+    assert!(validate_ogg_opus_bytes(&bad_channels).is_err());
+
+    let mut bad_ver = valid.clone();
+    bad_ver[28 + 8] = 0x10; // major version 1 (unsupported)
+    assert!(validate_ogg_opus_bytes(&bad_ver).is_err());
+
+    let mut vorbis = valid.clone();
+    vorbis[28..36].copy_from_slice(b"\x01vorbis\x00");
+    assert!(validate_ogg_opus_bytes(&vorbis).is_err());
 }
