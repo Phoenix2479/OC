@@ -244,15 +244,35 @@ impl KeyStore {
     }
 
     /// Permanently deletes secrets for `mailbox_ids` from the OS keyring (`oo7`) and shreds all
-    /// local fallback/marker/pending files. Returns `(files_shredded, keyring_entries_deleted)`.
-    pub async fn wipe_mailboxes(&self, mailbox_ids: &[MailboxId]) -> (u64, u64) {
+    /// local fallback/marker/pending files. Returns an error if an account recorded as `oo7`
+    /// cannot be deleted from the OS keyring (never silently reports success while keys remain!).
+    pub async fn wipe_mailboxes(&self, mailbox_ids: &[MailboxId]) -> anyhow::Result<(u64, u64)> {
         let mut files = 0u64;
         let mut keyring_deleted = 0u64;
+        let mut keyring_errors: Vec<String> = Vec::new();
         for mid in mailbox_ids {
-            if self.mode == KeyStoreMode::AutoKeyring
-                && let Ok(deleted) = delete_oo7(mid).await
-            {
-                keyring_deleted += deleted;
+            let recorded = self.recorded_backend(mid);
+            if self.mode == KeyStoreMode::AutoKeyring && recorded.as_deref() != Some("file") {
+                match delete_oo7(mid).await {
+                    Ok(deleted) => {
+                        keyring_deleted += deleted;
+                    }
+                    Err(err) => {
+                        if recorded.as_deref() == Some("oo7") {
+                            keyring_errors.push(format!(
+                                "failed to delete OS keyring secret for mailbox '{}': {err}",
+                                mid.as_str()
+                            ));
+                            // Keep the backend marker intact so a retry still knows oo7 holds the key!
+                            continue;
+                        }
+                        tracing::debug!(
+                            mailbox = %mid,
+                            error = %err,
+                            "oo7 unavailable during wipe for non-oo7 mailbox"
+                        );
+                    }
+                }
             }
             for p in [
                 self.fallback_path(mid),
@@ -265,7 +285,13 @@ impl KeyStore {
                 }
             }
         }
-        (files, keyring_deleted)
+        if !keyring_errors.is_empty() {
+            anyhow::bail!(
+                "panic wipe incomplete — OS keyring deletion failed (unlock keyring and retry): {}",
+                keyring_errors.join("; ")
+            );
+        }
+        Ok((files, keyring_deleted))
     }
 }
 

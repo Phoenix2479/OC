@@ -151,6 +151,9 @@ pub enum IpcCommand {
     /// Permanently erases ALL local chat history, drafts, outbox, and downloaded media on this
     /// device (optionally scoped to the request's `mailbox_id` when set).
     EraseAll,
+    /// Gracefully stops the running `ocd` daemon and drops all in-memory key material (used by
+    /// `ochat erase --all --nuke-identity` so panic wipe never leaves live keys in RAM).
+    Shutdown,
     Subscribe,
 }
 
@@ -178,6 +181,10 @@ pub struct StatusSnapshot {
     pub cert_days_remaining: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_warning: Option<String>,
+    /// Canonicalized local state directory owned by this daemon (used by destructive CLI commands
+    /// such as `ochat erase` to verify they are targeting the intended profile's daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

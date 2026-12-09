@@ -121,6 +121,26 @@ pub struct NukeReport {
     pub keyring_entries_deleted: u64,
 }
 
+/// Returns `true` ONLY if `candidate` is an existing non-symlink regular file strictly inside
+/// `<state_dir>/downloads/`. Used by local erase to guarantee OC NEVER overwrites or deletes a
+/// user's original files outside OC's managed downloads directory (even for legacy DB records).
+pub fn is_managed_download_path(state_dir: &Path, candidate: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let dl_root = state_dir.join("downloads");
+    let Ok(canon_root) = std::fs::canonicalize(&dl_root) else {
+        return false;
+    };
+    let Ok(canon_candidate) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    canon_candidate.starts_with(&canon_root) && canon_candidate != canon_root
+}
+
 /// Overwrites a regular file in-place with zero bytes, fsyncs, and removes it.
 /// Never follows symlinks. Returns `true` if a file existed and was removed.
 pub fn shred_file(path: &Path) -> bool {
@@ -579,6 +599,18 @@ pub fn import_encrypted_backup(
             let bytes = STANDARD
                 .decode(&dl.content_b64)
                 .context("invalid base64 attachment inside backup")?;
+            let incoming_sha = oc_crypto::sha256_digest_hex(&bytes);
+            // Idempotent restore: if `<downloads>/<safe_name>` already exists with identical bytes,
+            // do NOT write a duplicate `name_2.ext` file on retry!
+            let direct = dl_dir.join(&safe_name);
+            if let Ok(meta) = std::fs::symlink_metadata(&direct)
+                && meta.is_file()
+                && !meta.file_type().is_symlink()
+                && let Ok(existing) = std::fs::read(&direct)
+                && oc_crypto::sha256_digest_hex(&existing) == incoming_sha
+            {
+                continue;
+            }
             let target = unique_nonclobber_path(&dl_dir, &safe_name);
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
@@ -676,7 +708,7 @@ pub async fn nuke_local_state(
     }
 
     let ks = KeyStore::new(state_dir, keystore_mode);
-    let (ks_files, keyring_entries_deleted) = ks.wipe_mailboxes(&mailbox_ids).await;
+    let (ks_files, keyring_entries_deleted) = ks.wipe_mailboxes(&mailbox_ids).await?;
     files_shredded += ks_files;
 
     let dl_dir = state_dir.join("downloads");

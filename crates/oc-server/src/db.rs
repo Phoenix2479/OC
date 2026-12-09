@@ -15,7 +15,7 @@ use oc_proto::{
     MediaPermitWire, MessageId, MessageKind, OneTimePrekey, PermitId, PermitsResponse,
     PrekeyBundle, ProfileName, ReceiptItem, RotateCertRequest, RotateCertResponse,
     SendMessageRequest, SendMessageResponse, Sha256Hex, StaleDevicesError, SuiteId,
-    UploadBlobResponse, WrappedKeyEntry, canonical_rotate_cert_bytes,
+    UploadBlobResponse, WrappedKeyEntry, canonical_media_permit_bytes, canonical_rotate_cert_bytes,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use subtle::ConstantTimeEq;
@@ -277,6 +277,8 @@ impl MailboxStore {
                 online_only INTEGER NOT NULL DEFAULT 0,
                 max_bytes INTEGER,
                 created_at INTEGER NOT NULL,
+                grantor_device TEXT,
+                signature TEXT,
                 UNIQUE(grantor, sender)
             );
 
@@ -297,6 +299,9 @@ impl MailboxStore {
             CREATE INDEX IF NOT EXISTS idx_media_blobs_expires ON media_blobs(expires_at);
             ",
         )?;
+        // Lossless migration for existing Phase 2C databases lacking signed-permit columns.
+        let _ = conn.execute("ALTER TABLE media_permits ADD COLUMN grantor_device TEXT", []);
+        let _ = conn.execute("ALTER TABLE media_permits ADD COLUMN signature TEXT", []);
         Ok(())
     }
 
@@ -1615,6 +1620,25 @@ impl MailboxStore {
         sender: &ProfileName,
         req: &GrantPermitRequest,
     ) -> Result<(MediaPermitWire, ContactNotifyTargets), ServerError> {
+        self.grant_media_permit_inner(grantor, None, sender, req)
+    }
+
+    pub fn grant_media_permit_by_device(
+        &self,
+        auth: &AuthenticatedDevice,
+        sender: &ProfileName,
+        req: &GrantPermitRequest,
+    ) -> Result<(MediaPermitWire, ContactNotifyTargets), ServerError> {
+        self.grant_media_permit_inner(&auth.profile, Some(auth.device_id), sender, req)
+    }
+
+    fn grant_media_permit_inner(
+        &self,
+        grantor: &ProfileName,
+        grantor_device: Option<DeviceId>,
+        sender: &ProfileName,
+        req: &GrantPermitRequest,
+    ) -> Result<(MediaPermitWire, ContactNotifyTargets), ServerError> {
         if grantor == sender {
             return Err(ServerError::BadRequest(
                 "cannot grant a media permit to yourself".into(),
@@ -1645,6 +1669,30 @@ impl MailboxStore {
             ));
         };
 
+        let permit_id = req.permit_id.unwrap_or_else(PermitId::new_v4);
+        if let (Some(dev_id), Some(sig)) = (grantor_device, req.signature.as_deref()) {
+            let Some(ik_sign_pub) = registered_ik_sign_pub(&tx, dev_id)? else {
+                return Err(ServerError::Forbidden(
+                    "grantor device has no registered identity key".into(),
+                ));
+            };
+            let vk = decode_verifying_key(&ik_sign_pub)
+                .map_err(|_| ServerError::Storage("corrupt device ik_sign_pub".into()))?;
+            let signable = canonical_media_permit_bytes(
+                permit_id,
+                grantor,
+                sender,
+                epoch,
+                req.allow_file,
+                req.allow_voice,
+                req.online_only,
+                req.max_bytes,
+            );
+            verify_ed25519(&vk, &signable, sig).map_err(|_| {
+                ServerError::Forbidden("invalid Ed25519 signature on media permit".into())
+            })?;
+        }
+
         if let Some(old_permit) = tx
             .query_row(
                 "SELECT permit_id FROM media_permits WHERE grantor = ?1 AND sender = ?2",
@@ -1664,11 +1712,10 @@ impl MailboxStore {
             )?;
         }
 
-        let permit_id = PermitId::new_v4();
         tx.execute(
             "INSERT INTO media_permits(
-                permit_id, grantor, sender, epoch, allow_file, allow_voice, online_only, max_bytes, created_at
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                permit_id, grantor, sender, epoch, allow_file, allow_voice, online_only, max_bytes, created_at, grantor_device, signature
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 permit_id.to_string(),
                 grantor.as_str(),
@@ -1678,7 +1725,9 @@ impl MailboxStore {
                 i64::from(req.allow_voice),
                 i64::from(req.online_only),
                 req.max_bytes.map(|v| v as i64),
-                now
+                now,
+                grantor_device.map(|d| d.to_string()),
+                req.signature.as_deref(),
             ],
         )?;
 
@@ -1699,6 +1748,8 @@ impl MailboxStore {
                 online_only: req.online_only,
                 max_bytes: req.max_bytes,
                 created_at: now,
+                grantor_device,
+                signature: req.signature.clone(),
             },
             targets,
         ))
@@ -1750,7 +1801,7 @@ impl MailboxStore {
         let conn = self.connect()?;
         let load = |col: &str| -> Result<Vec<MediaPermitWire>, ServerError> {
             let sql = format!(
-                "SELECT permit_id, grantor, sender, epoch, allow_file, allow_voice, online_only, max_bytes, created_at
+                "SELECT permit_id, grantor, sender, epoch, allow_file, allow_voice, online_only, max_bytes, created_at, grantor_device, signature
                  FROM media_permits WHERE {col} = ?1 ORDER BY created_at DESC"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -1765,11 +1816,19 @@ impl MailboxStore {
                     r.get::<_, i64>(6)?,
                     r.get::<_, Option<i64>>(7)?,
                     r.get::<_, i64>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
                 ))
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let (pid, g, s, ep, af, av, oo, mb, ca) = row?;
+                let (pid, g, s, ep, af, av, oo, mb, ca, gd, sig) = row?;
+                let grantor_device = gd
+                    .map(|raw| {
+                        raw.parse::<DeviceId>()
+                            .map_err(|_| ServerError::Storage("corrupt grantor_device".into()))
+                    })
+                    .transpose()?;
                 out.push(MediaPermitWire {
                     permit_id: pid
                         .parse()
@@ -1784,6 +1843,8 @@ impl MailboxStore {
                     online_only: oo != 0,
                     max_bytes: mb.map(|v| v.max(0) as u64),
                     created_at: ca,
+                    grantor_device,
+                    signature: sig,
                 });
             }
             Ok(out)

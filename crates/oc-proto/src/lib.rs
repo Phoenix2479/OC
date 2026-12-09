@@ -21,7 +21,8 @@ pub use roster::{DeviceRoster, GroupRoster, OneTimePrekey, PrekeyBundle, RosterD
 pub use validate::{
     ConversationKind, DeliveryStatus, MAX_GROUP_MEMBERS, MAX_MEDIA_BLOB_BYTES,
     MAX_MEDIA_FILENAME_BYTES, MAX_TEXT_BYTES, MAX_WRAPPED_KEYS, MessageKind, SuiteId,
-    sanitize_media_filename, validate_chat_text, validate_media_filename, validate_ogg_opus_bytes,
+    ogg_page_crc32, sanitize_media_filename, validate_chat_text, validate_media_filename,
+    validate_ogg_opus_bytes,
 };
 pub use wire::{
     AcceptInviteRequest, AcceptInviteResponse, BodyAadContext, CERT_EXPIRY_WARN_DAYS,
@@ -33,5 +34,6 @@ pub use wire::{
     PqxdhInitHeader, RatchetHeader, ReceiptItem, ReceiptsRequest, ReceiptsResponse,
     RotateCertRequest, RotateCertResponse, SendMessageRequest, SendMessageResponse,
     ServerStreamEvent, StaleDevicesError, UploadBlobResponse, WRAPPED_KEY_CT_BYTES,
-    WrappedKeyEntry, WrapperAadContext, canonical_http_auth_bytes, canonical_rotate_cert_bytes,
+    WrappedKeyEntry, WrapperAadContext, canonical_http_auth_bytes, canonical_media_permit_bytes,
+    canonical_rotate_cert_bytes,
 };

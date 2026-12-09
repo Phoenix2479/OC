@@ -2069,9 +2069,14 @@ impl LocalStore {
         let _ = conn.execute_batch("VACUUM;");
 
         let mut files_shredded = 0u64;
-        for p in local_paths {
-            if crate::backup::shred_file(Path::new(&p)) {
-                files_shredded += 1;
+        if let Some(state_dir) = self.db_path.parent() {
+            for p in local_paths {
+                let candidate = Path::new(&p);
+                if crate::backup::is_managed_download_path(state_dir, candidate)
+                    && crate::backup::shred_file(candidate)
+                {
+                    files_shredded += 1;
+                }
             }
         }
         Ok((messages_deleted, files_shredded))
@@ -2140,16 +2145,20 @@ impl LocalStore {
         let _ = conn.execute_batch("VACUUM;");
 
         let mut files_shredded = 0u64;
-        for p in local_paths {
-            if crate::backup::shred_file(Path::new(&p)) {
-                files_shredded += 1;
+        if let Some(state_dir) = self.db_path.parent() {
+            for p in local_paths {
+                let candidate = Path::new(&p);
+                if crate::backup::is_managed_download_path(state_dir, candidate)
+                    && crate::backup::shred_file(candidate)
+                {
+                    files_shredded += 1;
+                }
             }
-        }
-        // On full erase (all mailboxes), also shred any remaining files in `<state_dir>/downloads/`.
-        if mailbox_id.is_none()
-            && let Some(state_dir) = self.db_path.parent()
-        {
-            files_shredded += crate::backup::shred_directory_files(&state_dir.join("downloads"));
+            // On full erase (all mailboxes), also shred any remaining files in `<state_dir>/downloads/`.
+            if mailbox_id.is_none() {
+                files_shredded +=
+                    crate::backup::shred_directory_files(&state_dir.join("downloads"));
+            }
         }
         Ok((messages_deleted, files_shredded))
     }
