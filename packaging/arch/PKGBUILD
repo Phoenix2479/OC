@@ -54,6 +54,7 @@ package() {
   install -Dm644 "${srcdir}/oc-server.sysusers" "${pkgdir}/usr/lib/sysusers.d/oc-server.conf"
   install -Dm644 "${srcdir}/oc-server.tmpfiles" "${pkgdir}/usr/lib/tmpfiles.d/oc-server.conf"
 
+  install -Dm644 "${repo_root}/LICENSE"            "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 "${repo_root}/README.md"          "${pkgdir}/usr/share/doc/${pkgname}/README.md"
   install -Dm644 "${repo_root}/docs/PROTOCOL.md"   "${pkgdir}/usr/share/doc/${pkgname}/PROTOCOL.md"
   install -Dm644 "${repo_root}/docs/VPS-DEPLOY.md" "${pkgdir}/usr/share/doc/${pkgname}/VPS-DEPLOY.md"
