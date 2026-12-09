@@ -2,21 +2,24 @@
 
 > **Working name:** `OC` (neutral project name while the architecture and CLI are being proven; easy to rename later if adopted upstream by Omarchy).
 
-## Project Status & Relationship to the Python Pilot
+## Project Status
 
-- **What `omarchy-mailbox-alpha` (Python) proved:** Store-and-forward offline delivery across 3 real machines over Tailscale, mutual-consent epochs, directional media permits, and email invitations (verified across 16 integration tests and a physical run).
-- **What `OC` (Rust) currently is:** **Milestone 1.0 (Phases 1A–1F) & Milestone 1.1 (Phase 1G) complete!** Includes `oc-proto`, `oc-crypto` (OC v1 Hybrid PQC PQXDH/Double Ratchet profile with independently verified RFC 5869 test vector), `oc-server` (TLS 1.3 mTLS / WebSocket hub / SQLite WAL), `ocd` (background daemon / GNOME Keyring `oo7` / `SO_PEERCRED` IPC), `ochat` guided setup & `oc` interactive TUI, signed `GroupRoster` small group chats (`ochat group create/add/remove/list` + `/group`), **34/34 locked automated workspace tests** (zero warnings, zero `unsafe`), and a **recorded 3-machine cross-architecture Tailscale physical pilot** (`dinki` `x86_64`, `dinki-mac-mini` `aarch64`, `dinki-mb` `x86_64` — see [docs/PHYSICAL-RUN.md](docs/PHYSICAL-RUN.md)). Next up: **Milestone 2** (Public HTTPS VPS mode, multi-mailbox, directional opt-in media, Arch `PKGBUILD`).
-- **Migration from the Python alpha:** `OC` is a clean cryptographic break (replacing static unsigned RSA-3072 with signed Hybrid PQC `X25519 + ML-KEM-768` + Double Ratchet). Existing pilot users will pair fresh `OC` identities; alpha history remains readable locally in `omarchy-mailbox-alpha`'s SQLite database.
+- **Milestone 1.0 & 1.1 (Phases 1A–1G) — Complete:** Hybrid Post-Quantum E2EE (`X25519 + ML-KEM-768` + `Ed25519` + Double Ratchet), `oc-server` (TLS 1.3 mTLS, WebSocket push, SQLite WAL, auto-purge), `ocd` (background daemon, `oo7` OS keyring, `SO_PEERCRED` IPC), `ochat` guided setup & `oc` interactive TUI, and signed `GroupRoster` small group chats.
+- **Milestone 2 (Phases 2A–2D + Hardening) — Complete:**
+  - **Public HTTPS VPS mode (`--proxy-mode` + `pin=webpki`):** Works behind nginx + Let's Encrypt over VPNs and 5G, with per-device Ed25519 request authentication, rate limiting, and zero-SMTP copy-paste invite codes (`/invite-code`).
+  - **Multi-mailbox single daemon:** One `ocd` manages multiple independent mailboxes (`primary`, `work`, etc.) with hot reload and strict per-mailbox DB/IPC isolation.
+  - **Directional opt-in media & voice notes:** Off by default; recipient-controlled permits (`--voice-only`, `--files-only`, `--online-only`), original-quality files/photos, strict RFC 7845 Ogg Opus validation on send & download, `0600` non-executable downloads, 30-day store-and-forward TTL, and zero-orphan offline rejection.
+  - **Zero-downtime credential rotation & packaging:** Crash-safe write-ahead client cert + SPK rotation (`ochat device rotate-cert`), X.509 expiry warnings, Arch Linux / Omarchy `PKGBUILD` (`x86_64` + `aarch64`), encrypted local history backups (`ocbackup`), and local secure erase (`ochat erase` / TUI `/erase` & `/erase-all`).
+- **Verification:** **47/47 locked workspace tests passing** (`RUSTFLAGS="-D warnings"`, `#![forbid(unsafe_code)]`), verified Arch `makepkg` build, and verified live across 3 physical Omarchy machines (`x86_64` + `aarch64`) at ~10–15 MB RSS RAM.
 
 ---
 
-`OC` is an end-to-end encrypted, store-and-forward messaging system designed specifically for the Omarchy ecosystem (desktop, laptop, and future ARM64 Omarchy Phone). It combines:
+`OC` is an end-to-end encrypted, store-and-forward messaging system designed for the Omarchy ecosystem (desktop, laptop, and future ARM64 Omarchy Phone):
 
-- **iMessage-like simplicity:** Clean mutual-consent contacts, native desktop/mobile feel, zero Matrix homeserver friction, and no brittle third-party bridges.
-- **Terminal-first, GUI-ready:** Start by typing `oc` in any terminal to pick a contact and message them live (with `ochat` for setup/pairing/server commands); plug a native Qt Quick / QML iMessage-style GUI into the exact same local daemon next.
-- **Hybrid Post-Quantum E2EE from day one:** End-to-end authenticated, forward-secret messaging using `X25519 + ML-KEM-768` + `Ed25519` + Double Ratchet, with versioned cipher suites (`suite_id`) so algorithms can evolve cleanly.
-- **Self-hostable anywhere:** Starts on Tailscale (or LAN) in Milestone 1 with zero domain required, and scales cleanly to any Public HTTPS VPS (pinned IP or custom domain, VPN-friendly) in Milestone 2.
-- **Minimal footprint:** Single Rust workspace for the mailbox server, background daemon (~3–6 MB idle RAM), and CLI (`x86_64` + `aarch64`), packaged cleanly for Arch Linux (`PKGBUILD`).
+- **Minimal & low-RAM:** Single Rust workspace (`oc-server`, `ocd`, `oc`, `ochat`, `ocbackup`), ~10–15 MB RSS RAM, zero bloat.
+- **Hybrid Post-Quantum E2EE from day one:** End-to-end authenticated, forward-secret messaging using `X25519 + ML-KEM-768` + `Ed25519` + Double Ratchet, with versioned cipher suites (`suite_id`).
+- **Zero server message archive:** `oc-server` never holds decryption keys and purges delivered ciphertext immediately after delivery ACK.
+- **Terminal-first, GUI-ready:** Chat live with `oc`, manage setup/permits/groups/erase with `ochat`, back up/restore local history with `ocbackup` — and plug a native Qt Quick / QML GUI into the exact same `ocd` Unix socket in Milestone 3.
 
 ---
 
@@ -30,44 +33,63 @@
                        │  SQLite WAL · Auto-purge    │
                        │  (Tailscale OR Public VPS)  │
                        └──────────────┬──────────────┘
-                                      │ TLS 1.3 (mTLS) + Hybrid PQC E2EE Envelopes
+                                      │ TLS 1.3 (mTLS or WebPKI Proxy) + Hybrid PQC E2EE
                                       ▼
                        ┌─────────────────────────────┐
-                       │       ocd (daemon)          │  <── systemd --user (~4 MB RAM)
+                       │       ocd (daemon)          │  <── systemd --user (~14 MB RAM)
+                       │  • Multi-mailbox hub        │
                        │  • Keys in OS keyring (oo7) │
                        │  • Hybrid PQC Double Ratchet│
                        │  • Local SQLite history     │
-                       │  • WebSocket sync & push    │
                        │  • Private notifications    │
                        └───────┬─────────────┬───────┘
                                │             │  Local Unix socket (0600, SO_PEERCRED, NDJSON)
                                ▼             ▼
                  ┌──────────────────┐   ┌──────────────────────────┐
-                 │  oc / ochat CLI  │   │  OC GUI (Milestone 3)    │
-                 │  `oc` = chat TUI │   │  Native Qt Quick / QML   │
-                 │  `ochat` = setup │   │  iMessage-style window   │
+                 │  oc / ochat /    │   │  OC GUI (Milestone 3)    │
+                 │  ocbackup CLI    │   │  Native Qt Quick / QML   │
                  └──────────────────┘   └──────────────────────────┘
 ```
 
 ---
 
+## Quick Start
+
+```bash
+# Build & test (requires Rust 1.96+ / Cargo)
+cargo test --workspace --locked
+cargo build --release --locked --bins
+
+# Or build the Arch / Omarchy package
+cd packaging/arch && makepkg -si
+```
+
+Common commands:
+- `ochat setup` — guided setup wizard ("Host mailbox here" or "Join existing mailbox")
+- `oc` — open the interactive terminal chat TUI (`/invite-code`, `/accept`, `/verify`, `/group`, `/permit`, `/send-file`, `/send-voice`, `/save`, `/erase`, `/erase-all`)
+- `ocbackup export ~/Backups/` / `ocbackup import <file>.ocbackup` — passphrase-encrypted local chat history backup & restore
+- `ochat erase --chat <target>` / `ochat erase --all [--nuke-identity]` — local secure erase
+
+---
+
 ## Roadmap
 
-| Milestone | Focus | Deliverable |
+| Milestone | Focus | Status |
 |---|---|---|
-| **Milestone 1.0 (Phases 1A–1F)** *(First Checkpoint)* | Core Rust workspace, Hybrid PQC E2EE, WebSocket mailbox, guided `ochat setup`, email invites, `oc` TUI, & 3-machine 1-on-1 DM pilot | Install `OC` on 3 real machines, verify device identities, send offline messages across a host reboot, revoke one device without breaking delivery, and add contacts via email invite |
-| **Milestone 1.1 (Phase 1G)** | Small Group Chats (5–50 members) | Signed `GroupRoster` membership + `group_epoch` rotation built on the same `Conversation` + `encrypted_body/wrapped_keys[]` format |
-| **Milestone 2** | Public VPS mode, multi-mailbox, media & Arch packaging | Public HTTPS VPS deployment (pinned IP or custom domain, works over Proton/Mullvad/NordVPN & 5G), multi-mailbox support in `ocd`, directional opt-in encrypted files & Opus voice notes, cert rotation, Arch `PKGBUILD` |
-| **Milestone 3** | Native Omarchy GUI & Phone readiness | Qt Quick / QML iMessage-style desktop app + Omarchy top-bar widget + ARM64 Omarchy Phone mobile layout & UnifiedPush, talking directly to `ocd` |
-| **Milestone 4** | Optional Server-to-Server Federation | Email-style encrypted envelope forwarding (`alice@server-a` ↔ `john@server-b`) between independent self-hosted mailboxes |
-
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the full phase-by-phase plan across all four milestones.
+| **Milestone 1.0 (Phases 1A–1F)** | Core Rust workspace, Hybrid PQC E2EE, WebSocket mailbox, guided `ochat setup`, email invites, `oc` TUI, & 3-machine physical pilot | Complete |
+| **Milestone 1.1 (Phase 1G)** | Small encrypted group chats (`GroupRoster` + `group_epoch` rotation) | Complete |
+| **Milestone 2 (Phases 2A–2D)** | Public HTTPS VPS mode, multi-mailbox `ocd`, directional opt-in media & Opus voice, zero-downtime cert rotation, `ocbackup`, secure erase, Arch `PKGBUILD` | Complete |
+| **Milestone 3** | Native Omarchy Qt Quick / QML GUI + top-bar widget + ARM64 Omarchy Phone readiness | Planned |
+| **Milestone 4** | Optional Server-to-Server Federation (`alice@server-a` ↔ `john@server-b`) | Planned |
 
 ---
 
 ## Documentation Index
 
-- [Full 4-Milestone Roadmap](docs/ROADMAP.md) — Phase-by-phase deliverables and verification gates for Milestones 1 through 4.
-- [Architecture & Design Rationale](docs/ARCHITECTURE.md) — Store-and-forward model, Rust + Qt Quick rationale, Tailscale vs. Public VPS (with or without a domain), VPN compatibility, Omarchy Phone constraints, and lessons from reference codebases.
-- [Protocol & Cryptography Specification](docs/PROTOCOL.md) — Identity keys, Hybrid PQC (`X25519 + ML-KEM-768`), Double Ratchet, unified `Conversation` + `encrypted_body/wrapped_keys[]` format, `mailbox_id`, HTTP/WebSocket API, email invites, and local daemon IPC schema.
-- [Milestone 1 Execution Plan](docs/MILESTONE-1.md) — Detailed M1 build plan (Phases 1A–1G), Cargo workspace layout, guided `ochat setup` & `oc` TUI UX, and locked-in decisions ready for Phase 1A.
+- [Full 4-Milestone Roadmap](docs/ROADMAP.md) — Phase-by-phase deliverables and verification gates.
+- [Architecture & Design Rationale](docs/ARCHITECTURE.md) — Store-and-forward model, Rust + Qt Quick rationale, Tailscale vs. Public VPS, VPN compatibility, and Omarchy Phone constraints.
+- [Protocol & Cryptography Specification](docs/PROTOCOL.md) — Identity keys, Hybrid PQC (`X25519 + ML-KEM-768`), Double Ratchet, unified `Conversation` format, `mailbox_id`, HTTP/WebSocket API, and IPC schema.
+- [VPS Deployment Guide](docs/VPS-DEPLOY.md) — Production `oc-server --proxy-mode` behind nginx + Let's Encrypt with strict systemd sandboxing.
+- [Operations Runbook](docs/OPERATIONS.md) — Certificate rotation, quotas, `ocbackup` restore, local secure erase, and Arch `PKGBUILD` instructions.
+- [Physical Pilot Record](docs/PHYSICAL-RUN.md) — Recorded cross-architecture (`x86_64` + `aarch64`) Tailscale pilot results.
+- [Milestone 1 Execution Plan](docs/MILESTONE-1.md) — Original M1 implementation specification.
