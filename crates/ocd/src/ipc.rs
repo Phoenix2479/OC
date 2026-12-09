@@ -51,10 +51,16 @@ pub async fn serve_ipc_hub(
     let listener = UnixListener::bind(socket_path)?;
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
     let expected_uid = current_process_uid()?;
+    let mut hub_shutdown_rx = hub.subscribe_shutdown();
 
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => break,
+            res = hub_shutdown_rx.wait_for(|v| *v) => {
+                if res.is_ok() {
+                    break;
+                }
+            }
             accept_res = listener.accept() => {
                 let (stream, _addr) = match accept_res {
                     Ok(pair) => pair,
@@ -514,6 +520,10 @@ async fn dispatch_command(hub: &Arc<DaemonHub>, req: IpcRequest) -> IpcResponse 
                     messages_deleted,
                     files_shredded,
                 })
+            }
+            IpcCommand::Shutdown => {
+                hub.request_shutdown().await;
+                Ok(IpcResponseData::Ok)
             }
             IpcCommand::Subscribe => Ok(IpcResponseData::Ok),
         }

@@ -459,6 +459,10 @@ pub const HTTP_MEDIA_PERMIT_HEADER: &str = "x-oc-permit";
 /// `POST /v1/permits/{sender}/grant` request body (Phase 2C).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantPermitRequest {
+    /// Optional client-generated `PermitId` so the granting device can sign the exact permit tuple
+    /// with `IK_sign` before uploading (enables zero-server-trust multi-device verification).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permit_id: Option<PermitId>,
     pub allow_file: bool,
     pub allow_voice: bool,
     /// When `true`, `sender` may only deliver media while the recipient is actively online.
@@ -467,6 +471,11 @@ pub struct GrantPermitRequest {
     /// Optional recipient-configured maximum encrypted blob size (bytes). `None` = server default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+    /// Optional Ed25519 signature by the granting device's `IK_sign` over
+    /// `canonical_media_permit_bytes(...)` so sibling devices of the same profile can verify the
+    /// permit without trusting `oc-server`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 /// Active directional media permit metadata returned by `oc-server`.
@@ -482,6 +491,32 @@ pub struct MediaPermitWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grantor_device: Option<DeviceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+/// Canonical bytes signed by a grantor device's `IK_sign` to authorize a directional media permit
+/// across all trusted devices of the grantor's profile (zero-server-trust multi-device consent).
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_media_permit_bytes(
+    permit_id: PermitId,
+    grantor: &ProfileName,
+    sender: &ProfileName,
+    epoch: EpochId,
+    allow_file: bool,
+    allow_voice: bool,
+    online_only: bool,
+    max_bytes: Option<u64>,
+) -> Vec<u8> {
+    let cap = max_bytes
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "none".to_owned());
+    format!(
+        "OC-v1-MEDIA-PERMIT\n{permit_id}\n{grantor}\n{sender}\n{epoch}\n{allow_file}\n{allow_voice}\n{online_only}\n{cap}"
+    )
+    .into_bytes()
 }
 
 /// `GET /v1/permits` response listing directional permits granted by and to the caller.

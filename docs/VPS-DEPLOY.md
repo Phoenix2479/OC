@@ -1,6 +1,6 @@
 # Deploying `oc-server` on a Public VPS (Phase 2A)
 
-`oc-server` is a **zero-plaintext, blind store-and-forward mailbox**. It never holds decryption keys, never executes message bytes, enforces strict request/body/storage caps (`2 MiB` max request body, `256` max concurrent connections, `50 MiB` default per-profile pending quota), and includes built-in per-IP and per-device token-bucket rate limiting (`429 Too Many Requests`).
+`oc-server` is a **zero-plaintext, blind store-and-forward mailbox**. It never holds decryption keys, never executes message bytes, enforces strict request/body/storage caps (`2 MiB` max JSON body, `25 MiB` max encrypted media blob, `256` max concurrent connections, `50 MiB` default per-profile pending quota), and includes built-in per-IP and per-device token-bucket rate limiting (`429 Too Many Requests`).
 
 You can expose `oc-server` on a VPS (such as Hetzner) in **either** of two supported modes depending on your threat model and network environment.
 
@@ -88,7 +88,7 @@ WantedBy=multi-user.target
 Replace only `ExecStart=` above (and open `8443/tcp` in UFW/nftables):
 
 ```ini
-ExecStart=/usr/local/bin/oc-server --state /var/lib/oc-server serve --bind 0.0.0.0:8443 --hostname chat.example.com
+ExecStart=/usr/local/bin/oc-server --state /var/lib/oc-server serve --bind 0.0.0.0:8443 --dns-name chat.example.com
 ```
 
 Enable and verify:
@@ -121,8 +121,8 @@ server {
     ssl_certificate /etc/letsencrypt/live/chat.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/chat.example.com/privkey.pem;
 
-    # Match oc-server's 2 MiB body cap
-    client_max_body_size 2m;
+    # Allow original-quality encrypted media blobs (up to 25 MiB + framing)
+    client_max_body_size 30m;
     limit_conn oc_conn 20;
 
     # Tight per-IP rate limit on unauthenticated enrollment claim

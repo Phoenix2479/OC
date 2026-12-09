@@ -1675,22 +1675,40 @@ async fn phase_2d_zero_downtime_cert_and_spk_rotation_and_expiry_reporting() {
     let _ = std::fs::remove_dir_all(&work_dir);
 }
 
+fn build_test_ogg_page(flags: u8, serial: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
+    let mut page = Vec::with_capacity(28 + payload.len());
+    page.extend_from_slice(b"OggS");
+    page.push(0);
+    page.push(flags);
+    page.extend_from_slice(&0u64.to_le_bytes());
+    page.extend_from_slice(&serial.to_le_bytes());
+    page.extend_from_slice(&seq.to_le_bytes());
+    page.extend_from_slice(&0u32.to_le_bytes());
+    page.push(1);
+    page.push(payload.len() as u8);
+    page.extend_from_slice(payload);
+    let crc = oc_proto::ogg_page_crc32(&page);
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
 fn valid_ogg_opus_sample() -> Vec<u8> {
+    let mut head = Vec::new();
+    head.extend_from_slice(b"OpusHead");
+    head.push(1); // version = 1
+    head.push(1); // channels = 1
+    head.extend_from_slice(&312u16.to_le_bytes());
+    head.extend_from_slice(&48_000u32.to_le_bytes());
+    head.extend_from_slice(&0u16.to_le_bytes());
+    head.push(0);
+
+    let tags = b"OpusTags\x04\x00\x00\x00test\x00\x00\x00\x00";
+    let audio = b"\xfc\xff\xfesynthetic-opus-audio-frames";
+
     let mut out = Vec::new();
-    out.extend_from_slice(b"OggS"); // capture_pattern
-    out.push(0); // stream_structure_version = 0
-    out.push(0x02); // BOS
-    out.extend_from_slice(&[0u8; 20]); // granule + serial + seq + crc
-    out.push(1); // page_segments = 1
-    out.push(19); // segment length = 19 bytes (OpusHead)
-    out.extend_from_slice(b"OpusHead");
-    out.push(1); // version = 1
-    out.push(1); // channels = 1
-    out.extend_from_slice(&[0x00, 0x00]); // pre-skip
-    out.extend_from_slice(&48_000u32.to_le_bytes()); // sample rate
-    out.extend_from_slice(&[0x00, 0x00]); // output gain
-    out.push(0); // mapping family
-    out.extend_from_slice(b"synthetic-opus-audio-frames-0123456789");
+    out.extend_from_slice(&build_test_ogg_page(0x02, 7, 0, &head));
+    out.extend_from_slice(&build_test_ogg_page(0x00, 7, 1, tags));
+    out.extend_from_slice(&build_test_ogg_page(0x04, 7, 2, audio));
     out
 }
 
@@ -2356,12 +2374,25 @@ async fn encrypted_backup_restore_idempotency_and_secure_erase_and_panic_wipe() 
         0o600
     );
 
-    // Re-importing the same backup is idempotent (0 duplicate messages/contacts/conversations)!
+    // Re-importing the same backup is idempotent (0 duplicate messages/contacts/conversations/downloads)!
     let imp2 = import_encrypted_backup(&fresh_os_state, &backup_file, pass).unwrap();
     assert_eq!(imp2.contacts_imported, 0);
     assert_eq!(imp2.conversations_imported, 0);
     assert_eq!(imp2.messages_imported, 0);
+    assert_eq!(
+        imp2.downloads_restored, 0,
+        "re-importing the same backup must NOT duplicate attachments (no family_trip_2.png!)"
+    );
     assert_eq!(restored_store.get_messages(dm_id, None, 20).unwrap().len(), 2);
+    let dl_entries: Vec<_> = std::fs::read_dir(fresh_os_state.join("downloads"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(
+        dl_entries.len(),
+        1,
+        "downloads dir must still have exactly 1 file after repeated import"
+    );
 
     // 5. Panic wipe (`nuke_local_state`) shreds DB, secrets, and downloads completely!
     drop(bob);
@@ -2371,6 +2402,136 @@ async fn encrypted_backup_restore_idempotency_and_secure_erase_and_panic_wipe() 
     assert!(nuke.files_shredded >= 2);
     assert!(!bob_state.join("client.db").exists());
     assert!(!bob_state.join("secrets.primary.json").exists());
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn third_eye_regressions_sender_photo_preserved_on_erase_polyglot_opus_rejected_and_multidevice_permit() {
+    let srv = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-e2e-third-eye-{}", uuid::Uuid::new_v4()));
+    let pictures_dir = work_dir.join("Pictures");
+    std::fs::create_dir_all(&pictures_dir).unwrap();
+
+    let alice = enroll_daemon(&srv, &work_dir, "alice", "alice").await;
+    let bob1 = enroll_daemon(&srv, &work_dir, "bob1", "bob").await;
+    let bob2 = enroll_daemon(&srv, &work_dir, "bob2", "bob").await;
+
+    let p_alice = ProfileName::parse("alice").unwrap();
+    let p_bob = ProfileName::parse("bob").unwrap();
+
+    // Link bob1 and bob2 into Bob's signed DeviceRoster (multi-device receiving profile!).
+    bob1.pin_trusted_device_sync(&p_bob, bob2.own_roster_entry().await)
+        .unwrap();
+    bob2.pin_trusted_device_sync(&p_bob, bob1.own_roster_entry().await)
+        .unwrap();
+    bob1.publish_own_device_roster(vec![bob2.own_roster_entry().await], vec![])
+        .await
+        .unwrap();
+
+    alice.approve_contact(&p_bob).await.unwrap();
+    bob1.approve_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+    bob1.sync_once().await.unwrap();
+    bob2.sync_once().await.unwrap();
+
+    alice
+        .pin_trusted_device_sync(&p_bob, bob1.own_roster_entry().await)
+        .unwrap();
+    alice
+        .pin_trusted_device_sync(&p_bob, bob2.own_roster_entry().await)
+        .unwrap();
+    bob1.pin_trusted_device_sync(&p_alice, alice.own_roster_entry().await)
+        .unwrap();
+    bob2.pin_trusted_device_sync(&p_alice, alice.own_roster_entry().await)
+        .unwrap();
+
+    let dm_id = alice
+        .store()
+        .list_conversation_views()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.title == "bob" && c.active)
+        .unwrap()
+        .conversation_id;
+
+    // -------------------------------------------------------------------------
+    // 1. Multi-device signed media permit: bob1 grants Alice permission ->
+    //    Alice sends original photo from ~/Pictures -> bob2 (which NEVER ran
+    //    grant_media_permit locally!) verifies bob1's Ed25519 signature and accepts it!
+    // -------------------------------------------------------------------------
+    let permit = bob1
+        .grant_media_permit(&p_alice, true, true, false, None)
+        .await
+        .unwrap();
+    assert!(permit.grantor_device == Some(bob1.own_device_id().await));
+    assert!(permit.signature.is_some());
+
+    let orig_photo = pictures_dir.join("family_vacation.png");
+    let photo_bytes = b"\x89PNG\r\n\x1a\ncherished-family-photo-original-bytes".to_vec();
+    std::fs::write(&orig_photo, &photo_bytes).unwrap();
+
+    let photo_mid = alice
+        .send_media(dm_id, MessageKind::File, &orig_photo, None, None, None)
+        .await
+        .unwrap();
+
+    // bob2 syncs and downloads the photo cleanly despite the grant happening on bob1!
+    bob2.sync_once().await.unwrap();
+    let (bob2_saved, _) = bob2.download_media(photo_mid, None).await.unwrap();
+    assert_eq!(std::fs::read(&bob2_saved).unwrap(), photo_bytes);
+
+    // -------------------------------------------------------------------------
+    // 2. P1 #1 Release Gate: Alice erases her chat -> her original file in
+    //    ~/Pictures/family_vacation.png MUST STILL EXIST with identical bytes!
+    //    Even if a legacy DB row manually points local_path at an external file,
+    //    erase MUST refuse to touch anything outside `<state>/downloads/`.
+    // -------------------------------------------------------------------------
+    let legacy_external = pictures_dir.join("legacy_external.jpg");
+    std::fs::write(&legacy_external, b"do-not-delete-me").unwrap();
+    alice
+        .store()
+        .set_media_local_path(
+            alice.mailbox_id(),
+            photo_mid,
+            legacy_external.to_str().unwrap(),
+        )
+        .unwrap();
+
+    let (msgs_del, files_shred) = alice
+        .store()
+        .erase_conversation(alice.mailbox_id(), dm_id)
+        .unwrap();
+    assert_eq!(msgs_del, 1);
+    assert_eq!(
+        files_shred, 0,
+        "external paths outside <state>/downloads/ must NEVER be shredded"
+    );
+    assert_eq!(
+        std::fs::read(&orig_photo).unwrap(),
+        photo_bytes,
+        "sender's original photo MUST survive erasing the chat"
+    );
+    assert_eq!(
+        std::fs::read(&legacy_external).unwrap(),
+        b"do-not-delete-me",
+        "even a legacy DB local_path pointing outside downloads/ MUST survive erase"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. P1 #4: Polyglot Ogg Opus + trailing shell script is rejected!
+    // -------------------------------------------------------------------------
+    let mut polyglot = valid_ogg_opus_sample();
+    polyglot.extend_from_slice(b"#!/bin/sh\necho smuggled-after-eos\n");
+    let poly_path = work_dir.join("polyglot.ogg");
+    std::fs::write(&poly_path, &polyglot).unwrap();
+    assert!(
+        alice
+            .send_media(dm_id, MessageKind::Voice, &poly_path, Some(1000), None, None)
+            .await
+            .is_err(),
+        "polyglot Ogg Opus with trailing payload must be rejected"
+    );
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }

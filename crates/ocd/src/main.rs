@@ -124,7 +124,13 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move { serve_ipc_hub(&sock_clone, ipc_hub, ipc_stop_rx).await });
 
     tracing::info!(socket = %socket_path.display(), "ocd running");
-    wait_for_shutdown_signal().await;
+    let mut hub_shutdown_rx = hub.subscribe_shutdown();
+    tokio::select! {
+        _ = wait_for_shutdown_signal() => {}
+        _ = hub_shutdown_rx.wait_for(|v| *v) => {
+            tracing::info!("ocd received IPC shutdown request");
+        }
+    }
 
     let _ = ws_stop_tx.send(());
     let _ = ipc_stop_tx.send(());

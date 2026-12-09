@@ -233,6 +233,18 @@ impl DaemonHub {
     pub fn emit_event(&self, event: IpcEvent) {
         let _ = self.events_tx.send(event);
     }
+
+    /// Subscribes to hub shutdown notifications (triggered on daemon exit or `IpcCommand::Shutdown`).
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.stop_tx.subscribe()
+    }
+
+    /// Signals all sync loops and the IPC server to terminate and drops all in-memory
+    /// `DaemonEngine` instances (zeroizing device secret keys).
+    pub async fn request_shutdown(&self) {
+        self.engines.write().await.clear();
+        let _ = self.stop_tx.send(true);
+    }
 }
 
 fn spawn_event_forwarder(

@@ -490,10 +490,74 @@ async fn notify_running_daemon_reload(should_notify: bool, socket_path: &Path) -
         .is_some()
 }
 
+async fn connect_matching_daemon(
+    should_try_socket: bool,
+    explicit_socket: bool,
+    socket_path: &Path,
+    client_state: &Path,
+) -> anyhow::Result<Option<IpcClient>> {
+    if !should_try_socket {
+        return Ok(None);
+    }
+    let Ok(mut ipc) = IpcClient::connect(socket_path).await else {
+        return Ok(None);
+    };
+    let resp = ipc.request(IpcCommand::Status).await?;
+    let IpcResponseData::Status(st) = resp else {
+        anyhow::bail!(
+            "refusing destructive command: unexpected Status response from daemon at {}",
+            socket_path.display()
+        );
+    };
+    let Some(daemon_state_raw) = st.state_dir else {
+        anyhow::bail!(
+            "refusing destructive command: daemon at {} did not report its state_dir (upgrade/restart ocd first)",
+            socket_path.display()
+        );
+    };
+    let target_canon =
+        std::fs::canonicalize(client_state).unwrap_or_else(|_| client_state.to_path_buf());
+    let daemon_canon = std::fs::canonicalize(&daemon_state_raw)
+        .unwrap_or_else(|_| PathBuf::from(&daemon_state_raw));
+    if daemon_canon != target_canon {
+        if explicit_socket {
+            anyhow::bail!(
+                "refusing destructive command: daemon at {} manages '{}', not '{}'",
+                socket_path.display(),
+                daemon_canon.display(),
+                target_canon.display()
+            );
+        }
+        anyhow::bail!(
+            "refusing destructive command: running daemon at {} manages '{}', not '{}' (pass matching `--socket` or stop the daemon)",
+            socket_path.display(),
+            daemon_canon.display(),
+            target_canon.display()
+        );
+    }
+    Ok(Some(ipc))
+}
+
+fn is_ocd_lock_held(state_dir: &Path) -> bool {
+    let lock_path = state_dir.join("ocd.lock");
+    if !lock_path.is_file() {
+        return false;
+    }
+    let Ok(f) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
+        return false;
+    };
+    f.try_lock().is_err()
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let should_notify_daemon = cli.state.is_none() || cli.socket.is_some();
+    let explicit_socket = cli.socket.is_some();
+    let should_notify_daemon = cli.state.is_none() || explicit_socket;
     let client_state = cli.state.unwrap_or_else(default_client_state_dir);
     let server_state = cli.server_state.unwrap_or_else(default_server_state_dir);
     let socket_path = cli.socket.unwrap_or_else(default_socket_path);
@@ -1538,8 +1602,16 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
 
+            let matching_ipc = connect_matching_daemon(
+                should_notify_daemon,
+                explicit_socket,
+                &socket_path,
+                &client_state,
+            )
+            .await?;
+
             if let Some(target) = chat {
-                if let Ok(mut ipc) = IpcClient::connect(&socket_path).await {
+                if let Some(mut ipc) = matching_ipc {
                     let IpcResponseData::Conversations { conversations } =
                         ipc.request(IpcCommand::ListConversations).await?
                     else {
@@ -1590,20 +1662,37 @@ async fn main() -> anyhow::Result<()> {
                     );
                 }
             } else if nuke_identity {
-                if let Ok(mut ipc) = IpcClient::connect(&socket_path).await {
+                if let Some(mut ipc) = matching_ipc {
                     let _ = ipc.request(IpcCommand::EraseAll).await;
+                    ipc.request(IpcCommand::Shutdown).await?;
+                    drop(ipc);
+                    // Wait up to 3s for ocd to exit and drop its in-memory keys + ocd.lock!
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while std::time::Instant::now() < deadline {
+                        let sock_gone = IpcClient::connect(&socket_path).await.is_err();
+                        let lock_free = !is_ocd_lock_held(&client_state);
+                        if sock_gone && lock_free {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+                if is_ocd_lock_held(&client_state) {
+                    anyhow::bail!(
+                        "panic wipe aborted: an `ocd` daemon is still running for {} (holding ocd.lock) and keeping keys in memory — pass its `--socket` or stop `ocd` first, then re-run",
+                        client_state.display()
+                    );
                 }
                 let report = ocd::nuke_local_state(&client_state, keystore_mode).await?;
+                let _ = std::fs::remove_file(client_state.join("ocd.lock"));
                 println!(
-                    "PANIC WIPE COMPLETE for {}: {} file(s) shredded, {} keyring entry(ies) deleted.",
+                    "PANIC WIPE COMPLETE for {}: daemon stopped, {} file(s) shredded, {} keyring entry(ies) deleted.",
                     client_state.display(),
                     report.files_shredded,
                     report.keyring_entries_deleted
                 );
-                println!(
-                    "If `ocd` is still running in memory, stop it now (`systemctl --user stop ocd` or `pkill ocd`)."
-                );
-            } else if let Ok(mut ipc) = IpcClient::connect(&socket_path).await {
+            } else if let Some(mut ipc) = matching_ipc {
                 let resp = ipc
                     .request_for_mailbox(selected_mailbox.clone(), IpcCommand::EraseAll)
                     .await?;

@@ -157,54 +157,229 @@ pub fn sanitize_media_filename(raw: &str) -> String {
 }
 
 /// Strictly validates that `bytes` begin with a well-formed RFC 7845 Ogg Opus stream
-/// (`OggS` v0 BOS page containing an `OpusHead` identification header with major version 0
-/// and >= 1 audio channel). Blocks disguised non-Opus payloads under voice-only permits.
+/// Computes the RFC 3533 Ogg page CRC-32 (`0x04C11DB7`, direct/MSB-first, init 0, no final XOR),
+/// treating the 4-byte checksum field at offsets `22..26` as zero.
+pub fn ogg_page_crc32(page: &[u8]) -> u32 {
+    let mut crc: u32 = 0;
+    for (idx, &raw_byte) in page.iter().enumerate() {
+        let byte = if (22..26).contains(&idx) { 0 } else { raw_byte };
+        crc ^= (byte as u32) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04C1_1DB7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Strictly validates an ENTIRE byte slice from byte 0 to exact EOF as a single-stream RFC 3533 /
+/// RFC 7845 Ogg Opus audio stream:
+/// - Every Ogg page has valid `OggS` v0 header, flags (`<= 0x07`), exact lacing lengths, and a
+///   valid RFC 3533 CRC-32 checksum.
+/// - Single logical bitstream (`serial_number` constant) with monotonic `page_seq = 0, 1, 2, ...`.
+/// - First page has `BOS` (`0x02`) and its first packet is a valid `OpusHead` (`version & 0xF0 == 0`,
+///   `channels >= 1`, valid channel mapping family `0 | 1 | 255`).
+/// - Second logical packet begins with `OpusTags` (RFC 7845 §5.2).
+/// - Final page has `EOS` (`0x04`) and ends at exact EOF (zero trailing junk/polyglot bytes).
 pub fn validate_ogg_opus_bytes(bytes: &[u8]) -> Result<(), ProtoError> {
     if bytes.len() < 47 {
         return Err(ProtoError::InvalidEnvelope(
             "voice attachment is too short to be a valid Ogg Opus stream".into(),
         ));
     }
-    if &bytes[0..4] != b"OggS" || bytes[4] != 0 || (bytes[5] & 0x02) == 0 {
-        return Err(ProtoError::InvalidEnvelope(
-            "voice attachment is not a valid Ogg Opus container (missing OggS BOS header)".into(),
-        ));
-    }
-    let num_segments = bytes[26] as usize;
-    if num_segments == 0 {
-        return Err(ProtoError::InvalidEnvelope(
-            "voice attachment Ogg page has zero segments".into(),
-        ));
-    }
-    let header_end = 27 + num_segments;
-    if bytes.len() < header_end + 19 {
-        return Err(ProtoError::InvalidEnvelope(
-            "voice attachment is truncated before OpusHead identification header".into(),
-        ));
-    }
-    let mut first_packet_len = 0usize;
-    for &lace in &bytes[27..header_end] {
-        first_packet_len += lace as usize;
-        if lace < 255 {
-            break;
+
+    let mut offset = 0usize;
+    let mut expected_serial: Option<u32> = None;
+    let mut expected_page_seq: u32 = 0;
+    let mut saw_eos = false;
+
+    // Track logical packet boundaries across Ogg page segments so we validate both
+    // packet 0 (`OpusHead`) and packet 1 (`OpusTags`), even if `OpusTags` spans multiple segments.
+    let mut packet_index: usize = 0;
+    let mut packet_buf: Vec<u8> = Vec::new();
+    let mut in_continued_packet = false;
+    let mut validated_opus_head = false;
+    let mut validated_opus_tags = false;
+
+    while offset < bytes.len() {
+        if saw_eos {
+            return Err(ProtoError::InvalidEnvelope(
+                "voice attachment contains trailing bytes after Ogg EOS page".into(),
+            ));
         }
+        if bytes.len() - offset < 27 {
+            return Err(ProtoError::InvalidEnvelope(
+                "voice attachment has truncated Ogg page header".into(),
+            ));
+        }
+        let hdr = &bytes[offset..offset + 27];
+        if &hdr[0..4] != b"OggS" || hdr[4] != 0 {
+            return Err(ProtoError::InvalidEnvelope(
+                "voice attachment contains non-Ogg data or unsupported Ogg version".into(),
+            ));
+        }
+        let flags = hdr[5];
+        if (flags & !0x07) != 0 {
+            return Err(ProtoError::InvalidEnvelope(
+                "voice attachment Ogg page has reserved header flags set".into(),
+            ));
+        }
+        let is_cont = (flags & 0x01) != 0;
+        let is_bos = (flags & 0x02) != 0;
+        let is_eos = (flags & 0x04) != 0;
+
+        let serial = u32::from_le_bytes([hdr[14], hdr[15], hdr[16], hdr[17]]);
+        let page_seq = u32::from_le_bytes([hdr[18], hdr[19], hdr[20], hdr[21]]);
+        let stored_crc = u32::from_le_bytes([hdr[22], hdr[23], hdr[24], hdr[25]]);
+        let num_segments = hdr[26] as usize;
+
+        if expected_page_seq == 0 {
+            if !is_bos || is_cont {
+                return Err(ProtoError::InvalidEnvelope(
+                    "voice attachment first Ogg page must set BOS and not continuation".into(),
+                ));
+            }
+            expected_serial = Some(serial);
+        } else {
+            if is_bos {
+                return Err(ProtoError::InvalidEnvelope(
+                    "voice attachment contains unexpected extra BOS page (chained/multiplexed stream rejected)".into(),
+                ));
+            }
+            if expected_serial != Some(serial) {
+                return Err(ProtoError::InvalidEnvelope(
+                    "voice attachment contains multiple Ogg bitstreams".into(),
+                ));
+            }
+            if is_cont != in_continued_packet {
+                return Err(ProtoError::InvalidEnvelope(
+                    "voice attachment Ogg packet continuation flag mismatch".into(),
+                ));
+            }
+        }
+        if page_seq != expected_page_seq {
+            return Err(ProtoError::InvalidEnvelope(
+                "voice attachment Ogg page sequence number is non-contiguous".into(),
+            ));
+        }
+
+        let seg_table_start = offset + 27;
+        let seg_table_end = seg_table_start + num_segments;
+        if seg_table_end > bytes.len() {
+            return Err(ProtoError::InvalidEnvelope(
+                "voice attachment Ogg segment table truncated".into(),
+            ));
+        }
+        let seg_table = &bytes[seg_table_start..seg_table_end];
+        let payload_len: usize = seg_table.iter().map(|&b| b as usize).sum();
+        let page_end = seg_table_end + payload_len;
+        if page_end > bytes.len() {
+            return Err(ProtoError::InvalidEnvelope(
+                "voice attachment Ogg page payload truncated".into(),
+            ));
+        }
+
+        let computed_crc = ogg_page_crc32(&bytes[offset..page_end]);
+        if computed_crc != stored_crc {
+            return Err(ProtoError::InvalidEnvelope(
+                "voice attachment failed Ogg page CRC-32 verification".into(),
+            ));
+        }
+
+        // Walk segments in this page to inspect packet 0 (OpusHead) and packet 1 (OpusTags).
+        let mut seg_cursor = seg_table_end;
+        for &lace in seg_table {
+            let seg = &bytes[seg_cursor..seg_cursor + lace as usize];
+            seg_cursor += lace as usize;
+            if packet_index < 2 {
+                // Cap header packet accumulation to 64 KiB so giant OpusTags comments can't OOM.
+                if packet_buf.len() < 65_536 {
+                    let take = (65_536 - packet_buf.len()).min(seg.len());
+                    packet_buf.extend_from_slice(&seg[..take]);
+                }
+            }
+            if lace < 255 {
+                // Packet completes here!
+                if packet_index == 0 {
+                    validate_opus_head_packet(&packet_buf)?;
+                    validated_opus_head = true;
+                } else if packet_index == 1 {
+                    if packet_buf.len() < 16 || &packet_buf[0..8] != b"OpusTags" {
+                        return Err(ProtoError::InvalidEnvelope(
+                            "voice attachment missing mandatory OpusTags header packet".into(),
+                        ));
+                    }
+                    validated_opus_tags = true;
+                }
+                packet_buf.clear();
+                packet_index += 1;
+                in_continued_packet = false;
+            } else {
+                in_continued_packet = true;
+            }
+        }
+
+        if is_eos {
+            saw_eos = true;
+        }
+        expected_page_seq = expected_page_seq.checked_add(1).ok_or_else(|| {
+            ProtoError::InvalidEnvelope("voice attachment Ogg page sequence overflow".into())
+        })?;
+        offset = page_end;
     }
-    if first_packet_len < 19 || bytes.len() < header_end + first_packet_len {
+
+    if !validated_opus_head || !validated_opus_tags {
         return Err(ProtoError::InvalidEnvelope(
-            "voice attachment Ogg OpusHead packet length is invalid".into(),
+            "voice attachment incomplete (missing OpusHead or OpusTags header)".into(),
         ));
     }
-    let opus_head = &bytes[header_end..header_end + 19];
-    if &opus_head[0..8] != b"OpusHead" {
+    if !saw_eos || in_continued_packet {
         return Err(ProtoError::InvalidEnvelope(
-            "voice attachment does not contain an OpusHead audio header".into(),
+            "voice attachment missing Ogg EOS terminator or ends mid-packet".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_opus_head_packet(pkt: &[u8]) -> Result<(), ProtoError> {
+    if pkt.len() < 19 || &pkt[0..8] != b"OpusHead" {
+        return Err(ProtoError::InvalidEnvelope(
+            "voice attachment does not contain a valid OpusHead audio header".into(),
         ));
     }
     // RFC 7845 §5.1: upper 4 bits of version MUST be 0 (major version 0; standard version is 1).
-    if (opus_head[8] & 0xF0) != 0 || opus_head[9] == 0 {
+    let version = pkt[8];
+    let channels = pkt[9];
+    let mapping_family = pkt[18];
+    if (version & 0xF0) != 0 || channels == 0 {
         return Err(ProtoError::InvalidEnvelope(
             "voice attachment has invalid OpusHead version or channel count".into(),
         ));
+    }
+    match mapping_family {
+        0 => {
+            if pkt.len() != 19 || channels > 2 {
+                return Err(ProtoError::InvalidEnvelope(
+                    "voice attachment OpusHead mapping family 0 must be 19 bytes with 1–2 channels"
+                        .into(),
+                ));
+            }
+        }
+        1 | 255 => {
+            if pkt.len() < 21 + channels as usize {
+                return Err(ProtoError::InvalidEnvelope(
+                    "voice attachment OpusHead channel mapping table truncated".into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(ProtoError::InvalidEnvelope(
+                "voice attachment has unsupported OpusHead channel mapping family".into(),
+            ));
+        }
     }
     Ok(())
 }

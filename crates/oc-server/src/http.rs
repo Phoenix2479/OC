@@ -794,13 +794,14 @@ async fn grant_permit(
 ) -> Result<impl IntoResponse, ServerError> {
     let auth = authenticate(&state, &headers, &extensions).await?;
     let sender = ProfileName::parse(sender_raw)?;
-    let grantor = auth.profile.clone();
+    let auth_clone = auth.clone();
     let sender_clone = sender.clone();
     let store = Arc::clone(&state.store);
-    let (permit, targets) =
-        tokio::task::spawn_blocking(move || store.grant_media_permit(&grantor, &sender_clone, &req))
-            .await
-            .map_err(|e| ServerError::Storage(e.to_string()))??;
+    let (permit, targets) = tokio::task::spawn_blocking(move || {
+        store.grant_media_permit_by_device(&auth_clone, &sender_clone, &req)
+    })
+    .await
+    .map_err(|e| ServerError::Storage(e.to_string()))??;
 
     let ev = ServerStreamEvent::PermitUpdated {
         grantor: auth.profile,

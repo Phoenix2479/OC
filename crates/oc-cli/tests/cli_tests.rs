@@ -844,3 +844,249 @@ fn tui_erase_confirmation_guard_and_ocbackup_and_ochat_erase_binaries() {
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[tokio::test]
+async fn third_eye_regressions_erase_refuses_mismatched_daemon_and_panic_wipe_stops_ocd() {
+    use ocd::{DaemonConfig, DaemonHub, KeyStore, KeyStoreMode, LocalStore, serve_ipc_hub};
+    use std::sync::Arc;
+    use tokio::sync::oneshot;
+
+    let work_dir = std::env::temp_dir().join(format!("oc-cli-erase-safe-{}", uuid::Uuid::new_v4()));
+    let state_a = work_dir.join("profile_a");
+    let srv_a = work_dir.join("srv_a");
+    let sock_a = work_dir.join("a.sock");
+    let state_b = work_dir.join("profile_b");
+    let srv_b = work_dir.join("srv_b");
+    let sock_b = work_dir.join("b.sock");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let ochat_bin = env!("CARGO_BIN_EXE_ochat");
+
+    // Initialize two completely independent local profiles: profile_a and profile_b!
+    for (st, srv, sock, prof, port) in [
+        (&state_a, &srv_a, &sock_a, "alice_a", 18511),
+        (&state_b, &srv_b, &sock_b, "bob_b", 18512),
+    ] {
+        let out = std::process::Command::new(ochat_bin)
+            .args([
+                "--state",
+                st.to_str().unwrap(),
+                "--server-state",
+                srv.to_str().unwrap(),
+                "--socket",
+                sock.to_str().unwrap(),
+                "--file-keystore",
+                "setup",
+                "--mode",
+                "host",
+                "--profile",
+                prof,
+                "--bind",
+                &format!("127.0.0.1:{port}"),
+                "--url",
+                &format!("https://127.0.0.1:{port}"),
+                "--no-systemd",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    // Seed a message in BOTH profile_a and profile_b so we can verify isolation!
+    let cid_a = ConversationId::new_v4();
+    let cid_b = ConversationId::new_v4();
+    for (st, prof, cid, body) in [
+        (&state_a, "alice_a", cid_a, "profile A precious chat"),
+        (&state_b, "bob_b", cid_b, "profile B disposable chat"),
+    ] {
+        let store = LocalStore::open(st.join("client.db")).unwrap();
+        store
+            .sync_conversations(
+                &MailboxId::primary(),
+                &ProfileName::parse(prof).unwrap(),
+                &[ConversationSummaryWire {
+                    conversation_id: cid,
+                    kind: ConversationKind::Dm,
+                    epoch: EpochId::new_v4(),
+                    peer: Some(ProfileName::parse("peer").unwrap()),
+                    group_roster: None,
+                }],
+            )
+            .unwrap();
+        let seed_json = serde_json::json!({
+            "schema_version": 1,
+            "exported_at_ms": 1000,
+            "mailboxes": [],
+            "contacts": [],
+            "conversations": [],
+            "messages": [{
+                "mailbox_id": "primary",
+                "conversation_id": cid,
+                "id": MessageId::new_v4(),
+                "sender": prof,
+                "outgoing": true,
+                "kind": "text",
+                "body": body,
+                "status": "delivered",
+                "timestamp_ms": 1000
+            }],
+            "downloads": []
+        });
+        let seed_blob = oc_crypto::seal_backup_blob_with_iterations(
+            seed_json.to_string().as_bytes(),
+            "seed-test-pass",
+            10_000,
+        )
+        .unwrap();
+        let seed_file = work_dir.join(format!("seed-{prof}.ocbackup"));
+        std::fs::write(&seed_file, seed_blob).unwrap();
+        ocd::import_encrypted_backup(st, &seed_file, "seed-test-pass").unwrap();
+    }
+
+    // Start a real live DaemonHub IPC socket for `profile_a`!
+    let mut cfg_a = DaemonConfig::new(&state_a);
+    cfg_a.keystore_mode = KeyStoreMode::FileOnly;
+    let hub_a = DaemonHub::open_all(cfg_a).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let hub_ipc = Arc::clone(&hub_a);
+    let sock_a_srv = sock_a.clone();
+    let ipc_task = tokio::spawn(async move { serve_ipc_hub(&sock_a_srv, hub_ipc, stop_rx).await });
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    // 1. P1 #2: Passing `--state profile_b --socket a.sock` MUST BE REFUSED (mismatched daemon!)
+    //    and leave BOTH profile_a and profile_b completely untouched!
+    let mismatch = tokio::process::Command::new(ochat_bin)
+        .args([
+            "--state",
+            state_b.to_str().unwrap(),
+            "--socket",
+            sock_a.to_str().unwrap(),
+            "--file-keystore",
+            "erase",
+            "--all",
+            "--yes",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !mismatch.status.success(),
+        "erase with mismatched --state and --socket MUST fail!"
+    );
+    let stderr = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        stderr.contains("refusing destructive command"),
+        "expected refusal message, got: {stderr}"
+    );
+    assert_eq!(
+        LocalStore::open(state_a.join("client.db"))
+            .unwrap()
+            .get_messages(cid_a, None, 10)
+            .unwrap()
+            .len(),
+        1,
+        "profile_a MUST retain its history after mismatched erase attempt"
+    );
+
+    // 2. P1 #2: Passing `--state profile_b` WITHOUT `--socket` erases ONLY `profile_b` offline,
+    //    never touching `profile_a`!
+    let erase_b = tokio::process::Command::new(ochat_bin)
+        .args([
+            "--state",
+            state_b.to_str().unwrap(),
+            "--file-keystore",
+            "erase",
+            "--all",
+            "--yes",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        erase_b.status.success(),
+        "offline erase of profile_b failed: {}",
+        String::from_utf8_lossy(&erase_b.stderr)
+    );
+    assert!(
+        LocalStore::open(state_b.join("client.db"))
+            .unwrap()
+            .get_messages(cid_b, None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        LocalStore::open(state_a.join("client.db"))
+            .unwrap()
+            .get_messages(cid_a, None, 10)
+            .unwrap()
+            .len(),
+        1,
+        "profile_a MUST retain its history when profile_b is erased"
+    );
+
+    // 3. P1 #3: Running `--all --nuke-identity --yes` against `profile_a`'s matching socket
+    //    cleanly shuts down `hub_a`'s IPC server (dropping in-memory keys) AND shreds disk files!
+    let nuke_a = tokio::process::Command::new(ochat_bin)
+        .args([
+            "--state",
+            state_a.to_str().unwrap(),
+            "--socket",
+            sock_a.to_str().unwrap(),
+            "--file-keystore",
+            "erase",
+            "--all",
+            "--nuke-identity",
+            "--yes",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        nuke_a.status.success(),
+        "panic wipe on matching daemon failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&nuke_a.stdout),
+        String::from_utf8_lossy(&nuke_a.stderr)
+    );
+    // IPC task MUST have exited cleanly on Shutdown (without us sending stop_tx)!
+    let ipc_res = tokio::time::timeout(std::time::Duration::from_secs(2), ipc_task)
+        .await
+        .expect("serve_ipc_hub must exit cleanly on IpcCommand::Shutdown");
+    assert!(ipc_res.is_ok());
+    assert!(!sock_a.exists());
+    assert!(!state_a.join("client.db").exists());
+    assert!(!state_a.join("secrets.primary.json").exists());
+    let _ = stop_tx.send(());
+
+    // 4. P1 #3: If a mailbox's recorded backend is `oo7` and the OS keyring is unreachable,
+    //    `wipe_mailboxes` MUST return Err (never silently claim success!).
+    let oo7_state = work_dir.join("oo7_fail_check");
+    std::fs::create_dir_all(&oo7_state).unwrap();
+    std::fs::write(oo7_state.join("keystore.primary.backend"), b"oo7\n").unwrap();
+    let ks = KeyStore::new(&oo7_state, KeyStoreMode::AutoKeyring);
+    // Point DBUS_SESSION_BUS_ADDRESS at a dead socket only inside a subprocess or test wipe_mailboxes:
+    // Verify via real `ochat --state <oo7_state> erase --all --nuke-identity --yes` with invalid DBUS!
+    let bad_oo7 = tokio::process::Command::new(ochat_bin)
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/dbus.sock")
+        .args([
+            "--state",
+            oo7_state.to_str().unwrap(),
+            "erase",
+            "--all",
+            "--nuke-identity",
+            "--yes",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !bad_oo7.status.success(),
+        "panic wipe MUST fail when an oo7-backed keyring cannot be deleted!"
+    );
+    assert!(
+        oo7_state.join("keystore.primary.backend").exists(),
+        "backend marker must remain so user can retry after unlocking keyring"
+    );
+    let _ = ks;
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

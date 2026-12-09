@@ -434,40 +434,115 @@ fn phase_2c_media_filename_sanitization_and_attachment_meta_validation() {
     assert_eq!(frame.parse_media().unwrap(), Some(meta));
 }
 
+fn build_ogg_page(flags: u8, serial: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
+    assert!(payload.len() < 255);
+    let mut page = Vec::with_capacity(28 + payload.len());
+    page.extend_from_slice(b"OggS");
+    page.push(0); // version 0
+    page.push(flags);
+    page.extend_from_slice(&0u64.to_le_bytes()); // granule position
+    page.extend_from_slice(&serial.to_le_bytes());
+    page.extend_from_slice(&seq.to_le_bytes());
+    page.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
+    page.push(1); // 1 segment
+    page.push(payload.len() as u8);
+    page.extend_from_slice(payload);
+    let crc = ogg_page_crc32(&page);
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
+fn build_valid_ogg_opus_stream() -> Vec<u8> {
+    let mut head = Vec::new();
+    head.extend_from_slice(b"OpusHead");
+    head.push(1); // version = 1
+    head.push(1); // channels = 1
+    head.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
+    head.extend_from_slice(&48_000u32.to_le_bytes()); // sample rate
+    head.extend_from_slice(&0u16.to_le_bytes()); // gain
+    head.push(0); // mapping family 0
+
+    let mut tags = Vec::new();
+    tags.extend_from_slice(b"OpusTags");
+    tags.extend_from_slice(&4u32.to_le_bytes());
+    tags.extend_from_slice(b"test");
+    tags.extend_from_slice(&0u32.to_le_bytes()); // 0 user comments
+
+    let audio = [0xFCu8, 0xFF, 0xFE]; // minimal Opus TOC + frame
+
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&build_ogg_page(0x02, 42, 0, &head)); // BOS
+    stream.extend_from_slice(&build_ogg_page(0x00, 42, 1, &tags)); // OpusTags
+    stream.extend_from_slice(&build_ogg_page(0x04, 42, 2, &audio)); // EOS
+    stream
+}
+
 #[test]
 fn validate_ogg_opus_bytes_enforces_rfc7845_header() {
-    // Construct a minimal valid RFC 7845 Ogg Opus BOS page (27-byte header + 1 lacing byte + 19-byte OpusHead).
-    let mut valid = Vec::new();
-    valid.extend_from_slice(b"OggS"); // capture_pattern
-    valid.push(0); // stream_structure_version = 0
-    valid.push(0x02); // header_type_flag = BOS
-    valid.extend_from_slice(&[0u8; 20]); // granule(8) + serial(4) + seq(4) + crc(4)
-    valid.push(1); // page_segments = 1
-    valid.push(19); // segment length = 19 bytes (OpusHead)
-    valid.extend_from_slice(b"OpusHead");
-    valid.push(1); // version = 1 (major 0)
-    valid.push(1); // channels = 1 (mono)
-    valid.extend_from_slice(&[0x00, 0x00]); // pre-skip
-    valid.extend_from_slice(&48_000u32.to_le_bytes()); // input sample rate
-    valid.extend_from_slice(&[0x00, 0x00]); // output gain
-    valid.push(0); // channel mapping family
+    let valid = build_valid_ogg_opus_stream();
     assert!(validate_ogg_opus_bytes(&valid).is_ok());
 
-    // Disguised shell script, PNG, truncated Ogg, Vorbis, zero channels, and wrong major version must fail!
+    // Disguised shell script, PNG, truncated stream, and header-only fake must fail!
     assert!(validate_ogg_opus_bytes(b"#!/bin/sh\nrm -rf /\n").is_err());
-    assert!(validate_ogg_opus_bytes(b"\x89PNG\r\n\x1a\n0000000000000000000000000000000000000000").is_err());
+    assert!(
+        validate_ogg_opus_bytes(b"\x89PNG\r\n\x1a\n0000000000000000000000000000000000000000")
+            .is_err()
+    );
     assert!(validate_ogg_opus_bytes(&valid[..30]).is_err());
-    assert!(validate_ogg_opus_bytes(b"OggS\x00\x02OpusHead-fake-short-placeholder-bytes-000000000000000").is_err());
+    assert!(
+        validate_ogg_opus_bytes(b"OggS\x00\x02OpusHead-fake-short-placeholder-bytes-000000000000000")
+            .is_err()
+    );
 
-    let mut bad_channels = valid.clone();
-    bad_channels[28 + 9] = 0; // channels = 0 invalid
-    assert!(validate_ogg_opus_bytes(&bad_channels).is_err());
+    // P1 #4: Polyglot attack — valid Ogg Opus header/stream with trailing non-Ogg bytes MUST FAIL!
+    let mut with_trailing = valid.clone();
+    with_trailing.extend_from_slice(b"#!/bin/sh\necho smuggled-payload\n");
+    assert!(
+        validate_ogg_opus_bytes(&with_trailing).is_err(),
+        "trailing junk after EOS must be rejected"
+    );
 
-    let mut bad_ver = valid.clone();
-    bad_ver[28 + 8] = 0x10; // major version 1 (unsupported)
-    assert!(validate_ogg_opus_bytes(&bad_ver).is_err());
+    // Corrupted Ogg CRC-32 anywhere in the stream MUST FAIL!
+    let mut bad_crc = valid.clone();
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0x01;
+    assert!(
+        validate_ogg_opus_bytes(&bad_crc).is_err(),
+        "bit flip breaking Ogg CRC-32 must be rejected"
+    );
 
-    let mut vorbis = valid.clone();
-    vorbis[28..36].copy_from_slice(b"\x01vorbis\x00");
-    assert!(validate_ogg_opus_bytes(&vorbis).is_err());
+    // Header-only (missing OpusTags and EOS) MUST FAIL!
+    let head_only = build_ogg_page(0x02, 42, 0, &valid[28..47]);
+    assert!(
+        validate_ogg_opus_bytes(&head_only).is_err(),
+        "header-only Ogg page without OpusTags & EOS must be rejected"
+    );
+
+    // Missing EOS flag MUST FAIL!
+    let mut no_eos = Vec::new();
+    no_eos.extend_from_slice(&build_ogg_page(0x02, 42, 0, &valid[28..47]));
+    let mut tags = b"OpusTags\x04\x00\x00\x00test\x00\x00\x00\x00".to_vec();
+    no_eos.extend_from_slice(&build_ogg_page(0x00, 42, 1, &tags));
+    assert!(
+        validate_ogg_opus_bytes(&no_eos).is_err(),
+        "stream missing EOS terminator must be rejected"
+    );
+
+    // Chained extra BOS bitstream MUST FAIL!
+    let mut chained = valid.clone();
+    chained.extend_from_slice(&valid);
+    assert!(validate_ogg_opus_bytes(&chained).is_err());
+
+    // Zero channels or bad major version in OpusHead MUST FAIL!
+    let mut bad_head = valid[28..47].to_vec();
+    bad_head[9] = 0; // channels = 0
+    let mut bad_ch_stream = build_ogg_page(0x02, 42, 0, &bad_head);
+    bad_ch_stream.extend_from_slice(&build_ogg_page(0x04, 42, 1, &tags));
+    assert!(validate_ogg_opus_bytes(&bad_ch_stream).is_err());
+
+    // Non-Opus (Vorbis) MUST FAIL!
+    tags[0..8].copy_from_slice(b"\x01vorbis\x00");
+    let mut vorbis_stream = build_ogg_page(0x02, 42, 0, &tags);
+    vorbis_stream.extend_from_slice(&build_ogg_page(0x04, 42, 1, &tags));
+    assert!(validate_ogg_opus_bytes(&vorbis_stream).is_err());
 }

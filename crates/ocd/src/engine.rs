@@ -19,8 +19,8 @@ use oc_proto::{
     MAX_MEDIA_BLOB_BYTES, MailboxId, MediaAttachmentMeta, MediaPermitWire, MessageId, MessageKind,
     PeerDeviceStatus, PermitId, PermitsResponse, PlaintextFrame, PrekeyBundle, ProfileName,
     RosterDeviceEntry, RotateCertRequest, SendMessageRequest, ServerStreamEvent, Sha256Hex,
-    StatusSnapshot, SuiteId, canonical_rotate_cert_bytes, sanitize_media_filename,
-    validate_ogg_opus_bytes,
+    StatusSnapshot, SuiteId, canonical_media_permit_bytes, canonical_rotate_cert_bytes,
+    sanitize_media_filename, validate_ogg_opus_bytes,
 };
 use rustls_pki_types::pem::PemObject as _;
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot};
@@ -263,6 +263,10 @@ impl DaemonEngine {
             ));
         }
         let cert_warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+        let canonical_state = std::fs::canonicalize(&self.cfg.state_dir)
+            .unwrap_or_else(|_| self.cfg.state_dir.clone())
+            .display()
+            .to_string();
         Ok(StatusSnapshot {
             mailbox_id: self.cfg.mailbox_id.clone(),
             profile: bundle.device_secrets.profile.clone(),
@@ -272,6 +276,7 @@ impl DaemonEngine {
             total_unread: self.store.total_unread_for_mailbox(&self.cfg.mailbox_id)?,
             cert_days_remaining: client_days,
             cert_warning,
+            state_dir: Some(canonical_state),
         })
     }
 
@@ -681,8 +686,9 @@ impl DaemonEngine {
     }
 
     /// Grants a directional media permit allowing `sender` to send encrypted `File` and/or `Voice`
-    /// messages to us (optionally restricted to `online_only` or `max_bytes`), persisting the
-    /// exact grant locally so recipient consent is enforced independently of `oc-server`.
+    /// messages to us (optionally restricted to `online_only` or `max_bytes`), cryptographically
+    /// signed with our `IK_sign` so sibling trusted devices on our profile can also verify and
+    /// honor this permit without trusting `oc-server`.
     pub async fn grant_media_permit(
         &self,
         sender: &ProfileName,
@@ -691,21 +697,143 @@ impl DaemonEngine {
         online_only: bool,
         max_bytes: Option<u64>,
     ) -> anyhow::Result<MediaPermitWire> {
+        let mut dm_epoch = self
+            .store
+            .list_conversation_views()?
+            .into_iter()
+            .find(|c| {
+                c.mailbox_id == self.cfg.mailbox_id
+                    && c.active
+                    && c.kind == ConversationKind::Dm
+                    && c.title.eq_ignore_ascii_case(sender.as_str())
+            })
+            .and_then(|c| {
+                self.store
+                    .get_conversation_in(&self.cfg.mailbox_id, c.conversation_id)
+                    .ok()
+                    .flatten()
+                    .map(|lc| lc.epoch)
+            });
+        if dm_epoch.is_none() {
+            let _ = self.sync_conversations().await;
+            dm_epoch = self
+                .store
+                .list_conversation_views()?
+                .into_iter()
+                .find(|c| {
+                    c.mailbox_id == self.cfg.mailbox_id
+                        && c.active
+                        && c.kind == ConversationKind::Dm
+                        && c.title.eq_ignore_ascii_case(sender.as_str())
+                })
+                .and_then(|c| {
+                    self.store
+                        .get_conversation_in(&self.cfg.mailbox_id, c.conversation_id)
+                        .ok()
+                        .flatten()
+                        .map(|lc| lc.epoch)
+                });
+        }
+
+        let (permit_id, signature) = if let Some(epoch) = dm_epoch {
+            let pid = PermitId::new_v4();
+            let guard = self.secrets.lock().await;
+            let signable = canonical_media_permit_bytes(
+                pid,
+                &guard.device_secrets.profile,
+                sender,
+                epoch,
+                allow_file,
+                allow_voice,
+                online_only,
+                max_bytes,
+            );
+            let sig = guard.device_secrets.sign(&signable);
+            (Some(pid), Some(sig))
+        } else {
+            (None, None)
+        };
+
         let permit = self
             .client
             .grant_permit(
                 sender,
                 &GrantPermitRequest {
+                    permit_id,
                     allow_file,
                     allow_voice,
                     online_only,
                     max_bytes,
+                    signature,
                 },
             )
             .await?;
         self.store
             .save_local_granted_permit(&self.cfg.mailbox_id, &permit)?;
         Ok(permit)
+    }
+
+    /// Attempts to verify and cache a directional media permit granted by one of our OTHER trusted
+    /// devices on the same profile (Ed25519 signature over `canonical_media_permit_bytes`).
+    /// Never trusts an unsigned or untrusted-device server permit.
+    async fn try_sync_signed_own_permit(
+        &self,
+        own_profile: &ProfileName,
+        sender: &ProfileName,
+        permit_id: PermitId,
+        expected_epoch: EpochId,
+    ) -> anyhow::Result<bool> {
+        let Ok(permits) = self.client.list_permits().await else {
+            return Ok(false);
+        };
+        let Some(p) = permits.granted_by_me.into_iter().find(|p| {
+            p.permit_id == permit_id
+                && &p.grantor == own_profile
+                && &p.sender == sender
+                && p.epoch == expected_epoch
+        }) else {
+            return Ok(false);
+        };
+        let (Some(grantor_dev), Some(sig)) = (p.grantor_device, p.signature.as_deref()) else {
+            return Ok(false);
+        };
+
+        let mut own_roster = self
+            .store
+            .get_trusted_roster(&self.cfg.mailbox_id, own_profile)?;
+        if !own_roster.active_devices.contains_key(&grantor_dev) {
+            let _ = self.sync_profile_devices(own_profile, false).await;
+            own_roster = self
+                .store
+                .get_trusted_roster(&self.cfg.mailbox_id, own_profile)?;
+        }
+        let Some(entry) = own_roster.active_devices.get(&grantor_dev) else {
+            return Ok(false);
+        };
+        let Ok(vk) = oc_crypto::identity::decode_verifying_key(&entry.ik_sign_pub) else {
+            return Ok(false);
+        };
+        let signable = canonical_media_permit_bytes(
+            p.permit_id,
+            &p.grantor,
+            &p.sender,
+            p.epoch,
+            p.allow_file,
+            p.allow_voice,
+            p.online_only,
+            p.max_bytes,
+        );
+        if oc_crypto::identity::verify_ed25519(&vk, &signable, sig).is_err() {
+            tracing::warn!(
+                %permit_id,
+                %grantor_dev,
+                "rejected media permit with invalid Ed25519 signature"
+            );
+            return Ok(false);
+        }
+        self.store
+            .save_local_granted_permit(&self.cfg.mailbox_id, &p)?;
+        Ok(true)
     }
 
     /// Revokes `sender`'s directional media permit locally FIRST, then on `oc-server`
@@ -868,6 +996,8 @@ impl DaemonEngine {
                 &updated_sessions,
                 timestamp_ms,
             )?;
+            // Never record the sender's original source file path in `local_path` — OC does NOT
+            // own files outside `<state>/downloads/`, so erasing a chat must never touch them!
             self.store.save_media_attachment(
                 &self.cfg.mailbox_id,
                 conversation_id,
@@ -875,7 +1005,7 @@ impl DaemonEngine {
                 permit.permit_id,
                 kind,
                 &meta,
-                file_path.to_str(),
+                None,
             )?;
             send_req
         };
@@ -953,7 +1083,10 @@ impl DaemonEngine {
 
         // Atomic write with strict 0600 (non-executable!) permissions inside 0700 directory.
         write_private_atomic(&dir, &dest, &plaintext)?;
-        if let Some(p) = dest.to_str() {
+        // Only track `local_path` when saved inside OC's managed `<state>/downloads/` directory!
+        if output_dir.is_none()
+            && let Some(p) = dest.to_str()
+        {
             let _ = self
                 .store
                 .set_media_local_path(&self.cfg.mailbox_id, message_id, p);
@@ -1928,6 +2061,25 @@ impl DaemonEngine {
 
         let own_profile = self.own_profile().await;
         let own_device = self.own_device_id().await;
+
+        // Multi-device consent sync (outside `sync_lock`): if an incoming media envelope cites a
+        // permit not yet cached locally on THIS device, verify whether another trusted device on
+        // our own profile signed and granted it!
+        if env.kind != MessageKind::Text
+            && sender_profile != own_profile
+            && let Some(pid) = env.permit
+        {
+            let local_matches = self
+                .store
+                .get_local_granted_permit(&self.cfg.mailbox_id, &sender_profile)?
+                .map(|g| g.permit_id == pid && g.epoch == env.epoch)
+                .unwrap_or(false);
+            if !local_matches {
+                let _ = self
+                    .try_sync_signed_own_permit(&own_profile, &sender_profile, pid, env.epoch)
+                    .await;
+            }
+        }
 
         let (maybe_view, consumed_opk) = {
             let _guard = self.sync_lock.lock().await;
