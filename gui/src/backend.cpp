@@ -145,6 +145,12 @@ QVariantMap Backend::selectedConversation() const {
     return {};
 }
 
+QString Backend::currentDraft() const {
+    if (m_selectedConversationId.isEmpty())
+        return {};
+    return m_drafts.value(compositeKey(m_selectedMailboxId, m_selectedConversationId));
+}
+
 void Backend::setSearchQuery(const QString &query) {
     if (m_searchQuery == query)
         return;
@@ -159,6 +165,19 @@ void Backend::setMailboxFilter(const QString &mailboxId) {
     m_mailboxFilter = mailboxId;
     emit mailboxFilterChanged();
     emit conversationsChanged();
+}
+
+void Backend::setCurrentDraft(const QString &draft) {
+    if (m_selectedConversationId.isEmpty())
+        return;
+    const QString key = compositeKey(m_selectedMailboxId, m_selectedConversationId);
+    if (m_drafts.value(key) == draft)
+        return;
+    if (draft.isEmpty())
+        m_drafts.remove(key);
+    else
+        m_drafts.insert(key, draft);
+    emit currentDraftChanged();
 }
 
 void Backend::reconnect() {
@@ -257,6 +276,7 @@ void Backend::selectConversation(const QString &mailboxId, const QString &conver
         recomputeAggregates();
         updateSelectedPeerPermit();
         emit selectionChanged();
+        emit currentDraftChanged();
         emit messagesChanged();
         emit peerDevicesChanged();
         emit conversationsChanged();
@@ -269,6 +289,7 @@ void Backend::selectConversation(const QString &mailboxId, const QString &conver
         m_peerDevices.clear();
         m_peerRosterSeq = 0;
         emit selectionChanged();
+        emit currentDraftChanged();
         emit messagesChanged();
         emit peerDevicesChanged();
     }
@@ -353,9 +374,14 @@ void Backend::clearSelection() {
     m_peerRosterSeq = 0;
     m_selectedPeerPermit.clear();
     emit selectionChanged();
+    emit currentDraftChanged();
     emit messagesChanged();
     emit peerDevicesChanged();
     emit permitChanged();
+}
+
+void Backend::submitCurrentDraft() {
+    sendText(currentDraft());
 }
 
 void Backend::sendText(const QString &text) {
@@ -363,11 +389,15 @@ void Backend::sendText(const QString &text) {
     if (trimmed.isEmpty() || m_selectedConversationId.isEmpty())
         return;
 
+    const QString targetMailbox = m_selectedMailboxId;
+    const QString targetConversation = m_selectedConversationId;
+    const QString key = compositeKey(targetMailbox, targetConversation);
+
     if (m_demoMode) {
         QVariantMap msg;
         msg.insert("seq", static_cast<qlonglong>(m_messages.size() + 100));
         msg.insert("id", QString("demo-msg-%1").arg(QDateTime::currentMSecsSinceEpoch()));
-        msg.insert("conversationId", m_selectedConversationId);
+        msg.insert("conversationId", targetConversation);
         msg.insert("sender", "you");
         msg.insert("outgoing", true);
         msg.insert("kind", "text");
@@ -375,35 +405,61 @@ void Backend::sendText(const QString &text) {
         msg.insert("status", "delivered");
         msg.insert("timestampMs", QDateTime::currentMSecsSinceEpoch());
         m_messages.append(msg);
-        const QString key = compositeKey(m_selectedMailboxId, m_selectedConversationId);
         m_demoMessages[key] = m_messages;
-        for (int i = 0; i < m_conversations.size(); ++i) {
-            QVariantMap c = m_conversations[i].toMap();
-            if (c.value("mailboxId").toString() == m_selectedMailboxId
-                && c.value("conversationId").toString() == m_selectedConversationId) {
-                c.insert("lastMessagePreview", trimmed);
-                c.insert("lastEventAtMs", msg.value("timestampMs"));
-                m_conversations[i] = c;
-                break;
-            }
-        }
-        sortConversations();
+        m_drafts.remove(key);
+        updateConversationPreview(targetMailbox, targetConversation, trimmed,
+                                  msg.value("timestampMs").toLongLong(), false);
         emit messagesChanged();
-        emit conversationsChanged();
+        emit currentDraftChanged();
         return;
     }
 
+    m_sending = true;
+    emit sendingChanged();
+
     QJsonObject cmd;
     cmd.insert("cmd", "send_text");
-    cmd.insert("conversation_id", m_selectedConversationId);
+    cmd.insert("conversation_id", targetConversation);
     cmd.insert("text", trimmed);
-    sendRequest(m_selectedMailboxId, cmd, [this](bool ok, const QJsonObject &, const QString &err) {
-        if (!ok) {
-            setStatus(err, true);
-            return;
-        }
-        clearStatus();
-    });
+    sendRequest(targetMailbox, cmd,
+                [this, targetMailbox, targetConversation, key, trimmed](
+                    bool ok, const QJsonObject &data, const QString &err) {
+                    m_sending = false;
+                    emit sendingChanged();
+                    if (!ok) {
+                        // Preserve the user's draft so they can edit and retry.
+                        setStatus(err, true);
+                        return;
+                    }
+                    // Clear the submitted draft only after the daemon confirms acceptance.
+                    if (m_drafts.value(key).trimmed() == trimmed) {
+                        m_drafts.remove(key);
+                        if (m_selectedMailboxId == targetMailbox
+                            && m_selectedConversationId == targetConversation) {
+                            emit currentDraftChanged();
+                        }
+                    }
+                    const QString queuedId = data.value("id").toString();
+                    const qlonglong nowMs = QDateTime::currentMSecsSinceEpoch();
+                    if (!queuedId.isEmpty()) {
+                        QVariantMap queuedMsg;
+                        queuedMsg.insert("seq", static_cast<qlonglong>(m_messages.size() + 1));
+                        queuedMsg.insert("id", queuedId);
+                        queuedMsg.insert("conversationId", targetConversation);
+                        queuedMsg.insert("sender", "you");
+                        queuedMsg.insert("outgoing", true);
+                        queuedMsg.insert("kind", "text");
+                        queuedMsg.insert("body", trimmed);
+                        queuedMsg.insert("status", "queued");
+                        queuedMsg.insert("timestampMs", nowMs);
+                        if (m_selectedMailboxId == targetMailbox
+                            && m_selectedConversationId == targetConversation) {
+                            upsertOpenMessage(queuedMsg);
+                        }
+                        updateConversationPreview(targetMailbox, targetConversation, trimmed, nowMs, false);
+                    }
+                    clearStatus();
+                });
 }
 
 void Backend::pickAndSendFile() {
@@ -413,15 +469,23 @@ void Backend::pickAndSendFile() {
         setStatus(tr("File chooser is not available."), true);
         return;
     }
+    const QString targetMailbox = m_selectedMailboxId;
+    const QString targetConversation = m_selectedConversationId;
     m_filePicker->pickOpenFile(
         tr("Send Encrypted File"), tr("All Files"), QStringList{"*"},
-        [this](const QString &path, const QString &error) {
+        [this, targetMailbox, targetConversation](const QString &path, const QString &error) {
             if (!error.isEmpty()) {
                 setStatus(error, true);
                 return;
             }
-            if (!path.isEmpty())
-                sendMediaFile("file", path);
+            if (path.isEmpty())
+                return;
+            // Refuse to send if the user switched conversations while the portal was open.
+            if (m_selectedMailboxId != targetMailbox || m_selectedConversationId != targetConversation) {
+                setStatus(tr("Attachment cancelled because the active conversation changed."), true);
+                return;
+            }
+            sendMediaFileTo(targetMailbox, targetConversation, "file", path);
         });
 }
 
@@ -432,55 +496,88 @@ void Backend::pickAndSendVoice() {
         setStatus(tr("File chooser is not available."), true);
         return;
     }
+    const QString targetMailbox = m_selectedMailboxId;
+    const QString targetConversation = m_selectedConversationId;
     m_filePicker->pickOpenFile(
         tr("Send Opus Voice Note"), tr("Opus Audio"), QStringList{"*.opus", "*.ogg"},
-        [this](const QString &path, const QString &error) {
+        [this, targetMailbox, targetConversation](const QString &path, const QString &error) {
             if (!error.isEmpty()) {
                 setStatus(error, true);
                 return;
             }
-            if (!path.isEmpty())
-                sendMediaFile("voice", path);
+            if (path.isEmpty())
+                return;
+            // Refuse to send if the user switched conversations while the portal was open.
+            if (m_selectedMailboxId != targetMailbox || m_selectedConversationId != targetConversation) {
+                setStatus(tr("Attachment cancelled because the active conversation changed."), true);
+                return;
+            }
+            sendMediaFileTo(targetMailbox, targetConversation, "voice", path);
         });
 }
 
 void Backend::sendMediaFile(const QString &kind, const QString &path, const QString &caption) {
-    if (m_selectedConversationId.isEmpty() || path.isEmpty())
+    sendMediaFileTo(m_selectedMailboxId, m_selectedConversationId, kind, path, caption);
+}
+
+void Backend::sendMediaFileTo(const QString &mailboxId, const QString &conversationId,
+                              const QString &kind, const QString &path, const QString &caption) {
+    if (conversationId.isEmpty() || path.isEmpty())
         return;
+    const QString name = QFileInfo(path).fileName();
     if (m_demoMode) {
-        const QString name = QFileInfo(path).fileName();
         QVariantMap msg;
         msg.insert("seq", static_cast<qlonglong>(m_messages.size() + 100));
         msg.insert("id", QString("demo-media-%1").arg(QDateTime::currentMSecsSinceEpoch()));
-        msg.insert("conversationId", m_selectedConversationId);
+        msg.insert("conversationId", conversationId);
         msg.insert("sender", "you");
         msg.insert("outgoing", true);
         msg.insert("kind", kind);
         msg.insert("body", QString("[%1] %2").arg(kind, name));
         msg.insert("status", "sent");
         msg.insert("timestampMs", QDateTime::currentMSecsSinceEpoch());
-        m_messages.append(msg);
-        m_demoMessages[compositeKey(m_selectedMailboxId, m_selectedConversationId)] = m_messages;
-        emit messagesChanged();
+        if (m_selectedMailboxId == mailboxId && m_selectedConversationId == conversationId) {
+            m_messages.append(msg);
+            emit messagesChanged();
+        }
+        m_demoMessages[compositeKey(mailboxId, conversationId)] = m_messages;
         setStatus(tr("Queued encrypted attachment: %1").arg(name), false);
         return;
     }
 
     QJsonObject cmd;
     cmd.insert("cmd", "send_media");
-    cmd.insert("conversation_id", m_selectedConversationId);
+    cmd.insert("conversation_id", conversationId);
     cmd.insert("kind", kind);
     cmd.insert("path", path);
     if (!caption.trimmed().isEmpty())
         cmd.insert("caption", caption.trimmed());
 
-    sendRequest(m_selectedMailboxId, cmd, [this, path](bool ok, const QJsonObject &, const QString &err) {
-        if (!ok) {
-            setStatus(err, true);
-            return;
-        }
-        setStatus(tr("Queued encrypted attachment: %1").arg(QFileInfo(path).fileName()), false);
-    });
+    sendRequest(mailboxId, cmd,
+                [this, mailboxId, conversationId, kind, name](
+                    bool ok, const QJsonObject &data, const QString &err) {
+                    if (!ok) {
+                        setStatus(err, true);
+                        return;
+                    }
+                    const QString queuedId = data.value("id").toString();
+                    const qlonglong nowMs = QDateTime::currentMSecsSinceEpoch();
+                    if (!queuedId.isEmpty()) {
+                        QVariantMap queuedMsg;
+                        queuedMsg.insert("seq", static_cast<qlonglong>(m_messages.size() + 1));
+                        queuedMsg.insert("id", queuedId);
+                        queuedMsg.insert("conversationId", conversationId);
+                        queuedMsg.insert("sender", "you");
+                        queuedMsg.insert("outgoing", true);
+                        queuedMsg.insert("kind", kind);
+                        queuedMsg.insert("body", QString("[%1] %2").arg(kind, name));
+                        queuedMsg.insert("status", "sent");
+                        queuedMsg.insert("timestampMs", nowMs);
+                        if (m_selectedMailboxId == mailboxId && m_selectedConversationId == conversationId)
+                            upsertOpenMessage(queuedMsg);
+                    }
+                    setStatus(tr("Queued encrypted attachment: %1").arg(name), false);
+                });
 }
 
 void Backend::downloadMedia(const QString &messageId) {
@@ -855,6 +952,10 @@ void Backend::onSocketConnected() {
 void Backend::onSocketDisconnected() {
     m_daemonConnected = false;
     m_connectionState = "disconnected";
+    if (m_sending) {
+        m_sending = false;
+        emit sendingChanged();
+    }
     m_pending.clear();
     emit stateChanged();
     m_reconnectTimer.start(m_reconnectDelayMs);
@@ -942,19 +1043,7 @@ void Backend::handleIpcEvent(const QJsonObject &obj) {
                              && (mb.isEmpty() || mb == m_selectedMailboxId));
 
         if (isOpen) {
-            // Avoid duplicates if the daemon replays an already-loaded message id.
-            bool exists = false;
-            const QString mid = msg.value("id").toString();
-            for (int i = 0; i < m_messages.size(); ++i) {
-                if (m_messages[i].toMap().value("id").toString() == mid) {
-                    m_messages[i] = msg;
-                    exists = true;
-                    break;
-                }
-            }
-            if (!exists)
-                m_messages.append(msg);
-            emit messagesChanged();
+            upsertOpenMessage(msg);
 
             if (!msg.value("outgoing").toBool()) {
                 QJsonObject markCmd;
@@ -969,20 +1058,14 @@ void Backend::handleIpcEvent(const QJsonObject &obj) {
             QVariantMap c = m_conversations[i].toMap();
             if (c.value("conversationId").toString() == cid
                 && (mb.isEmpty() || c.value("mailboxId").toString() == mb)) {
-                c.insert("lastMessagePreview", msg.value("body").toString());
-                c.insert("lastEventAtMs", msg.value("timestampMs"));
-                if (!isOpen && !msg.value("outgoing").toBool())
-                    c.insert("unreadCount", c.value("unreadCount").toInt() + 1);
-                m_conversations[i] = c;
                 foundConv = true;
                 break;
             }
         }
         if (foundConv) {
-            sortConversations();
-            recomputeAggregates();
-            emit conversationsChanged();
-            emit stateChanged();
+            updateConversationPreview(mb, cid, msg.value("body").toString(),
+                                      msg.value("timestampMs").toLongLong(),
+                                      !isOpen && !msg.value("outgoing").toBool());
         } else {
             refresh();
         }
@@ -1183,6 +1266,50 @@ void Backend::updateSelectedPeerPermit() {
         };
     }
     emit permitChanged();
+}
+
+void Backend::upsertOpenMessage(const QVariantMap &msg) {
+    const QString mid = msg.value("id").toString();
+    for (int i = 0; i < m_messages.size(); ++i) {
+        if (m_messages[i].toMap().value("id").toString() == mid) {
+            QVariantMap merged = msg;
+            // Preserve a more-progressed delivery status if MessageStatus arrived before Queued reply.
+            const QString existingStatus = m_messages[i].toMap().value("status").toString();
+            const QString incomingStatus = msg.value("status").toString();
+            if (incomingStatus == "queued"
+                && (existingStatus == "sent" || existingStatus == "delivered"
+                    || existingStatus == "expired" || existingStatus == "rejected"
+                    || existingStatus == "cancelled")) {
+                merged.insert("status", existingStatus);
+            }
+            m_messages[i] = merged;
+            emit messagesChanged();
+            return;
+        }
+    }
+    m_messages.append(msg);
+    emit messagesChanged();
+}
+
+void Backend::updateConversationPreview(const QString &mailboxId, const QString &conversationId,
+                                        const QString &preview, qlonglong timestampMs,
+                                        bool incrementUnread) {
+    for (int i = 0; i < m_conversations.size(); ++i) {
+        QVariantMap c = m_conversations[i].toMap();
+        if (c.value("conversationId").toString() == conversationId
+            && (mailboxId.isEmpty() || c.value("mailboxId").toString() == mailboxId)) {
+            c.insert("lastMessagePreview", preview);
+            c.insert("lastEventAtMs", timestampMs);
+            if (incrementUnread)
+                c.insert("unreadCount", c.value("unreadCount").toInt() + 1);
+            m_conversations[i] = c;
+            sortConversations();
+            recomputeAggregates();
+            emit conversationsChanged();
+            emit stateChanged();
+            break;
+        }
+    }
 }
 
 void Backend::setStatus(const QString &message, bool isError) {

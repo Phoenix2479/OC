@@ -265,8 +265,21 @@ async fn dispatch_command(hub: &Arc<DaemonHub>, req: IpcRequest) -> IpcResponse 
                     }
                 };
                 hub.store()
-                    .mark_read_in(resolved_mb.as_ref(), conversation_id)
-                    .map(|()| IpcResponseData::Ok)
+                    .mark_read_in(resolved_mb.as_ref(), conversation_id)?;
+                if let Ok(views) = hub.store().list_conversation_views()
+                    && let Some(updated) = views.into_iter().find(|c| {
+                        c.conversation_id == conversation_id
+                            && resolved_mb
+                                .as_ref()
+                                .map(|mb| &c.mailbox_id == mb)
+                                .unwrap_or(true)
+                    })
+                {
+                    hub.emit_event(IpcEvent::ContactUpdated {
+                        conversation: updated,
+                    });
+                }
+                Ok(IpcResponseData::Ok)
             }
             IpcCommand::CreateGroup { name, members } => {
                 let engine = hub.engine_for(target_mailbox.as_ref()).await?;

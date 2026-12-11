@@ -906,7 +906,7 @@ impl DaemonEngine {
             anyhow::bail!("cannot send an empty media file");
         }
         if kind == MessageKind::Voice {
-            validate_ogg_opus_bytes(&raw_bytes)?;
+            verify_opus_audio_decodable(&raw_bytes).await?;
         }
         let expected_ct_len = raw_bytes.len() + 16;
         if expected_ct_len > MAX_MEDIA_BLOB_BYTES {
@@ -991,7 +991,7 @@ impl DaemonEngine {
                     Some(blob_id),
                 )
                 .await?;
-            self.store.commit_queued_send(
+            let view = self.store.commit_queued_send(
                 &self.cfg.mailbox_id,
                 conversation_id,
                 conv.epoch,
@@ -1013,6 +1013,17 @@ impl DaemonEngine {
                 &meta,
                 None,
             )?;
+            let _ = self.events_tx.send(IpcEvent::MessageReceived {
+                mailbox_id: Some(self.cfg.mailbox_id.clone()),
+                conversation_id,
+                message: view,
+            });
+            let _ = self.events_tx.send(IpcEvent::MessageStatus {
+                mailbox_id: Some(self.cfg.mailbox_id.clone()),
+                conversation_id,
+                id: msg_id,
+                status: DeliveryStatus::Queued,
+            });
             send_req
         };
 
@@ -1078,7 +1089,7 @@ impl DaemonEngine {
             &ciphertext,
         )?;
         if row.kind == MessageKind::Voice {
-            validate_ogg_opus_bytes(&plaintext)?;
+            verify_opus_audio_decodable(&plaintext).await?;
         }
 
         let dir = output_dir
@@ -1515,7 +1526,7 @@ impl DaemonEngine {
                 .await
             {
                 Ok((send_req, updated_sessions)) => {
-                    self.store.commit_queued_send(
+                    let view = self.store.commit_queued_send(
                         &self.cfg.mailbox_id,
                         conversation_id,
                         conv.epoch,
@@ -1526,6 +1537,11 @@ impl DaemonEngine {
                         &updated_sessions,
                         timestamp_ms,
                     )?;
+                    let _ = self.events_tx.send(IpcEvent::MessageReceived {
+                        mailbox_id: Some(self.cfg.mailbox_id.clone()),
+                        conversation_id,
+                        message: view,
+                    });
                     let _ = self.events_tx.send(IpcEvent::MessageStatus {
                         mailbox_id: Some(self.cfg.mailbox_id.clone()),
                         conversation_id,
@@ -2575,4 +2591,61 @@ fn unique_safe_download_path(dir: &Path, safe_name: &str, message_id: MessageId)
     } else {
         dir.join(format!("{safe_name}-{short_id}"))
     }
+}
+
+/// Two-layer voice-note verification:
+/// 1. Pure-Rust strict RFC 3533 / RFC 7845 / RFC 6716 §3.2 Ogg + Opus container/packet framing.
+/// 2. Full `libopus` audio packet decoding via `ffmpeg` (piped strictly in memory, zero disk
+///    writes, `-xerror` fails on any corrupt Opus packet) whenever `ffmpeg` is installed.
+async fn verify_opus_audio_decodable(bytes: &[u8]) -> anyhow::Result<()> {
+    validate_ogg_opus_bytes(bytes)?;
+
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.args([
+        "-v", "error", "-xerror", "-f", "ogg", "-c:a", "libopus", "-i", "pipe:0", "-f", "null", "-",
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(
+                "ffmpeg not installed; voice validation fell back to RFC 7845/6716 container + packet framing only"
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            anyhow::bail!("failed to launch ffmpeg for Opus verification: {err}");
+        }
+    };
+
+    let data = bytes.to_vec();
+    let writer = if let Some(mut stdin) = child.stdin.take() {
+        Some(tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(&data).await;
+            let _ = stdin.shutdown().await;
+        }))
+    } else {
+        None
+    };
+
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .map_err(|_| anyhow::anyhow!("voice Opus decode verification timed out"))??;
+    if let Some(w) = writer {
+        let _ = w.await;
+    }
+
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "voice attachment failed real libopus audio decode verification: {}",
+            detail.trim()
+        );
+    }
+    Ok(())
 }

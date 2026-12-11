@@ -143,6 +143,7 @@ ApplicationWindow {
 
                     Label {
                         Layout.fillWidth: true
+                        textFormat: Text.PlainText
                         text: qsTr("Device alert for %1: %2").arg(backend.activeAlert.peer || "").arg(backend.activeAlert.reason || "")
                         color: win.warnColor
                         font.bold: true
@@ -294,6 +295,7 @@ ApplicationWindow {
                                     Material.roundedScale: theme.radius
                                     onClicked: backend.mailboxFilter = modelData.mailboxId
                                     contentItem: Label {
+                                        textFormat: Text.PlainText
                                         text: mbFilterBtn.text
                                         font.pixelSize: 12
                                         color: mbFilterBtn.highlighted ? theme.accentForeground : theme.foreground
@@ -372,6 +374,7 @@ ApplicationWindow {
 
                                             Label {
                                                 anchors.centerIn: parent
+                                                textFormat: Text.PlainText
                                                 text: modelData.kind === "group" ? "#" : win.avatarInitials(modelData.title)
                                                 font.pixelSize: 13
                                                 font.bold: true
@@ -390,6 +393,7 @@ ApplicationWindow {
 
                                                 Label {
                                                     Layout.fillWidth: true
+                                                    textFormat: Text.PlainText
                                                     text: modelData.title
                                                     font.pixelSize: 14
                                                     font.bold: modelData.unreadCount > 0 || selected
@@ -407,6 +411,7 @@ ApplicationWindow {
                                                     Label {
                                                         id: mbLabel
                                                         anchors.centerIn: parent
+                                                        textFormat: Text.PlainText
                                                         text: modelData.mailboxId
                                                         font.pixelSize: 10
                                                         color: win.mutedText
@@ -414,6 +419,7 @@ ApplicationWindow {
                                                 }
 
                                                 Label {
+                                                    textFormat: Text.PlainText
                                                     text: win.formatTime(modelData.lastEventAtMs)
                                                     font.pixelSize: 11
                                                     color: win.mutedText
@@ -426,6 +432,7 @@ ApplicationWindow {
 
                                                 Label {
                                                     Layout.fillWidth: true
+                                                    textFormat: Text.PlainText
                                                     text: modelData.lastMessagePreview || (modelData.active ? qsTr("No messages yet") : qsTr("Inactive contact"))
                                                     font.pixelSize: 12
                                                     color: win.mutedText
@@ -578,6 +585,7 @@ ApplicationWindow {
 
                                         Label {
                                             objectName: "chatTitle"
+                                            textFormat: Text.PlainText
                                             text: backend.selectedConversation.title || ""
                                             font.pixelSize: 16
                                             font.bold: true
@@ -594,6 +602,7 @@ ApplicationWindow {
                                             Label {
                                                 id: verBadge
                                                 anchors.centerIn: parent
+                                                textFormat: Text.PlainText
                                                 text: qsTr("Verified")
                                                 font.pixelSize: 11
                                                 font.bold: true
@@ -611,6 +620,7 @@ ApplicationWindow {
                                             Label {
                                                 id: headerMb
                                                 anchors.centerIn: parent
+                                                textFormat: Text.PlainText
                                                 text: backend.selectedMailboxId
                                                 font.pixelSize: 11
                                                 color: win.mutedText
@@ -715,6 +725,7 @@ ApplicationWindow {
 
                                 Label {
                                     Layout.fillWidth: true
+                                    textFormat: Text.PlainText
                                     text: backend.statusMessage
                                     color: backend.statusIsError ? win.dangerColor : theme.foreground
                                     font.pixelSize: 12
@@ -771,6 +782,7 @@ ApplicationWindow {
 
                                             Label {
                                                 visible: !out && backend.selectedConversation.kind === "group"
+                                                textFormat: Text.PlainText
                                                 text: modelData.sender
                                                 font.pixelSize: 11
                                                 font.bold: true
@@ -778,7 +790,9 @@ ApplicationWindow {
                                             }
 
                                             Label {
+                                                objectName: "messageBody"
                                                 Layout.fillWidth: true
+                                                textFormat: Text.PlainText
                                                 text: modelData.body
                                                 wrapMode: Text.Wrap
                                                 color: out ? theme.accentForeground : theme.foreground
@@ -886,10 +900,22 @@ ApplicationWindow {
                                 objectName: "composerField"
                                 Layout.fillWidth: true
                                 placeholderText: qsTr("Message...")
+                                Component.onCompleted: text = backend.currentDraft
+                                onTextChanged: {
+                                    if (text !== backend.currentDraft)
+                                        backend.currentDraft = text
+                                }
                                 onAccepted: {
-                                    if (text.trim() !== "") {
-                                        backend.sendText(text)
-                                        text = ""
+                                    if (text.trim() !== "" && !backend.sending) {
+                                        backend.currentDraft = text
+                                        backend.submitCurrentDraft()
+                                    }
+                                }
+                                Connections {
+                                    target: backend
+                                    function onCurrentDraftChanged() {
+                                        if (composerField.text !== backend.currentDraft)
+                                            composerField.text = backend.currentDraft
                                     }
                                 }
                             }
@@ -899,14 +925,15 @@ ApplicationWindow {
                                 objectName: "sendButton"
                                 text: qsTr("Send")
                                 highlighted: true
-                                enabled: composerField.text.trim().length > 0
+                                enabled: composerField.text.trim().length > 0 && !backend.sending
                                 Material.roundedScale: theme.radius
                                 onClicked: {
-                                    backend.sendText(composerField.text)
-                                    composerField.text = ""
+                                    backend.currentDraft = composerField.text
+                                    backend.submitCurrentDraft()
                                     composerField.forceActiveFocus()
                                 }
                                 contentItem: Label {
+                                    textFormat: Text.PlainText
                                     text: sendButton.text
                                     font: sendButton.font
                                     color: theme.accentForeground
@@ -995,6 +1022,7 @@ ApplicationWindow {
 
                     Label {
                         Layout.fillWidth: true
+                        textFormat: Text.PlainText
                         text: backend.lastInviteToken
                         font.family: "monospace"
                         font.pixelSize: 12
@@ -1142,12 +1170,14 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             Label {
                                 Layout.fillWidth: true
+                                textFormat: Text.PlainText
                                 text: modelData.deviceId
                                 font.family: "monospace"
                                 font.pixelSize: 11
                                 elide: Text.ElideMiddle
                             }
                             Label {
+                                textFormat: Text.PlainText
                                 text: modelData.trusted ? qsTr("Verified") : qsTr("Unverified")
                                 font.pixelSize: 11
                                 font.bold: true
@@ -1157,6 +1187,7 @@ ApplicationWindow {
 
                         Label {
                             Layout.fillWidth: true
+                            textFormat: Text.PlainText
                             text: backend.formatFingerprint(modelData.fingerprint)
                             font.family: "monospace"
                             font.pixelSize: 11
@@ -1239,6 +1270,7 @@ ApplicationWindow {
 
             Label {
                 Layout.fillWidth: true
+                textFormat: Text.PlainText
                 text: qsTr("Choose what %1 is allowed to send you. Media is off by default and signed with your identity key.").arg(backend.selectedConversation.title || "")
                 wrapMode: Text.Wrap
                 color: win.mutedText
@@ -1327,6 +1359,7 @@ ApplicationWindow {
 
             Label {
                 Layout.fillWidth: true
+                textFormat: Text.PlainText
                 text: qsTr("Permanently erase local messages and downloaded OC copies for %1 on this device? Your original files and encrypted session remain intact.").arg(backend.selectedConversation.title || "")
                 wrapMode: Text.Wrap
             }

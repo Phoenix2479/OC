@@ -8,6 +8,7 @@
   "Attach Opus voice note": "Vedhæft Opus-talebesked",
   "Attach encrypted file": "Vedhæft krypteret fil",
   "Attach encrypted file (Ctrl+O)": "Vedhæft krypteret fil (Ctrl+O)",
+  "Attachment cancelled because the active conversation changed.": "Vedhæftning annulleret fordi den aktive samtale ændrede sig.",
   "Choose what %1 is allowed to send you. Media is off by default and signed with your identity key.": "Vælg hvad %1 må sende til dig. Medier er slået fra som standard og signeres med din identitetsnøgle.",
   "Compare these fingerprints in person or over a trusted call before marking a device verified.": "Sammenlign disse fingeraftryk personligt eller over et betroet opkald, før du markerer en enhed som bekræftet.",
   "Copied to clipboard.": "Kopieret til udklipsholder.",

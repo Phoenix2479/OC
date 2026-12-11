@@ -157,10 +157,24 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
 class FakeFilePicker : public FilePicker {
 public:
     QString nextPath;
+    bool defer = false;
+    std::function<void(const QString &path, const QString &error)> pendingDone;
+
     void pickOpenFile(const QString &, const QString &, const QStringList &,
                       std::function<void(const QString &path, const QString &error)> done) override {
+        if (defer) {
+            pendingDone = std::move(done);
+            return;
+        }
         if (done)
             done(nextPath, {});
+    }
+
+    void completeDeferred(const QString &path, const QString &error = {}) {
+        auto cb = std::move(pendingDone);
+        pendingDone = nullptr;
+        if (cb)
+            cb(path, error);
     }
 };
 
@@ -176,6 +190,7 @@ public:
     }
 
     bool isListening() const { return m_listening; }
+    bool failNextSendText = false;
     QList<QJsonObject> receivedCommands;
 
     void pushEvent(const QJsonObject &event) {
@@ -252,6 +267,18 @@ private:
                 {"last_message_preview", "Hello from Bob"},
                 {"last_event_at_ms", 1760000000000.0},
             });
+            convs.append(QJsonObject{
+                {"mailbox_id", "primary"},
+                {"conversation_id", "conv-carol"},
+                {"kind", "dm"},
+                {"title", "carol"},
+                {"members", QJsonArray{"alice", "carol"}},
+                {"active", true},
+                {"verified", true},
+                {"unread_count", 0},
+                {"last_message_preview", "Hi Carol"},
+                {"last_event_at_ms", 1759999999000.0},
+            });
             sendResp(id, QJsonObject{{"type", "conversations"}, {"conversations", convs}});
             return;
         }
@@ -294,8 +321,25 @@ private:
             });
             return;
         }
-        if (cmd == "send_text" || cmd == "send_media") {
+        if (cmd == "send_text") {
+            if (failNextSendText) {
+                failNextSendText = false;
+                QJsonObject resp{
+                    {"id", id},
+                    {"ok", false},
+                    {"error", "text exceeds 16000 byte limit"},
+                };
+                QByteArray line = QJsonDocument(resp).toJson(QJsonDocument::Compact);
+                line.append('\n');
+                m_client->write(line);
+                m_client->flush();
+                return;
+            }
             sendResp(id, QJsonObject{{"type", "queued"}, {"id", "msg-out-1"}});
+            return;
+        }
+        if (cmd == "send_media") {
+            sendResp(id, QJsonObject{{"type", "queued"}, {"id", "msg-media-out-1"}});
             return;
         }
         if (cmd == "download_media") {
@@ -385,7 +429,7 @@ private slots:
         QTRY_VERIFY(backend.daemonConnected());
         QTRY_COMPARE(backend.connectionState(), QString("connected"));
         QTRY_COMPARE(backend.mailboxes().size(), 1);
-        QTRY_COMPARE(backend.filteredConversations().size(), 1);
+        QTRY_COMPARE(backend.filteredConversations().size(), 2);
         QCOMPARE(backend.totalUnread(), 1);
 
         // Select conversation and verify messages, mark_read, and peer devices load.
@@ -464,6 +508,79 @@ private slots:
             {"fingerprint", "aaaa"},
         });
         QTRY_COMPARE(backend.activeAlert().value("peer").toString(), QString("bob"));
+    }
+
+    void thirdEyeRegressionsPickerBindingDraftIsolationAndImmediateOutgoingBubble() {
+        QTemporaryDir dir;
+        const QString sock = dir.filePath("daemon.sock");
+        MockOcdServer server(sock);
+        QVERIFY(server.isListening());
+        FakeFilePicker picker;
+        picker.defer = true;
+
+        Backend backend(sock, &picker, false);
+        QTRY_VERIFY(backend.daemonConnected());
+        QTRY_COMPARE(backend.filteredConversations().size(), 2);
+
+        // 1. P1 #1: Open file picker in Bob's chat, switch to Carol before finishing ->
+        //    MUST cancel and NEVER send Carol Bob's file! Same for voice picker!
+        backend.selectConversation("primary", "conv-bob");
+        QTRY_COMPARE(backend.messages().size(), 1);
+
+        backend.pickAndSendFile();
+        backend.selectConversation("primary", "conv-carol");
+        picker.completeDeferred(dir.filePath("for-bob-only.png"));
+        QVERIFY(backend.statusIsError());
+        QVERIFY(backend.statusMessage().contains("changed", Qt::CaseInsensitive));
+
+        backend.pickAndSendVoice();
+        backend.selectConversation("primary", "conv-bob");
+        picker.completeDeferred(dir.filePath("for-carol-only.opus"));
+        QVERIFY(backend.statusIsError());
+
+        QTest::qWait(80);
+        const bool anyMediaSent = std::any_of(
+            server.receivedCommands.cbegin(), server.receivedCommands.cend(),
+            [](const QJsonObject &o) { return o.value("cmd").toString() == "send_media"; });
+        QVERIFY2(!anyMediaSent, "Attachment picker sent media after conversation changed!");
+
+        // 2. P1 #3: Drafts stay isolated per conversation and survive failed sends!
+        backend.selectConversation("primary", "conv-bob");
+        backend.setCurrentDraft("Draft strictly for Bob");
+        QCOMPARE(backend.currentDraft(), QString("Draft strictly for Bob"));
+
+        backend.selectConversation("primary", "conv-carol");
+        QCOMPARE(backend.currentDraft(), QString(""));
+        backend.setCurrentDraft("Draft for Carol");
+
+        backend.selectConversation("primary", "conv-bob");
+        QCOMPARE(backend.currentDraft(), QString("Draft strictly for Bob"));
+        QTRY_COMPARE(backend.messages().size(), 1);
+
+        // Failed send (e.g. oversized draft rejected by ocd) MUST NOT erase Bob's draft!
+        server.failNextSendText = true;
+        backend.submitCurrentDraft();
+        QTRY_VERIFY(backend.statusIsError());
+        QCOMPARE(backend.currentDraft(), QString("Draft strictly for Bob"));
+
+        // 3. P1 #4: Accepted send clears Bob's draft AND immediately inserts the outgoing
+        //    bubble (even before any push event), then updates that exact bubble on MessageStatus!
+        const int beforeMsgs = backend.messages().size();
+        backend.submitCurrentDraft();
+        QTRY_COMPARE(backend.currentDraft(), QString(""));
+        QTRY_COMPARE(backend.messages().size(), beforeMsgs + 1);
+        QCOMPARE(backend.messages().last().toMap().value("id").toString(), QString("msg-out-1"));
+        QCOMPARE(backend.messages().last().toMap().value("status").toString(), QString("queued"));
+
+        server.pushEvent(QJsonObject{
+            {"event", "message_status"},
+            {"mailbox_id", "primary"},
+            {"conversation_id", "conv-bob"},
+            {"id", "msg-out-1"},
+            {"status", "delivered"},
+        });
+        QTRY_COMPARE(backend.messages().last().toMap().value("status").toString(), QString("delivered"));
+        QCOMPARE(backend.messages().size(), beforeMsgs + 1);
     }
 
     void themeFallsBack() {
@@ -676,18 +793,24 @@ private slots:
         QCOMPARE(sendBtn->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
 
-        // Sending a message from the composer appends to the demo thread.
+        // Sending a message from the composer appends to the demo thread and enforces PlainText.
         const int beforeCount = backend.messages().size();
         auto *composer = item(window->contentItem(), "composerField");
         QVERIFY(composer);
         composer->forceActiveFocus();
-        for (const QChar ch : QString("Testing QML?"))
+        for (const QChar ch : QString("<img src=x>Testing?"))
             QTest::keyClick(window, ch.toLatin1());
         // '?' while typing must NOT open the help overlay!
         auto *help = window->findChild<QObject *>("help");
         QVERIFY(help && !help->property("opened").toBool());
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_COMPARE(backend.messages().size(), beforeCount + 1);
+        QTRY_COMPARE(composer->property("text").toString(), QString(""));
+
+        // Verify every rendered messageBody Label strictly uses Text.PlainText (blocks remote image loads).
+        auto *msgBody = item(window->contentItem(), "messageBody");
+        QVERIFY(msgBody);
+        QCOMPARE(msgBody->property("textFormat").toInt(), int(Qt::PlainText));
 
         // Help overlay opens on F1 and closes on Escape.
         QTest::keyClick(window, Qt::Key_F1);
