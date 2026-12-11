@@ -1675,12 +1675,12 @@ async fn phase_2d_zero_downtime_cert_and_spk_rotation_and_expiry_reporting() {
     let _ = std::fs::remove_dir_all(&work_dir);
 }
 
-fn build_test_ogg_page(flags: u8, serial: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
+fn build_test_ogg_page(flags: u8, granule: u64, serial: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
     let mut page = Vec::with_capacity(28 + payload.len());
     page.extend_from_slice(b"OggS");
     page.push(0);
     page.push(flags);
-    page.extend_from_slice(&0u64.to_le_bytes());
+    page.extend_from_slice(&granule.to_le_bytes());
     page.extend_from_slice(&serial.to_le_bytes());
     page.extend_from_slice(&seq.to_le_bytes());
     page.extend_from_slice(&0u32.to_le_bytes());
@@ -1703,12 +1703,13 @@ fn valid_ogg_opus_sample() -> Vec<u8> {
     head.push(0);
 
     let tags = b"OpusTags\x04\x00\x00\x00test\x00\x00\x00\x00";
-    let audio = b"\xfc\xff\xfesynthetic-opus-audio-frames";
+    // Real RFC 6716 20ms mono CELT Opus silence frame (decodes cleanly with libopus).
+    let audio = b"\xf8\xff\xfe";
 
     let mut out = Vec::new();
-    out.extend_from_slice(&build_test_ogg_page(0x02, 7, 0, &head));
-    out.extend_from_slice(&build_test_ogg_page(0x00, 7, 1, tags));
-    out.extend_from_slice(&build_test_ogg_page(0x04, 7, 2, audio));
+    out.extend_from_slice(&build_test_ogg_page(0x02, 0, 7, 0, &head));
+    out.extend_from_slice(&build_test_ogg_page(0x00, 0, 7, 1, tags));
+    out.extend_from_slice(&build_test_ogg_page(0x04, 1272, 7, 2, audio));
     out
 }
 
@@ -2532,6 +2533,64 @@ async fn third_eye_regressions_sender_photo_preserved_on_erase_polyglot_opus_rej
             .is_err(),
         "polyglot Ogg Opus with trailing payload must be rejected"
     );
+
+    // -------------------------------------------------------------------------
+    // 4. Phase 3 Third-Eye Regression: Real Opus packet decode enforcement!
+    //    Valid OggS + CRC-32 + OpusHead + OpusTags carrying non-Opus garbage
+    //    bytes (`#!/bin/sh\necho fake`) as packet 2 MUST be rejected!
+    // -------------------------------------------------------------------------
+    let mut head = Vec::new();
+    head.extend_from_slice(b"OpusHead");
+    head.extend_from_slice(&[1, 1]);
+    head.extend_from_slice(&312u16.to_le_bytes());
+    head.extend_from_slice(&48_000u32.to_le_bytes());
+    head.extend_from_slice(&0u16.to_le_bytes());
+    head.push(0);
+    let tags = b"OpusTags\x04\x00\x00\x00test\x00\x00\x00\x00";
+    let fake_ogg = [
+        build_test_ogg_page(0x02, 0, 77, 0, &head),
+        build_test_ogg_page(0x00, 0, 77, 1, tags),
+        build_test_ogg_page(0x04, 1272, 77, 2, b"#!/bin/sh\necho not-opus\n"),
+    ]
+    .concat();
+    let fake_voice_path = work_dir.join("fake_voice.ogg");
+    std::fs::write(&fake_voice_path, &fake_ogg).unwrap();
+    assert!(
+        alice
+            .send_media(dm_id, MessageKind::Voice, &fake_voice_path, Some(500), None, None)
+            .await
+            .is_err(),
+        "fake non-Opus payload wrapped in a valid Ogg container must fail Opus decode verification"
+    );
+
+    // -------------------------------------------------------------------------
+    // 5. Phase 3 Third-Eye Regression (P1 #4): `queue_text_and_notify` MUST
+    //    immediately emit `IpcEvent::MessageReceived` (outgoing, Queued) so
+    //    connected GUIs show the outgoing bubble immediately without reopening!
+    // -------------------------------------------------------------------------
+    let mut ev_rx = alice.subscribe_events();
+    let out_id = alice
+        .queue_text_and_notify(dm_id, "Immediate outgoing bubble test".into(), None)
+        .await
+        .unwrap();
+    let first_ev = tokio::time::timeout(Duration::from_secs(1), ev_rx.recv())
+        .await
+        .expect("expected immediate IPC event on queued send")
+        .unwrap();
+    match first_ev {
+        IpcEvent::MessageReceived {
+            conversation_id,
+            message,
+            ..
+        } => {
+            assert_eq!(conversation_id, dm_id);
+            assert_eq!(message.id, out_id);
+            assert!(message.outgoing);
+            assert_eq!(message.body, "Immediate outgoing bubble test");
+            assert_eq!(message.status, DeliveryStatus::Queued);
+        }
+        other => panic!("expected IpcEvent::MessageReceived on queued send, got: {other:?}"),
+    }
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }

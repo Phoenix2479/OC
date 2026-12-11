@@ -2025,15 +2025,30 @@ fn parse_safety_qr(raw: &str) -> anyhow::Result<(ProfileName, DeviceId, oc_proto
 }
 
 fn print_terminal_qr(payload: &str) {
-    match std::process::Command::new("qrencode")
-        .args(["-t", "UTF8", "-m", "2", payload])
-        .output()
+    // Pass the payload over stdin (NEVER on argv) so single-use invite tokens and
+    // enrollment URIs never appear in `/proc/<pid>/cmdline`.
+    let mut child = match std::process::Command::new("qrencode")
+        .args(["-t", "UTF8", "-m", "2", "-o", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
     {
+        Ok(c) => c,
+        Err(_) => {
+            eprintln!("(install `qrencode` to render QR codes directly in the terminal)");
+            return;
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.as_bytes());
+    }
+    match child.wait_with_output() {
         Ok(out) if out.status.success() => {
             println!("\n{}", String::from_utf8_lossy(&out.stdout));
         }
         _ => {
-            eprintln!("(install `qrencode` to render QR codes directly in the terminal)");
+            eprintln!("(failed to render QR code via `qrencode`)");
         }
     }
 }

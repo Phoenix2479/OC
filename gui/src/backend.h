@@ -40,6 +40,8 @@ class Backend : public QObject {
     Q_PROPERTY(bool statusIsError READ statusIsError NOTIFY statusChanged)
     Q_PROPERTY(QString lastInviteToken READ lastInviteToken NOTIFY inviteChanged)
     Q_PROPERTY(qint64 lastInviteExpiresAt READ lastInviteExpiresAt NOTIFY inviteChanged)
+    Q_PROPERTY(QString currentDraft READ currentDraft WRITE setCurrentDraft NOTIFY currentDraftChanged)
+    Q_PROPERTY(bool sending READ sending NOTIFY sendingChanged)
     Q_PROPERTY(QString socketPath READ socketPath CONSTANT)
 
 public:
@@ -72,10 +74,13 @@ public:
     bool statusIsError() const { return m_statusIsError; }
     QString lastInviteToken() const { return m_lastInviteToken; }
     qint64 lastInviteExpiresAt() const { return m_lastInviteExpiresAt; }
+    QString currentDraft() const;
+    bool sending() const { return m_sending; }
     QString socketPath() const { return m_socketPath; }
 
     void setSearchQuery(const QString &query);
     void setMailboxFilter(const QString &mailboxId);
+    void setCurrentDraft(const QString &draft);
 
     Q_INVOKABLE void reconnect();
     Q_INVOKABLE void refresh();
@@ -84,9 +89,12 @@ public:
     Q_INVOKABLE void selectAdjacentConversation(int delta);
     Q_INVOKABLE void clearSelection();
     Q_INVOKABLE void sendText(const QString &text);
+    Q_INVOKABLE void submitCurrentDraft();
     Q_INVOKABLE void pickAndSendFile();
     Q_INVOKABLE void pickAndSendVoice();
     Q_INVOKABLE void sendMediaFile(const QString &kind, const QString &path, const QString &caption = {});
+    Q_INVOKABLE void sendMediaFileTo(const QString &mailboxId, const QString &conversationId,
+                                     const QString &kind, const QString &path, const QString &caption = {});
     Q_INVOKABLE void downloadMedia(const QString &messageId);
     Q_INVOKABLE void issueInviteCode(const QString &mailboxId = {});
     Q_INVOKABLE void acceptInvite(const QString &mailboxId, const QString &token);
@@ -118,6 +126,8 @@ signals:
     void alertChanged();
     void statusChanged();
     void inviteChanged();
+    void currentDraftChanged();
+    void sendingChanged();
 
 private slots:
     void onSocketConnected();
@@ -136,6 +146,10 @@ private:
     void sortConversations();
     void upsertConversation(const QVariantMap &conv);
     void updateSelectedPeerPermit();
+    void upsertOpenMessage(const QVariantMap &msg);
+    void updateConversationPreview(const QString &mailboxId, const QString &conversationId,
+                                   const QString &preview, qlonglong timestampMs,
+                                   bool incrementUnread);
     void setStatus(const QString &message, bool isError);
     void loadDemoData();
     void fetchPermitsForMailbox(const QString &mailboxId);
@@ -177,6 +191,10 @@ private:
     bool m_statusIsError = false;
     QString m_lastInviteToken;
     qint64 m_lastInviteExpiresAt = 0;
+
+    // Per-conversation composer drafts keyed by "<mailbox_id>\n<conversation_id>".
+    QHash<QString, QString> m_drafts;
+    bool m_sending = false;
 
     // Demo-only per-conversation messages keyed by "<mailbox_id>\n<conversation_id>".
     QHash<QString, QVariantList> m_demoMessages;

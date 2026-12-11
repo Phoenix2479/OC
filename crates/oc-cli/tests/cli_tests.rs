@@ -1265,6 +1265,44 @@ async fn phase_3b_3c_bar_status_privacy_wakeup_and_qr_verification() {
     assert_eq!(parsed["conversations"][0]["title"], "alice");
     assert_eq!(parsed["conversations"][0]["unread_count"], 1);
 
+    // 4. Phase 3B Third-Eye Regression: `ochat bar-status --watch` MUST immediately emit
+    //    a fresh JSON snapshot (`total_unread: 0`) when the conversation is marked read!
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut watcher = tokio::process::Command::new(ochat_bin)
+        .args(["--socket", sock_bob.to_str().unwrap(), "bar-status", "--watch"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(watcher.stdout.take().unwrap());
+    let mut line1 = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), reader.read_line(&mut line1))
+        .await
+        .expect("timed out waiting for initial bar-status --watch snapshot")
+        .unwrap();
+    let snap1: serde_json::Value = serde_json::from_str(line1.trim()).unwrap();
+    assert_eq!(snap1["total_unread"], 1);
+
+    // Mark Bob's conversation read over IPC -> running watcher MUST wake up and emit 0!
+    let mut bob_ipc = oc_cli::ipc_client::IpcClient::connect(&sock_bob).await.unwrap();
+    bob_ipc
+        .request(IpcCommand::MarkRead {
+            conversation_id: dm_id,
+        })
+        .await
+        .unwrap();
+
+    let mut line2 = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), reader.read_line(&mut line2))
+        .await
+        .expect("bar-status --watch did NOT wake up after MarkRead!")
+        .unwrap();
+    let snap2: serde_json::Value = serde_json::from_str(line2.trim()).unwrap();
+    assert_eq!(snap2["total_unread"], 0);
+    assert!(snap2["conversations"].as_array().unwrap().is_empty());
+    let _ = watcher.kill().await;
+
     let _ = stop_tx.send(());
     let _ = ipc_task.await;
     let _ = std::fs::remove_dir_all(&work_dir);

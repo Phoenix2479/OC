@@ -8,6 +8,7 @@
   "Attach Opus voice note": "Attach Opus voice note",
   "Attach encrypted file": "Attach encrypted file",
   "Attach encrypted file (Ctrl+O)": "Attach encrypted file (Ctrl+O)",
+  "Attachment cancelled because the active conversation changed.": "Attachment cancelled because the active conversation changed.",
   "Choose what %1 is allowed to send you. Media is off by default and signed with your identity key.": "Choose what %1 is allowed to send you. Media is off by default and signed with your identity key.",
   "Compare these fingerprints in person or over a trusted call before marking a device verified.": "Compare these fingerprints in person or over a trusted call before marking a device verified.",
   "Copied to clipboard.": "Copied to clipboard.",

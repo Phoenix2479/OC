@@ -27,7 +27,7 @@
   - **Native Omarchy Qt Quick Desktop & Phone App (`oc-app`):** Single C++ / Qt Quick binary talking strictly over `$XDG_RUNTIME_DIR/oc/daemon.sock` (0 MB RAM when closed), live Omarchy theme & Hyprland rounding, live Omarchy language switching, `xdg-desktop-portal` file picker, built-in QR codes (`libqrencode`), and responsive desktop/phone (`390×844`) layout.
   - **Omarchy Shell & Bar Integration (`oc.unread`):** Event-driven top-bar unread widget & popup card (`ochat bar-status --watch`, zero polling, zero message plaintext), privacy-safe click-to-open notifications, and Hyprland shortcut templates.
   - **ARM64 Omarchy Phone Readiness:** Native `aarch64` Rust + Qt6 builds, QR pairing & Safety Fingerprint verification (`--qr` / `--from-qr`), and battery-friendly `ocd --low-power` with instant `SIGUSR1` / `ochat wakeup` resume & UnifiedPush sync.
-- **Verification:** **51/51 locked Rust workspace tests** (`RUSTFLAGS="-D warnings"`, `#![forbid(unsafe_code)]`) + **15/15 offscreen Qt6 C++/QML tests** (zero warnings) + validated Omarchy shell bar plugin, verified live across 3 physical Omarchy machines (`x86_64` + `aarch64`) and a hardened public HTTPS VPS.
+- **Verification:** **51/51 locked Rust workspace tests** (`RUSTFLAGS="-D warnings"`, `#![forbid(unsafe_code)]`) + **16/16 offscreen Qt6 C++/QML tests** (zero warnings) + validated Omarchy shell bar plugin, verified live across 3 physical Omarchy machines (`x86_64` + `aarch64`) and a hardened public HTTPS VPS.
 
 ---
 

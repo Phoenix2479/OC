@@ -6,7 +6,7 @@ pkgdesc="Private, low-RAM, Hybrid Post-Quantum end-to-end encrypted messaging st
 arch=('x86_64' 'aarch64')
 url="https://github.com/Phoenix2479/OC"
 license=('MIT')
-depends=('gcc-libs' 'glibc' 'sqlite' 'qt6-base' 'qt6-declarative' 'qt6-svg' 'qt6-wayland' 'qrencode')
+depends=('gcc-libs' 'glibc' 'sqlite' 'ffmpeg' 'qt6-base' 'qt6-declarative' 'qt6-svg' 'qt6-wayland' 'qrencode')
 makedepends=('cargo' 'cmake')
 optdepends=(
   'libnotify: desktop notifications for incoming encrypted messages'

@@ -1313,7 +1313,7 @@ impl LocalStore {
         send_req: &SendMessageRequest,
         updated_sessions: &[(DeviceId, RatchetSession)],
         timestamp_ms: i64,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<MessageView> {
         let req_json = serde_json::to_string(send_req)?;
         let kind_str = kind_to_str(send_req.kind);
         let reply_str = reply_to.map(|r| r.to_string());
@@ -1371,9 +1371,21 @@ impl LocalStore {
                 reply_str
             ],
         )?;
+        let seq = tx.last_insert_rowid();
 
         tx.commit()?;
-        Ok(())
+        Ok(MessageView {
+            seq,
+            id: send_req.id,
+            conversation_id,
+            sender: Address::local(sender_profile.clone()),
+            outgoing: true,
+            kind: send_req.kind,
+            body: plaintext_body.to_owned(),
+            status: DeliveryStatus::Queued,
+            timestamp_ms,
+            reply_to,
+        })
     }
 
     /// Persists an offline text draft waiting for peer prekey bundles AND inserts the local

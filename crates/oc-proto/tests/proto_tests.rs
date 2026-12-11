@@ -434,13 +434,13 @@ fn phase_2c_media_filename_sanitization_and_attachment_meta_validation() {
     assert_eq!(frame.parse_media().unwrap(), Some(meta));
 }
 
-fn build_ogg_page(flags: u8, serial: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
+fn build_ogg_page_granule(flags: u8, granule: u64, serial: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
     assert!(payload.len() < 255);
     let mut page = Vec::with_capacity(28 + payload.len());
     page.extend_from_slice(b"OggS");
     page.push(0); // version 0
     page.push(flags);
-    page.extend_from_slice(&0u64.to_le_bytes()); // granule position
+    page.extend_from_slice(&granule.to_le_bytes()); // granule position
     page.extend_from_slice(&serial.to_le_bytes());
     page.extend_from_slice(&seq.to_le_bytes());
     page.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
@@ -450,6 +450,10 @@ fn build_ogg_page(flags: u8, serial: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
     let crc = ogg_page_crc32(&page);
     page[22..26].copy_from_slice(&crc.to_le_bytes());
     page
+}
+
+fn build_ogg_page(flags: u8, serial: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
+    build_ogg_page_granule(flags, 0, serial, seq, payload)
 }
 
 fn build_valid_ogg_opus_stream() -> Vec<u8> {
@@ -468,12 +472,12 @@ fn build_valid_ogg_opus_stream() -> Vec<u8> {
     tags.extend_from_slice(b"test");
     tags.extend_from_slice(&0u32.to_le_bytes()); // 0 user comments
 
-    let audio = [0xFCu8, 0xFF, 0xFE]; // minimal Opus TOC + frame
+    let audio = [0xF8u8, 0xFF, 0xFE]; // valid 3-byte RFC 6716 CELT 20ms mono Opus silence frame
 
     let mut stream = Vec::new();
-    stream.extend_from_slice(&build_ogg_page(0x02, 42, 0, &head)); // BOS
-    stream.extend_from_slice(&build_ogg_page(0x00, 42, 1, &tags)); // OpusTags
-    stream.extend_from_slice(&build_ogg_page(0x04, 42, 2, &audio)); // EOS
+    stream.extend_from_slice(&build_ogg_page_granule(0x02, 0, 42, 0, &head)); // BOS
+    stream.extend_from_slice(&build_ogg_page_granule(0x00, 0, 42, 1, &tags)); // OpusTags
+    stream.extend_from_slice(&build_ogg_page_granule(0x04, 1272, 42, 2, &audio)); // EOS
     stream
 }
 
@@ -545,4 +549,36 @@ fn validate_ogg_opus_bytes_enforces_rfc7845_header() {
     let mut vorbis_stream = build_ogg_page(0x02, 42, 0, &tags);
     vorbis_stream.extend_from_slice(&build_ogg_page(0x04, 42, 1, &tags));
     assert!(validate_ogg_opus_bytes(&vorbis_stream).is_err());
+
+    // Header-only (OpusHead + OpusTags with zero audio packets) MUST FAIL!
+    let mut head = Vec::new();
+    head.extend_from_slice(b"OpusHead");
+    head.extend_from_slice(&[1, 1, 56, 1, 0x80, 0xBB, 0, 0, 0, 0, 0]);
+    let clean_tags = b"OpusTags\x04\x00\x00\x00test\x00\x00\x00\x00";
+    let no_audio = [
+        build_ogg_page_granule(0x02, 0, 9, 0, &head),
+        build_ogg_page_granule(0x04, 0, 9, 1, clean_tags),
+    ]
+    .concat();
+    assert!(validate_ogg_opus_bytes(&no_audio).is_err());
+
+    // Invalid Opus code-3 packet (non-zero padding bytes) inside valid Ogg MUST FAIL!
+    let bad_opus_pkt = [0xFFu8, 0x41, 0x02, 0x11, 0x22, 0x99];
+    let bad_audio = [
+        build_ogg_page_granule(0x02, 0, 9, 0, &head),
+        build_ogg_page_granule(0x00, 0, 9, 1, clean_tags),
+        build_ogg_page_granule(0x04, 1272, 9, 2, &bad_opus_pkt),
+    ]
+    .concat();
+    assert!(validate_ogg_opus_bytes(&bad_audio).is_err());
+
+    // Smuggled trailing payload inside OpusTags MUST FAIL!
+    let smuggled_tags = b"OpusTags\x04\x00\x00\x00test\x00\x00\x00\x00#!/bin/sh\necho smuggled";
+    let smuggled = [
+        build_ogg_page_granule(0x02, 0, 9, 0, &head),
+        build_ogg_page_granule(0x00, 0, 9, 1, smuggled_tags),
+        build_ogg_page_granule(0x04, 1272, 9, 2, &[0xF8, 0xFF, 0xFE]),
+    ]
+    .concat();
+    assert!(validate_ogg_opus_bytes(&smuggled).is_err());
 }
