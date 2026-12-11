@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "oc.unread",
+  "name": "OC Messages",
+  "version": "0.2.0",
+  "author": "oc",
+  "description": "Privacy-safe unread count and quick launcher for OC encrypted messaging",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "OC Messages",
+    "description": "Unread count and quick launcher for OC encrypted messaging",
+    "category": "Communication",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

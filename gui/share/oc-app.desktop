@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=OC
+Name[da]=OC
+Comment=Private post-quantum encrypted messaging
+Comment[da]=Privat post-kvantekrypteret beskedapp
+Exec=oc-app
+Icon=oc-app
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=chat;messaging;encrypted;e2ee;pqc;oc;
+StartupWMClass=oc-app

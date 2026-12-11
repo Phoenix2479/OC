@@ -521,6 +521,17 @@ async fn dispatch_command(hub: &Arc<DaemonHub>, req: IpcRequest) -> IpcResponse 
                     files_shredded,
                 })
             }
+            IpcCommand::SyncNow => {
+                if let Some(mb) = target_mailbox.as_ref() {
+                    let engine = hub.engine_for(Some(mb)).await?;
+                    engine.trigger_wakeup();
+                    engine.sync_once().await?;
+                } else {
+                    hub.trigger_wakeup_all().await;
+                    hub.sync_all_once().await?;
+                }
+                Ok(IpcResponseData::Ok)
+            }
             IpcCommand::Shutdown => {
                 hub.request_shutdown().await;
                 Ok(IpcResponseData::Ok)

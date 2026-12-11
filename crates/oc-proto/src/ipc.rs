@@ -151,6 +151,9 @@ pub enum IpcCommand {
     /// Permanently erases ALL local chat history, drafts, outbox, and downloaded media on this
     /// device (optionally scoped to the request's `mailbox_id` when set).
     EraseAll,
+    /// Triggers an immediate catch-up sync & outbox flush across mailboxes (used by mobile
+    /// wakeup hooks, UnifiedPush receivers, and `ochat wakeup`).
+    SyncNow,
     /// Gracefully stops the running `ocd` daemon and drops all in-memory key material (used by
     /// `ochat erase --all --nuke-identity` so panic wipe never leaves live keys in RAM).
     Shutdown,

@@ -1,13 +1,13 @@
 # Maintainer: Phoenix2479 <reddishfirebird@gmail.com>
 pkgname=oc-chat
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="Private, low-RAM, Hybrid Post-Quantum end-to-end encrypted messaging stack for Omarchy"
+pkgdesc="Private, low-RAM, Hybrid Post-Quantum end-to-end encrypted messaging stack & native Qt Quick GUI for Omarchy"
 arch=('x86_64' 'aarch64')
 url="https://github.com/Phoenix2479/OC"
 license=('MIT')
-depends=('gcc-libs' 'glibc' 'sqlite')
-makedepends=('cargo')
+depends=('gcc-libs' 'glibc' 'sqlite' 'qt6-base' 'qt6-declarative' 'qt6-svg' 'qt6-wayland' 'qrencode')
+makedepends=('cargo' 'cmake')
 optdepends=(
   'libnotify: desktop notifications for incoming encrypted messages'
   'gnome-keyring: freedesktop Secret Service keyring (oo7) backend'
@@ -31,12 +31,16 @@ build() {
   export CARGO_TARGET_DIR="${srcdir}/target"
   export RUSTFLAGS="-D warnings"
   cargo build --manifest-path "${repo_root}/Cargo.toml" --release --locked --workspace
+
+  cmake -S "${repo_root}/gui" -B "${srcdir}/gui-build" -DCMAKE_BUILD_TYPE=Release
+  cmake --build "${srcdir}/gui-build" --parallel
 }
 
 check() {
   local repo_root="${OC_REPO_ROOT:-$(cd "${startdir}/../.." && pwd)}"
   export CARGO_TARGET_DIR="${srcdir}/target"
   cargo test --manifest-path "${repo_root}/Cargo.toml" --release --locked --workspace
+  ctest --test-dir "${srcdir}/gui-build" --output-on-failure
 }
 
 package() {
@@ -49,14 +53,32 @@ package() {
   install -Dm755 "${bin_dir}/ocd"       "${pkgdir}/usr/bin/ocd"
   install -Dm755 "${bin_dir}/oc-server" "${pkgdir}/usr/bin/oc-server"
 
+  # Native Omarchy Qt Quick / QML desktop & mobile GUI (`oc-app`)
+  DESTDIR="${pkgdir}" cmake --install "${srcdir}/gui-build" --prefix /usr
+
+  # Omarchy Shell top-bar unread widget plugin + Hyprland shortcut templates
+  install -Dm644 "${repo_root}/omarchy/plugin/oc.unread/manifest.json" \
+    "${pkgdir}/usr/share/${pkgname}/omarchy-plugin/oc.unread/manifest.json"
+  install -Dm644 "${repo_root}/omarchy/plugin/oc.unread/BarWidget.qml" \
+    "${pkgdir}/usr/share/${pkgname}/omarchy-plugin/oc.unread/BarWidget.qml"
+  install -Dm644 "${repo_root}/omarchy/plugin/oc.unread/i18n/en.json" \
+    "${pkgdir}/usr/share/${pkgname}/omarchy-plugin/oc.unread/i18n/en.json"
+  install -Dm644 "${repo_root}/omarchy/plugin/oc.unread/i18n/da.json" \
+    "${pkgdir}/usr/share/${pkgname}/omarchy-plugin/oc.unread/i18n/da.json"
+  install -Dm644 "${repo_root}/omarchy/bindings.lua" \
+    "${pkgdir}/usr/share/${pkgname}/omarchy/bindings.lua"
+  install -Dm644 "${repo_root}/omarchy/hypr-oc.conf" \
+    "${pkgdir}/usr/share/${pkgname}/omarchy/hypr-oc.conf"
+
   install -Dm644 "${srcdir}/ocd.service"        "${pkgdir}/usr/lib/systemd/user/ocd.service"
   install -Dm644 "${srcdir}/oc-server.service"  "${pkgdir}/usr/lib/systemd/system/oc-server.service"
   install -Dm644 "${srcdir}/oc-server.sysusers" "${pkgdir}/usr/lib/sysusers.d/oc-server.conf"
   install -Dm644 "${srcdir}/oc-server.tmpfiles" "${pkgdir}/usr/lib/tmpfiles.d/oc-server.conf"
 
-  install -Dm644 "${repo_root}/LICENSE"            "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
-  install -Dm644 "${repo_root}/README.md"          "${pkgdir}/usr/share/doc/${pkgname}/README.md"
-  install -Dm644 "${repo_root}/docs/PROTOCOL.md"   "${pkgdir}/usr/share/doc/${pkgname}/PROTOCOL.md"
-  install -Dm644 "${repo_root}/docs/VPS-DEPLOY.md" "${pkgdir}/usr/share/doc/${pkgname}/VPS-DEPLOY.md"
-  install -Dm644 "${repo_root}/docs/OPERATIONS.md" "${pkgdir}/usr/share/doc/${pkgname}/OPERATIONS.md"
+  install -Dm644 "${repo_root}/LICENSE"                "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${repo_root}/README.md"              "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  install -Dm644 "${repo_root}/docs/PROTOCOL.md"       "${pkgdir}/usr/share/doc/${pkgname}/PROTOCOL.md"
+  install -Dm644 "${repo_root}/docs/VPS-DEPLOY.md"     "${pkgdir}/usr/share/doc/${pkgname}/VPS-DEPLOY.md"
+  install -Dm644 "${repo_root}/docs/OPERATIONS.md"     "${pkgdir}/usr/share/doc/${pkgname}/OPERATIONS.md"
+  install -Dm644 "${repo_root}/docs/OMARCHY-SHELL.md"  "${pkgdir}/usr/share/doc/${pkgname}/OMARCHY-SHELL.md"
 }
