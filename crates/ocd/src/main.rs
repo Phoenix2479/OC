@@ -25,6 +25,10 @@ struct Cli {
     /// Disable desktop notifications.
     #[arg(long)]
     no_notifications: bool,
+
+    /// Mobile / battery-friendly mode: stretches idle timers and relies on SIGUSR1 / `ochat wakeup` / UnifiedPush.
+    #[arg(long, env = "OC_LOW_POWER")]
+    low_power: bool,
 }
 
 fn default_state_dir() -> PathBuf {
@@ -111,6 +115,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.keystore_mode = KeyStoreMode::FileOnly;
     }
     cfg.notifications_enabled = !cli.no_notifications;
+    cfg.low_power = cli.low_power;
 
     let hub = DaemonHub::open_all(cfg).await?;
 
@@ -123,7 +128,32 @@ async fn main() -> anyhow::Result<()> {
     let ipc_handle =
         tokio::spawn(async move { serve_ipc_hub(&sock_clone, ipc_hub, ipc_stop_rx).await });
 
-    tracing::info!(socket = %socket_path.display(), "ocd running");
+    // Listen for SIGUSR1 so mobile suspend/resume hooks or UnifiedPush distributors can wake
+    // every mailbox sync loop immediately without polling.
+    #[cfg(unix)]
+    let sigusr1_handle = {
+        let wake_hub = Arc::clone(&hub);
+        let mut stop_rx = hub.subscribe_shutdown();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let Ok(mut sig) = signal(SignalKind::user_defined1()) else {
+                return;
+            };
+            loop {
+                let woken = tokio::select! {
+                    _ = stop_rx.wait_for(|v| *v) => false,
+                    res = sig.recv() => res.is_some(),
+                };
+                if !woken {
+                    break;
+                }
+                tracing::info!("ocd received SIGUSR1 mobile wakeup; syncing mailboxes");
+                wake_hub.trigger_wakeup_all().await;
+            }
+        })
+    };
+
+    tracing::info!(socket = %socket_path.display(), low_power = cli.low_power, "ocd running");
     let mut hub_shutdown_rx = hub.subscribe_shutdown();
     tokio::select! {
         _ = wait_for_shutdown_signal() => {}
@@ -134,6 +164,8 @@ async fn main() -> anyhow::Result<()> {
 
     let _ = ws_stop_tx.send(());
     let _ = ipc_stop_tx.send(());
+    #[cfg(unix)]
+    sigusr1_handle.abort();
     let _ = sync_handle.await;
     let _ = ipc_handle.await?;
     drop(lock_file);

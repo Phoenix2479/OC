@@ -219,7 +219,8 @@ impl DaemonHub {
         tokio::spawn(engine.run_sync_loop(eng_stop_rx));
     }
 
-    /// Runs a single synchronous catch-up cycle across every loaded mailbox (useful in tests).
+    /// Runs a single synchronous catch-up cycle across every loaded mailbox (useful in tests
+    /// and explicit wakeup calls).
     pub async fn sync_all_once(&self) -> anyhow::Result<()> {
         let engines: Vec<Arc<DaemonEngine>> =
             self.engines.read().await.values().cloned().collect();
@@ -227,6 +228,16 @@ impl DaemonHub {
             eng.sync_once().await?;
         }
         Ok(())
+    }
+
+    /// Wakes every loaded mailbox's sync loop immediately (cancels mobile backoff sleep or
+    /// forces an immediate catch-up sync + outbox flush, e.g. on `SIGUSR1` or UnifiedPush).
+    pub async fn trigger_wakeup_all(&self) {
+        let engines: Vec<Arc<DaemonEngine>> =
+            self.engines.read().await.values().cloned().collect();
+        for eng in engines {
+            eng.trigger_wakeup();
+        }
     }
 
     /// Broadcasts a hub-level IPC event to all connected TUI/GUI subscribers.

@@ -1,0 +1,20 @@
+{
+  "tooltip.disconnected": "OC: daemon kører ikke",
+  "tooltip.connected": "OC: krypteret og forbundet",
+  "tooltip.unread": {
+    "one": "OC: %1 ulæst besked",
+    "other": "OC: %1 ulæste beskeder"
+  },
+  "popup.title": "OC",
+  "popup.state.connected": "Krypteret og forbundet",
+  "popup.state.reconnecting": "Forbinder igen...",
+  "popup.state.offline": "Offline (sat i lokal kø)",
+  "popup.state.disconnected": "Start ocd for at synkronisere beskeder",
+  "popup.unreadCount": {
+    "one": "%1 ulæst besked",
+    "other": "%1 ulæste beskeder"
+  },
+  "popup.allCaughtUp": "Alt er læst",
+  "popup.openGui": "Åbn OC",
+  "popup.openTui": "Åbn TUI"
+}

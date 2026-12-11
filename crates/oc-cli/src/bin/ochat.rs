@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand, ValueEnum};
 use oc_cli::backup_cli::{run_backup_export, run_backup_import, run_backup_inspect};
 use oc_cli::invite_compose::{ComposeOutcome, handoff_invite, handoff_mailto_draft, parse_invite_eml};
-use oc_cli::ipc_client::IpcClient;
+use oc_cli::ipc_client::{IpcClient, LiveIpcSession};
 use oc_cli::paths::{default_client_state_dir, default_server_state_dir, default_socket_path};
 use oc_cli::systemd::{
     install_and_enable_unit, is_linger_enabled, render_daemon_unit, render_server_unit,
@@ -105,6 +105,14 @@ enum Command {
     },
     /// Show local daemon connection, profile, and unread status.
     Status,
+    /// Emit privacy-safe JSON unread/connection snapshots for the Omarchy bar widget (zero plaintext).
+    BarStatus {
+        /// Stay connected to `ocd` and stream one JSON line on each state change (event-driven).
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Wake a sleeping or low-power `ocd` daemon to sync mailboxes immediately (UnifiedPush / resume hook).
+    Wakeup,
     /// List all paired mailboxes managed by `ocd` (multi-mailbox view).
     Mailboxes,
     /// Send a single encrypted text message without opening the TUI.
@@ -146,13 +154,20 @@ enum Command {
     Approve { peer: String },
     /// Remove a contact (cancels undelivered mail and pending invites).
     Remove { peer: String },
-    /// Verify or explicitly approve a contact's device fingerprint (accepts full UUID, unique prefix, or #index).
+    /// Verify or explicitly approve a contact's device fingerprint (accepts full UUID, unique prefix, #index, or `--from-qr`).
     Verify {
-        peer: String,
+        /// Contact profile handle (optional when `--from-qr` is supplied).
+        peer: Option<String>,
         device_id: Option<String>,
         /// Optional expected Safety Fingerprint (64-char hex or spaced blocks) to assert before trusting.
         #[arg(long)]
         fingerprint: Option<String>,
+        /// Verify directly from a scanned QR payload (`oc-fp:<peer>:<device_id>:<sha256_hex>`).
+        #[arg(long)]
+        from_qr: Option<String>,
+        /// Render a terminal UTF-8 QR code (`oc-fp:...`) for each listed device (requires `qrencode`).
+        #[arg(long)]
+        qr: bool,
     },
     /// Request an email invitation to an enrolled profile's email address.
     Invite { email: String },
@@ -164,6 +179,9 @@ enum Command {
         /// Always print the ready-to-copy invite message without launching a desktop mail client.
         #[arg(long)]
         print: bool,
+        /// Also render a scannable UTF-8 QR code for the invite token in the terminal.
+        #[arg(long)]
+        qr: bool,
     },
     /// Redeem an email invitation token (`/accept`).
     Accept { token: String },
@@ -326,6 +344,9 @@ enum ServerAction {
         /// Emit a public HTTPS (`pin=webpki`) enrollment URI for servers behind nginx + Let's Encrypt.
         #[arg(long)]
         webpki: bool,
+        /// Also render a scannable UTF-8 QR code for phone pairing (requires `qrencode`).
+        #[arg(long)]
+        qr: bool,
     },
     /// Explicitly enroll a device from a prekey bundle JSON file.
     Enroll {
@@ -888,6 +909,15 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        Command::BarStatus { watch } => {
+            run_bar_status(&socket_path, watch).await?;
+        }
+        Command::Wakeup => {
+            let mut ipc = IpcClient::connect(&socket_path).await?;
+            ipc.request_for_mailbox(selected_mailbox.clone(), IpcCommand::SyncNow)
+                .await?;
+            println!("Synced.");
+        }
         Command::Mailboxes => {
             let mut ipc = IpcClient::connect(&socket_path).await?;
             if let IpcResponseData::Mailboxes { mailboxes } =
@@ -1215,8 +1245,47 @@ async fn main() -> anyhow::Result<()> {
             peer,
             device_id,
             fingerprint,
+            from_qr,
+            qr,
         } => {
-            let peer = ProfileName::parse(peer)?;
+            if let Some(qr_raw) = from_qr {
+                let (qr_peer, qr_dev, qr_fp) = parse_safety_qr(&qr_raw)?;
+                if let Some(explicit_peer) = peer {
+                    let parsed = ProfileName::parse(explicit_peer)?;
+                    if parsed != qr_peer {
+                        anyhow::bail!(
+                            "QR payload is for '{qr_peer}', not '{parsed}'"
+                        );
+                    }
+                }
+                let mut ipc = IpcClient::connect(&socket_path).await?;
+                if let IpcResponseData::DeviceFingerprint {
+                    device_id,
+                    fingerprint,
+                    trusted,
+                    ..
+                } = ipc
+                    .request_for_mailbox(
+                        selected_mailbox.clone(),
+                        IpcCommand::VerifyDevice {
+                            peer: qr_peer.clone(),
+                            device_id: qr_dev,
+                            expected_fingerprint: Some(qr_fp),
+                        },
+                    )
+                    .await?
+                {
+                    println!(
+                        "Verified via QR: {device_id} ({qr_peer}) trusted={trusted}\n  {}",
+                        format_safety_blocks(&fingerprint)
+                    );
+                }
+                return Ok(());
+            }
+
+            let peer = ProfileName::parse(
+                peer.ok_or_else(|| anyhow::anyhow!("specify <peer> or pass --from-qr <oc-fp:...>"))?,
+            )?;
             let expected_fp = fingerprint
                 .map(|raw| {
                     let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1266,6 +1335,9 @@ async fn main() -> anyhow::Result<()> {
                         "Device {device_id} ({peer}) trusted={trusted}\n  {}",
                         format_safety_blocks(&fingerprint)
                     );
+                    if qr {
+                        print_terminal_qr(&format!("oc-fp:{peer}:{device_id}:{fingerprint}"));
+                    }
                 }
             } else if let Ok(mut ipc) = IpcClient::connect(&socket_path).await {
                 if let IpcResponseData::PeerDevices {
@@ -1295,6 +1367,12 @@ async fn main() -> anyhow::Result<()> {
                             d.device_id,
                             format_safety_blocks(&d.fingerprint)
                         );
+                        if qr {
+                            print_terminal_qr(&format!(
+                                "oc-fp:{peer}:{}:{}",
+                                d.device_id, d.fingerprint
+                            ));
+                        }
                     }
                 }
             } else {
@@ -1309,6 +1387,9 @@ async fn main() -> anyhow::Result<()> {
                         &entry.ik_dh_pub,
                     );
                     println!("  {}  {}", entry.device_id, format_safety_blocks(&fp));
+                    if qr {
+                        print_terminal_qr(&format!("oc-fp:{peer}:{}:{fp}", entry.device_id));
+                    }
                 }
                 let alerts = local_store.list_device_alerts(&active_mailbox)?;
                 for alert in alerts.into_iter().filter(|a| a.profile == peer) {
@@ -1332,7 +1413,7 @@ async fn main() -> anyhow::Result<()> {
             .await?;
             println!("Invitation requested.");
         }
-        Command::InviteCode { email, print } => {
+        Command::InviteCode { email, print, qr } => {
             let mut ipc = IpcClient::connect(&socket_path).await?;
             let own_profile = match ipc
                 .request_for_mailbox(selected_mailbox.clone(), IpcCommand::Status)
@@ -1370,6 +1451,9 @@ async fn main() -> anyhow::Result<()> {
                 }
             } else {
                 println!("Copy and send this invite via email or any private channel:\n\n{body}");
+            }
+            if qr {
+                print_terminal_qr(&token);
             }
         }
         Command::Accept { token } => {
@@ -1721,6 +1805,7 @@ async fn main() -> anyhow::Result<()> {
                     profile,
                     url,
                     webpki,
+                    qr,
                 } => {
                     let profile = ProfileName::parse(profile)?;
                     let parsed_url = Url::parse(&url)?;
@@ -1734,6 +1819,9 @@ async fn main() -> anyhow::Result<()> {
                         EnrollUri::new(parsed_url, pin, code)?
                     };
                     println!("{uri}");
+                    if qr {
+                        print_terminal_qr(&uri.to_string());
+                    }
                 }
                 ServerAction::Enroll { bundle, ticket_out } => {
                     let raw = std::fs::read_to_string(&bundle)?;
@@ -1768,4 +1856,184 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+fn bar_status_disconnected_json() -> String {
+    json!({
+        "connected": false,
+        "state": "disconnected",
+        "total_unread": 0,
+        "mailbox_count": 0,
+        "conversations": []
+    })
+    .to_string()
+}
+
+fn build_bar_status_json(
+    mailboxes: &[oc_proto::StatusSnapshot],
+    conversations: &[oc_proto::ConversationView],
+) -> String {
+    let total_unread: u64 = conversations.iter().map(|c| c.unread_count).sum();
+    let state = if mailboxes.is_empty() {
+        "connected"
+    } else if mailboxes
+        .iter()
+        .any(|m| m.connection == oc_proto::ConnectionState::Connected)
+    {
+        "connected"
+    } else if mailboxes
+        .iter()
+        .any(|m| m.connection == oc_proto::ConnectionState::Reconnecting)
+    {
+        "reconnecting"
+    } else {
+        "offline"
+    };
+
+    // Privacy-safe summary: never include message plaintext or email addresses.
+    // Cap conversation count & title length to keep bar popup bounded.
+    let mut unread_convs: Vec<_> = conversations
+        .iter()
+        .filter(|c| c.unread_count > 0)
+        .collect();
+    unread_convs.sort_by(|a, b| {
+        b.last_event_at_ms
+            .unwrap_or(0)
+            .cmp(&a.last_event_at_ms.unwrap_or(0))
+    });
+    let conv_json: Vec<_> = unread_convs
+        .into_iter()
+        .take(12)
+        .map(|c| {
+            let title: String = c
+                .title
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(64)
+                .collect();
+            json!({
+                "mailbox_id": c.mailbox_id.as_str(),
+                "title": title,
+                "kind": c.kind,
+                "verified": c.verified,
+                "unread_count": c.unread_count,
+            })
+        })
+        .collect();
+
+    json!({
+        "connected": true,
+        "state": state,
+        "total_unread": total_unread,
+        "mailbox_count": mailboxes.len(),
+        "conversations": conv_json,
+    })
+    .to_string()
+}
+
+async fn fetch_bar_status_once(socket_path: &Path) -> Option<String> {
+    let mut ipc = IpcClient::connect(socket_path).await.ok()?;
+    let IpcResponseData::Mailboxes { mailboxes } =
+        ipc.request(IpcCommand::ListMailboxes).await.ok()?
+    else {
+        return None;
+    };
+    let IpcResponseData::Conversations { conversations } =
+        ipc.request(IpcCommand::ListConversations).await.ok()?
+    else {
+        return None;
+    };
+    Some(build_bar_status_json(&mailboxes, &conversations))
+}
+
+async fn emit_line(line: &str, last_emitted: &mut Option<String>) -> anyhow::Result<()> {
+    if last_emitted.as_deref() == Some(line) {
+        return Ok(());
+    }
+    let mut out = io::stdout().lock();
+    writeln!(out, "{line}")?;
+    out.flush()?;
+    *last_emitted = Some(line.to_owned());
+    Ok(())
+}
+
+async fn run_bar_status(socket_path: &Path, watch: bool) -> anyhow::Result<()> {
+    let mut last_emitted: Option<String> = None;
+    if !watch {
+        let line = fetch_bar_status_once(socket_path)
+            .await
+            .unwrap_or_else(bar_status_disconnected_json);
+        emit_line(&line, &mut last_emitted).await?;
+        return Ok(());
+    }
+
+    let mut backoff_ms = 500u64;
+    loop {
+        match LiveIpcSession::connect(socket_path).await {
+            Ok(mut session) => {
+                backoff_ms = 500;
+                loop {
+                    let mailboxes = match session.request(IpcCommand::ListMailboxes).await {
+                        Ok(IpcResponseData::Mailboxes { mailboxes }) => mailboxes,
+                        _ => break,
+                    };
+                    let conversations = match session.request(IpcCommand::ListConversations).await {
+                        Ok(IpcResponseData::Conversations { conversations }) => conversations,
+                        _ => break,
+                    };
+                    let line = build_bar_status_json(&mailboxes, &conversations);
+                    if emit_line(&line, &mut last_emitted).await.is_err() {
+                        return Ok(());
+                    }
+                    // Sleep purely on ocd IPC push events — zero polling while connected.
+                    if session.events_rx.recv().await.is_none() {
+                        break;
+                    }
+                    // Coalesce bursts of simultaneous events before refreshing once.
+                    while session.events_rx.try_recv().is_ok() {}
+                }
+            }
+            Err(_) => {
+                let line = bar_status_disconnected_json();
+                if emit_line(&line, &mut last_emitted).await.is_err() {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(5000);
+            }
+        }
+    }
+}
+
+/// Parses a scanned Safety Fingerprint QR payload emitted by `oc-app` or `ochat verify --qr`:
+/// `oc-fp:<peer>:<device_id>:<64-char-sha256-hex>`.
+fn parse_safety_qr(raw: &str) -> anyhow::Result<(ProfileName, DeviceId, oc_proto::Sha256Hex)> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("oc-fp:").ok_or_else(|| {
+        anyhow::anyhow!("invalid safety QR payload: expected 'oc-fp:<peer>:<device_id>:<sha256>'")
+    })?;
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() != 3 {
+        anyhow::bail!("invalid safety QR payload: expected 'oc-fp:<peer>:<device_id>:<sha256>'");
+    }
+    let peer = ProfileName::parse(parts[0])?;
+    let device_id: DeviceId = parts[1]
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid device UUID in QR payload: {e}"))?;
+    let fp = oc_proto::Sha256Hex::parse(parts[2])?;
+    Ok((peer, device_id, fp))
+}
+
+fn print_terminal_qr(payload: &str) {
+    match std::process::Command::new("qrencode")
+        .args(["-t", "UTF8", "-m", "2", payload])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            println!("\n{}", String::from_utf8_lossy(&out.stdout));
+        }
+        _ => {
+            eprintln!("(install `qrencode` to render QR codes directly in the terminal)");
+        }
+    }
 }

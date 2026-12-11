@@ -48,6 +48,9 @@ pub struct DaemonConfig {
     pub keystore_mode: KeyStoreMode,
     pub notifications_enabled: bool,
     pub mailbox_id: MailboxId,
+    /// Mobile / battery-friendly mode: stretches idle flush and reconnect backoff timers and
+    /// relies on explicit wakeup signals (`SIGUSR1` / `SyncNow` / UnifiedPush) to resume sync.
+    pub low_power: bool,
 }
 
 impl DaemonConfig {
@@ -57,6 +60,7 @@ impl DaemonConfig {
             keystore_mode: KeyStoreMode::AutoKeyring,
             notifications_enabled: true,
             mailbox_id: MailboxId::primary(),
+            low_power: false,
         }
     }
 }
@@ -73,6 +77,7 @@ pub struct DaemonEngine {
     connection: RwLock<ConnectionState>,
     events_tx: broadcast::Sender<IpcEvent>,
     flush_wake: Arc<Notify>,
+    sync_wake: Arc<Notify>,
 }
 
 impl DaemonEngine {
@@ -203,6 +208,7 @@ impl DaemonEngine {
             connection: RwLock::new(ConnectionState::Offline),
             events_tx,
             flush_wake: Arc::new(Notify::new()),
+            sync_wake: Arc::new(Notify::new()),
         });
         let _ = engine.recover_pending_cert_rotation().await;
         Ok(engine)
@@ -2364,10 +2370,27 @@ impl DaemonEngine {
         Ok(())
     }
 
+    /// Wakes a sleeping or low-power sync loop immediately (cancels reconnect backoff or triggers
+    /// an instant catch-up sync + outbox flush).
+    pub fn trigger_wakeup(&self) {
+        self.flush_wake.notify_one();
+        self.sync_wake.notify_one();
+    }
+
     /// Runs the persistent WebSocket `/v1/stream` sync loop with exponential backoff,
     /// 90s read watchdog (detects half-open Tailscale sleep sockets), and background outbox flushing.
     pub async fn run_sync_loop(self: Arc<Self>, mut shutdown_rx: oneshot::Receiver<()>) {
         let mut backoff = Duration::from_secs(1);
+        let max_backoff = if self.cfg.low_power {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_secs(30)
+        };
+        let flush_period = if self.cfg.low_power {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_secs(15)
+        };
 
         loop {
             self.set_connection(ConnectionState::Reconnecting, None).await;
@@ -2384,9 +2407,13 @@ impl DaemonEngine {
                         .await;
                     tokio::select! {
                         _ = &mut shutdown_rx => return,
+                        _ = self.sync_wake.notified() => {
+                            backoff = Duration::from_secs(1);
+                            continue;
+                        }
                         _ = tokio::time::sleep(backoff) => {}
                     }
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    backoff = (backoff * 2).min(max_backoff);
                     continue;
                 }
             };
@@ -2399,7 +2426,7 @@ impl DaemonEngine {
             }
 
             let (mut sink, mut stream) = ws.split();
-            let mut flush_tick = tokio::time::interval(Duration::from_secs(15));
+            let mut flush_tick = tokio::time::interval(flush_period);
             let mut last_activity = tokio::time::Instant::now();
 
             loop {
@@ -2412,6 +2439,13 @@ impl DaemonEngine {
                     _ = tokio::time::sleep_until(deadline) => {
                         tracing::warn!("WebSocket idle >90s (possible sleep/half-open socket); reconnecting");
                         break;
+                    }
+                    _ = self.sync_wake.notified() => {
+                        if let Err(err) = self.sync_once().await {
+                            tracing::warn!(error = %err, "wakeup catch-up sync failed; reconnecting");
+                            break;
+                        }
+                        last_activity = tokio::time::Instant::now();
                     }
                     _ = self.flush_wake.notified() => {
                         let _ = self.flush_outbox().await;

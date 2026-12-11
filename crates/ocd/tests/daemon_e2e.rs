@@ -2535,3 +2535,69 @@ async fn third_eye_regressions_sender_photo_preserved_on_erase_polyglot_opus_rej
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[tokio::test]
+async fn phase_3c_low_power_mobile_sleep_wakeup_delivers_offline_message() {
+    let srv = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-e2e-3c-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let alice = enroll_daemon(&srv, &work_dir, "alice", "alice").await;
+    let bob_initial = enroll_daemon(&srv, &work_dir, "bob", "bob").await;
+    let p_alice = ProfileName::parse("alice").unwrap();
+    let p_bob = ProfileName::parse("bob").unwrap();
+
+    alice.approve_contact(&p_bob).await.unwrap();
+    bob_initial.approve_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+    bob_initial.sync_once().await.unwrap();
+    alice
+        .pin_trusted_device_sync(&p_bob, bob_initial.own_roster_entry().await)
+        .unwrap();
+    bob_initial
+        .pin_trusted_device_sync(&p_alice, alice.own_roster_entry().await)
+        .unwrap();
+    drop(bob_initial);
+
+    // Reopen Bob's daemon in mobile `low_power = true` mode (Omarchy Phone profile).
+    let mut bob_cfg = daemon_cfg(&work_dir.join("bob"));
+    bob_cfg.low_power = true;
+    let bob = DaemonEngine::open(bob_cfg).await.unwrap();
+
+    // Alice sends a message while Bob's phone is asleep (sync loop not yet active).
+    let dm = alice
+        .store()
+        .list_conversation_views()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.title == "bob" && c.active)
+        .unwrap()
+        .conversation_id;
+    alice
+        .send_text(dm, "Wake up on ARM64 phone!".into(), None)
+        .await
+        .unwrap();
+
+    // Start Bob's low-power sync loop and trigger immediate wakeup (same path as SIGUSR1 / UnifiedPush).
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let bob_loop = tokio::spawn(Arc::clone(&bob).run_sync_loop(stop_rx));
+    bob.trigger_wakeup();
+
+    let mut received = false;
+    for _ in 0..40 {
+        let msgs = bob.store().get_messages(dm, None, 10).unwrap();
+        if msgs.iter().any(|m| m.body == "Wake up on ARM64 phone!") {
+            received = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        received,
+        "low-power daemon must deliver queued offline message promptly after wakeup"
+    );
+
+    let _ = stop_tx.send(());
+    let _ = bob_loop.await;
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

@@ -1,0 +1,20 @@
+{
+  "tooltip.disconnected": "OC: daemon not running",
+  "tooltip.connected": "OC: encrypted & connected",
+  "tooltip.unread": {
+    "one": "OC: %1 unread message",
+    "other": "OC: %1 unread messages"
+  },
+  "popup.title": "OC",
+  "popup.state.connected": "Encrypted & connected",
+  "popup.state.reconnecting": "Reconnecting...",
+  "popup.state.offline": "Offline (queued locally)",
+  "popup.state.disconnected": "Start ocd to sync messages",
+  "popup.unreadCount": {
+    "one": "%1 unread message",
+    "other": "%1 unread messages"
+  },
+  "popup.allCaughtUp": "All caught up",
+  "popup.openGui": "Open OC",
+  "popup.openTui": "Open TUI"
+}

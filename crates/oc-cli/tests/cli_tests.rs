@@ -1090,3 +1090,182 @@ async fn third_eye_regressions_erase_refuses_mismatched_daemon_and_panic_wipe_st
 
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[tokio::test]
+async fn phase_3b_3c_bar_status_privacy_wakeup_and_qr_verification() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+    use oc_server::{
+        AppState, MailboxStore, RateLimiter, StreamHub, bind_tcp_listener, build_router,
+        build_server_tls_config, generate_server_cert, serve_tls,
+    };
+    use ocd::{DaemonConfig, DaemonEngine, DaemonHub, KeyStoreMode, serve_ipc_hub};
+
+    let work_dir = std::env::temp_dir().join(format!("oc-cli-3bc-{}", uuid::Uuid::new_v4()));
+    let srv_dir = work_dir.join("srv");
+    let state_alice = work_dir.join("alice");
+    let state_bob = work_dir.join("bob");
+    std::fs::create_dir_all(&srv_dir).unwrap();
+    std::fs::create_dir_all(&state_alice).unwrap();
+    std::fs::create_dir_all(&state_bob).unwrap();
+
+    let store = Arc::new(MailboxStore::open(srv_dir.join("mailbox.db")).unwrap());
+    let cert = generate_server_cert(
+        "127.0.0.1",
+        &["localhost".into()],
+        &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    )
+    .unwrap();
+    let pin = cert.fingerprint;
+    let tls_cfg = build_server_tls_config(&cert.cert_pem, &cert.key_pem).unwrap();
+    let listener = bind_tcp_listener("127.0.0.1:0".parse().unwrap(), None).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(AppState {
+        store: Arc::clone(&store),
+        hub: Arc::new(StreamHub::new()),
+        mail_wake: Arc::new(tokio::sync::Notify::new()),
+        server_cert_pem: cert.cert_pem,
+        proxy_mode: false,
+        rate_limiter: Arc::new(RateLimiter::default()),
+    });
+    let (_srv_stop_tx, srv_stop_rx) = tokio::sync::oneshot::channel();
+    let _srv_task = tokio::spawn(async move {
+        let _ = serve_tls(listener, tls_cfg, router, srv_stop_rx).await;
+    });
+    let url = url::Url::parse(&format!("https://{addr}")).unwrap();
+
+    let p_alice = ProfileName::parse("alice").unwrap();
+    let p_bob = ProfileName::parse("bob").unwrap();
+
+    let code_a = store.create_enroll_code(&p_alice).unwrap();
+    let uri_a = EnrollUri::new(url.clone(), pin.clone(), code_a).unwrap();
+    let mut cfg_a = DaemonConfig::new(&state_alice);
+    cfg_a.keystore_mode = KeyStoreMode::FileOnly;
+    cfg_a.notifications_enabled = false;
+    let alice = DaemonEngine::enroll_with_uri(cfg_a, p_alice.clone(), &uri_a)
+        .await
+        .unwrap();
+
+    let code_b = store.create_enroll_code(&p_bob).unwrap();
+    let uri_b = EnrollUri::new(url.clone(), pin, code_b).unwrap();
+    let mut cfg_b = DaemonConfig::new(&state_bob);
+    cfg_b.keystore_mode = KeyStoreMode::FileOnly;
+    cfg_b.notifications_enabled = false;
+    cfg_b.low_power = true;
+    let bob = DaemonEngine::enroll_with_uri(cfg_b, p_bob.clone(), &uri_b)
+        .await
+        .unwrap();
+
+    alice.approve_contact(&p_bob).await.unwrap();
+    bob.approve_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+    bob.sync_once().await.unwrap();
+
+    // Start Bob's IPC socket.
+    let sock_bob = work_dir.join("bob.sock");
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let hub_bob = DaemonHub::from_single(Arc::clone(&bob));
+    let sock_clone = sock_bob.clone();
+    let ipc_task = tokio::spawn(async move { serve_ipc_hub(&sock_clone, hub_bob, stop_rx).await });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let ochat_bin = env!("CARGO_BIN_EXE_ochat");
+
+    // 1. Phase 3C QR verification: verify Alice's device on Bob via `--from-qr oc-fp:...`
+    //    First ensure tampered QR fingerprint is strictly rejected!
+    let alice_entry = alice.own_roster_entry().await;
+    let alice_fp = oc_crypto::safety_fingerprint(
+        &p_alice,
+        alice_entry.device_id,
+        &alice_entry.ik_sign_pub,
+        &alice_entry.ik_dh_pub,
+    );
+    let bad_qr = format!("oc-fp:alice:{}:{}", alice_entry.device_id, "0".repeat(64));
+    let bad_verify = tokio::process::Command::new(ochat_bin)
+        .args([
+            "--socket",
+            sock_bob.to_str().unwrap(),
+            "verify",
+            "--from-qr",
+            &bad_qr,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !bad_verify.status.success(),
+        "tampered safety QR fingerprint must be rejected"
+    );
+
+    let good_qr = format!("oc-fp:alice:{}:{alice_fp}", alice_entry.device_id);
+    let good_verify = tokio::process::Command::new(ochat_bin)
+        .args([
+            "--socket",
+            sock_bob.to_str().unwrap(),
+            "verify",
+            "--from-qr",
+            &good_qr,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        good_verify.status.success(),
+        "valid safety QR verification failed: {}",
+        String::from_utf8_lossy(&good_verify.stderr)
+    );
+
+    // Pin Bob on Alice and send a secret message.
+    alice
+        .pin_trusted_device(&p_bob, bob.own_roster_entry().await)
+        .await
+        .unwrap();
+    let dm_id = alice
+        .store()
+        .list_conversation_views()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.title == "bob" && c.active)
+        .unwrap()
+        .conversation_id;
+    let secret_body = "TOP-SECRET-BAR-PRIVACY-CHECK-9911";
+    alice
+        .send_text(dm_id, secret_body.into(), None)
+        .await
+        .unwrap();
+
+    // 2. Phase 3C `ochat wakeup` triggers SyncNow over IPC and pulls Alice's queued message!
+    let wake = tokio::process::Command::new(ochat_bin)
+        .args(["--socket", sock_bob.to_str().unwrap(), "wakeup"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        wake.status.success(),
+        "ochat wakeup failed: {}",
+        String::from_utf8_lossy(&wake.stderr)
+    );
+
+    // 3. Phase 3B `ochat bar-status` returns privacy-safe JSON: unread count = 1, title = alice,
+    //    and ZERO plaintext message body!
+    let bar = tokio::process::Command::new(ochat_bin)
+        .args(["--socket", sock_bob.to_str().unwrap(), "bar-status"])
+        .output()
+        .await
+        .unwrap();
+    assert!(bar.status.success());
+    let bar_stdout = String::from_utf8_lossy(&bar.stdout);
+    assert!(
+        !bar_stdout.contains(secret_body),
+        "bar-status MUST NEVER leak message plaintext! got: {bar_stdout}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(bar_stdout.trim()).unwrap();
+    assert_eq!(parsed["connected"], true);
+    assert_eq!(parsed["total_unread"], 1);
+    assert_eq!(parsed["conversations"][0]["title"], "alice");
+    assert_eq!(parsed["conversations"][0]["unread_count"], 1);
+
+    let _ = stop_tx.send(());
+    let _ = ipc_task.await;
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
