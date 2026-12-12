@@ -444,9 +444,13 @@ impl MailboxClient {
         Ok(resp.json().await?)
     }
 
-    pub async fn revoke_permit(&self, sender: &ProfileName) -> anyhow::Result<()> {
+    pub async fn revoke_permit(
+        &self,
+        sender: &ProfileName,
+        req: &oc_proto::RevokePermitRequest,
+    ) -> anyhow::Result<()> {
         let resp = self
-            .send_authed_empty(Method::POST, &format!("/v1/permits/{sender}/revoke"))
+            .send_authed_json(Method::POST, &format!("/v1/permits/{sender}/revoke"), req)
             .await?;
         ensure_ok(resp, "POST /v1/permits/revoke").await?;
         Ok(())

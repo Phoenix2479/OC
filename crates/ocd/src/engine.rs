@@ -18,8 +18,9 @@ use oc_proto::{
     EnrollUri, EpochId, GrantPermitRequest, InboxEnvelope, IpcEvent, IssueInviteCodeResponse,
     MAX_MEDIA_BLOB_BYTES, MailboxId, MediaAttachmentMeta, MediaPermitWire, MessageId, MessageKind,
     PeerDeviceStatus, PermitId, PermitsResponse, PlaintextFrame, PrekeyBundle, ProfileName,
-    RosterDeviceEntry, RotateCertRequest, SendMessageRequest, ServerStreamEvent, Sha256Hex,
-    StatusSnapshot, SuiteId, canonical_media_permit_bytes, canonical_rotate_cert_bytes,
+    RevokePermitRequest, RosterDeviceEntry, RotateCertRequest, SendMessageRequest,
+    ServerStreamEvent, Sha256Hex, StatusSnapshot, SuiteId, canonical_media_permit_bytes,
+    canonical_media_permit_revocation_bytes, canonical_rotate_cert_bytes,
     sanitize_media_filename, validate_ogg_opus_bytes,
 };
 use rustls_pki_types::pem::PemObject as _;
@@ -30,7 +31,7 @@ use crate::net::{MailboxClient, SendOutcome};
 use crate::notify::notify_new_message;
 use crate::secrets::{
     AccountSecretBundle, KeyStore, KeyStoreMode, PendingCertRotation, PendingEnrollment,
-    write_private_atomic,
+    write_file_0600_atomic,
 };
 use crate::store::{AccountRow, DeviceAlertRow, LocalStore, now_millis};
 use crate::tls::generate_client_tls_cert;
@@ -182,6 +183,19 @@ impl DaemonEngine {
         let bundle = keystore.load(&cfg.mailbox_id).await?.ok_or_else(|| {
             anyhow::anyhow!("no enrolled account found for mailbox '{}'", cfg.mailbox_id)
         })?;
+        if let Some(acct) = store.get_account(&cfg.mailbox_id)?
+            && (acct.profile != bundle.device_secrets.profile
+                || acct.device_id != bundle.device_secrets.device_id)
+        {
+            anyhow::bail!(
+                "keystore identity mismatch for mailbox '{}': local DB expects '{}' (device {}), but keystore returned '{}' (device {})",
+                cfg.mailbox_id,
+                acct.profile,
+                acct.device_id,
+                bundle.device_secrets.profile,
+                bundle.device_secrets.device_id
+            );
+        }
 
         let signer = DeviceRequestSigner::new(
             bundle.device_secrets.device_id,
@@ -789,65 +803,237 @@ impl DaemonEngine {
         permit_id: PermitId,
         expected_epoch: EpochId,
     ) -> anyhow::Result<bool> {
+        // Durable local revocation tombstone wins unconditionally over any server response
+        // (even if a compromised/stale mailbox replays an old validly-signed permit!).
+        if self
+            .store
+            .is_permit_revoked(&self.cfg.mailbox_id, permit_id)?
+        {
+            tracing::warn!(
+                %permit_id,
+                %sender,
+                "blocked replay of durably revoked media permit"
+            );
+            return Ok(false);
+        }
+
         let Ok(permits) = self.client.list_permits().await else {
             return Ok(false);
         };
-        let Some(p) = permits.granted_by_me.into_iter().find(|p| {
-            p.permit_id == permit_id
-                && &p.grantor == own_profile
-                && &p.sender == sender
-                && p.epoch == expected_epoch
-        }) else {
-            return Ok(false);
-        };
-        let (Some(grantor_dev), Some(sig)) = (p.grantor_device, p.signature.as_deref()) else {
-            return Ok(false);
-        };
+        let _ = self
+            .apply_own_permit_reconciliation(own_profile, &permits)
+            .await;
 
+        // Re-check local store after full signed revocation + active permit reconciliation.
+        if self
+            .store
+            .is_permit_revoked(&self.cfg.mailbox_id, permit_id)?
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .store
+            .get_local_granted_permit(&self.cfg.mailbox_id, sender)?
+            .map(|g| g.permit_id == permit_id && g.epoch == expected_epoch)
+            .unwrap_or(false))
+    }
+
+    /// Reconciles locally cached directional media permits against `GET /v1/permits`:
+    /// 1. Verifies Ed25519-signed revocations from any trusted own device and tombstones them locally.
+    /// 2. Tombstones any locally cached permit that is no longer active on the server.
+    /// 3. Verifies and caches any active signed permit granted by a trusted own device (unless
+    ///    already tombstoned locally!).
+    pub async fn reconcile_own_media_permits(&self) -> anyhow::Result<()> {
+        let own_profile = self.own_profile().await;
+        let permits = self.client.list_permits().await?;
+        self.apply_own_permit_reconciliation(&own_profile, &permits)
+            .await
+    }
+
+    async fn apply_own_permit_reconciliation(
+        &self,
+        own_profile: &ProfileName,
+        permits: &PermitsResponse,
+    ) -> anyhow::Result<()> {
         let mut own_roster = self
             .store
             .get_trusted_roster(&self.cfg.mailbox_id, own_profile)?;
-        if !own_roster.active_devices.contains_key(&grantor_dev) {
+
+        let mut need_roster_refresh = false;
+        for rev in &permits.revocations {
+            if &rev.grantor == own_profile
+                && !own_roster.active_devices.contains_key(&rev.revoker_device)
+            {
+                need_roster_refresh = true;
+                break;
+            }
+        }
+        if !need_roster_refresh {
+            for p in &permits.granted_by_me {
+                if &p.grantor == own_profile
+                    && let Some(gd) = p.grantor_device
+                    && !own_roster.active_devices.contains_key(&gd)
+                {
+                    need_roster_refresh = true;
+                    break;
+                }
+            }
+        }
+        if need_roster_refresh {
             let _ = self.sync_profile_devices(own_profile, false).await;
             own_roster = self
                 .store
                 .get_trusted_roster(&self.cfg.mailbox_id, own_profile)?;
         }
-        let Some(entry) = own_roster.active_devices.get(&grantor_dev) else {
-            return Ok(false);
-        };
-        let Ok(vk) = oc_crypto::identity::decode_verifying_key(&entry.ik_sign_pub) else {
-            return Ok(false);
-        };
-        let signable = canonical_media_permit_bytes(
-            p.permit_id,
-            &p.grantor,
-            &p.sender,
-            p.epoch,
-            p.allow_file,
-            p.allow_voice,
-            p.online_only,
-            p.max_bytes,
-        );
-        if oc_crypto::identity::verify_ed25519(&vk, &signable, sig).is_err() {
-            tracing::warn!(
-                %permit_id,
-                %grantor_dev,
-                "rejected media permit with invalid Ed25519 signature"
+
+        // 1. Apply all cryptographically verified revocations signed by our trusted devices.
+        for rev in &permits.revocations {
+            if &rev.grantor != own_profile {
+                continue;
+            }
+            let Some(entry) = own_roster.active_devices.get(&rev.revoker_device) else {
+                continue;
+            };
+            let Ok(vk) = oc_crypto::identity::decode_verifying_key(&entry.ik_sign_pub) else {
+                continue;
+            };
+            let signable = canonical_media_permit_revocation_bytes(
+                rev.permit_id,
+                &rev.grantor,
+                &rev.sender,
+                rev.epoch,
+                rev.revoked_at,
             );
-            return Ok(false);
+            if oc_crypto::identity::verify_ed25519(&vk, &signable, &rev.signature).is_ok() {
+                self.store.record_revoked_permit(
+                    &self.cfg.mailbox_id,
+                    rev.permit_id,
+                    &rev.sender,
+                    rev.revoked_at,
+                )?;
+            }
         }
-        self.store
-            .save_local_granted_permit(&self.cfg.mailbox_id, &p)?;
-        Ok(true)
+
+        // 2. Prune & tombstone any locally cached permit no longer active on the mailbox
+        //    (covers offline sibling devices catching up after a revoke or replacement grant).
+        let now_secs = now_millis() / 1000;
+        let local_permits = self
+            .store
+            .list_local_granted_permits(&self.cfg.mailbox_id)?;
+        for (sender, local) in local_permits {
+            let still_active = permits.granted_by_me.iter().any(|p| {
+                &p.grantor == own_profile
+                    && p.sender == sender
+                    && p.permit_id == local.permit_id
+                    && p.epoch == local.epoch
+            });
+            if !still_active {
+                self.store.record_revoked_permit(
+                    &self.cfg.mailbox_id,
+                    local.permit_id,
+                    &sender,
+                    now_secs,
+                )?;
+            }
+        }
+
+        // 3. Verify and cache any active signed permits from our trusted devices, strictly
+        //    skipping any permit_id already in `revoked_media_permits`.
+        for p in &permits.granted_by_me {
+            if &p.grantor != own_profile {
+                continue;
+            }
+            if self
+                .store
+                .is_permit_revoked(&self.cfg.mailbox_id, p.permit_id)?
+            {
+                tracing::warn!(
+                    permit_id = %p.permit_id,
+                    sender = %p.sender,
+                    "ignoring server replay of durably revoked media permit"
+                );
+                continue;
+            }
+            let (Some(grantor_dev), Some(sig)) = (p.grantor_device, p.signature.as_deref()) else {
+                continue;
+            };
+            let Some(entry) = own_roster.active_devices.get(&grantor_dev) else {
+                continue;
+            };
+            let Ok(vk) = oc_crypto::identity::decode_verifying_key(&entry.ik_sign_pub) else {
+                continue;
+            };
+            let signable = canonical_media_permit_bytes(
+                p.permit_id,
+                &p.grantor,
+                &p.sender,
+                p.epoch,
+                p.allow_file,
+                p.allow_voice,
+                p.online_only,
+                p.max_bytes,
+            );
+            if oc_crypto::identity::verify_ed25519(&vk, &signable, sig).is_err() {
+                tracing::warn!(
+                    permit_id = %p.permit_id,
+                    %grantor_dev,
+                    "rejected media permit with invalid Ed25519 signature"
+                );
+                continue;
+            }
+            let _ = self
+                .store
+                .save_local_granted_permit(&self.cfg.mailbox_id, p);
+        }
+        Ok(())
     }
 
-    /// Revokes `sender`'s directional media permit locally FIRST, then on `oc-server`
-    /// (cancels undelivered media & purges server blobs).
+    /// Revokes `sender`'s directional media permit locally FIRST (durably tombstoning its
+    /// `permit_id` in `revoked_media_permits`), then publishes a signed revocation to `oc-server`
+    /// so offline sibling devices also honor the revocation when they reconnect.
     pub async fn revoke_media_permit(&self, sender: &ProfileName) -> anyhow::Result<()> {
-        self.store
-            .delete_local_granted_permit(&self.cfg.mailbox_id, sender)?;
-        self.client.revoke_permit(sender).await
+        let now_secs = now_millis() / 1000;
+        let mut target = self
+            .store
+            .revoke_local_granted_permit(&self.cfg.mailbox_id, sender, now_secs)?
+            .map(|p| (p.permit_id, p.epoch));
+
+        // If this device didn't have the grant cached locally (e.g. granted by a sibling device),
+        // fetch the active permit_id from the server so we tombstone AND sign its exact revocation!
+        if target.is_none()
+            && let Ok(permits) = self.client.list_permits().await
+            && let Some(active) = permits.granted_by_me.into_iter().find(|p| &p.sender == sender)
+        {
+            self.store.record_revoked_permit(
+                &self.cfg.mailbox_id,
+                active.permit_id,
+                sender,
+                now_secs,
+            )?;
+            target = Some((active.permit_id, active.epoch));
+        }
+
+        let req = if let Some((pid, epoch)) = target {
+            let guard = self.secrets.lock().await;
+            let signable = canonical_media_permit_revocation_bytes(
+                pid,
+                &guard.device_secrets.profile,
+                sender,
+                epoch,
+                now_secs,
+            );
+            let sig = guard.device_secrets.sign(&signable);
+            RevokePermitRequest {
+                permit_id: Some(pid),
+                epoch: Some(epoch),
+                revoked_at: Some(now_secs),
+                signature: Some(sig),
+            }
+        } else {
+            RevokePermitRequest::default()
+        };
+
+        self.client.revoke_permit(sender, &req).await
     }
 
     pub async fn list_media_permits(&self) -> anyhow::Result<PermitsResponse> {
@@ -1098,8 +1284,10 @@ impl DaemonEngine {
         let safe_name = sanitize_media_filename(&row.meta.filename);
         let dest = unique_safe_download_path(&dir, &safe_name, message_id);
 
-        // Atomic write with strict 0600 (non-executable!) permissions inside 0700 directory.
-        write_private_atomic(&dir, &dest, &plaintext)?;
+        // Atomic write with strict 0600 (non-executable!) file permissions.
+        // Only enforce `0700` on OC's own `<state>/downloads/` directory; NEVER chmod an
+        // existing user-chosen `--out-dir` (e.g. a `0755` shared folder!).
+        write_file_0600_atomic(&dir, &dest, &plaintext, output_dir.is_none())?;
         // Only track `local_path` when saved inside OC's managed `<state>/downloads/` directory!
         if output_dir.is_none()
             && let Some(p) = dest.to_str()
@@ -2341,6 +2529,12 @@ impl DaemonEngine {
             }
         }
 
+        // Reconcile signed media permit revocations & grants BEFORE pulling inbox envelopes so
+        // an offline sibling device never accepts a revoked permit upon reconnect.
+        if let Err(err) = self.reconcile_own_media_permits().await {
+            tracing::warn!(error = %err, "reconcile_own_media_permits failed");
+        }
+
         if let Err(err) = self.flush_outbox().await {
             tracing::warn!(error = %err, "flush_outbox failed");
         }
@@ -2516,6 +2710,7 @@ impl DaemonEngine {
                 let _ = self.sync_profile_devices(&profile, false).await;
             }
             ServerStreamEvent::PermitUpdated { .. } => {
+                let _ = self.reconcile_own_media_permits().await;
                 let _ = self.sync_conversations().await;
             }
         }

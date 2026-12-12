@@ -95,9 +95,17 @@ impl KeyStore {
             .join(format!("pending-cert-rot.{}.json", mailbox_id.as_str()))
     }
 
-    fn keyring_attrs(mailbox_id: &MailboxId) -> Vec<(&'static str, String)> {
+    /// Stable SHA-256 scope derived from the canonicalized `state_dir` path so separate OC state
+    /// directories on the same Linux login (e.g. Alice & Bob, or disposable test profiles) NEVER
+    /// overwrite or read each other's OS keyring (`oo7`) items even when both use `primary`.
+    pub fn state_scope(&self) -> String {
+        canonical_scope_hash(&self.state_dir)
+    }
+
+    pub fn keyring_attrs(&self, mailbox_id: &MailboxId) -> Vec<(&'static str, String)> {
         vec![
             ("application", "oc-daemon".to_owned()),
+            ("state_scope", self.state_scope()),
             ("mailbox_id", mailbox_id.as_str().to_owned()),
         ]
     }
@@ -162,7 +170,9 @@ impl KeyStore {
         let json = serde_json::to_vec(bundle)?;
         if self.mode == KeyStoreMode::AutoKeyring {
             let prior = self.recorded_backend(&bundle.mailbox_id);
-            match save_oo7(&bundle.mailbox_id, &json).await {
+            let attrs = self.keyring_attrs(&bundle.mailbox_id);
+            let scope_short = &self.state_scope()[..8];
+            match save_oo7(&bundle.mailbox_id, scope_short, &attrs, &json).await {
                 Ok(()) => {
                     write_private_atomic(
                         &self.state_dir,
@@ -202,7 +212,8 @@ impl KeyStore {
     pub async fn load(&self, mailbox_id: &MailboxId) -> anyhow::Result<Option<AccountSecretBundle>> {
         let recorded = self.recorded_backend(mailbox_id);
         if self.mode == KeyStoreMode::AutoKeyring && recorded.as_deref() != Some("file") {
-            match load_oo7(mailbox_id).await {
+            let attrs = self.keyring_attrs(mailbox_id);
+            match load_oo7(&attrs).await {
                 Ok(Some(bytes)) => {
                     let bundle: AccountSecretBundle = serde_json::from_slice(&bytes)
                         .context("corrupt secret bundle in OS keyring")?;
@@ -253,7 +264,8 @@ impl KeyStore {
         for mid in mailbox_ids {
             let recorded = self.recorded_backend(mid);
             if self.mode == KeyStoreMode::AutoKeyring && recorded.as_deref() != Some("file") {
-                match delete_oo7(mid).await {
+                let attrs = self.keyring_attrs(mid);
+                match delete_oo7(&attrs).await {
                     Ok(deleted) => {
                         keyring_deleted += deleted;
                     }
@@ -297,9 +309,50 @@ impl KeyStore {
 
 const OO7_B64U_PREFIX: &str = "oc-b64u:";
 
-async fn save_oo7(mailbox_id: &MailboxId, secret: &[u8]) -> anyhow::Result<()> {
-    let attrs = KeyStore::keyring_attrs(mailbox_id);
-    let label = format!("OC device secrets ({})", mailbox_id.as_str());
+fn canonical_scope_hash(state_dir: &Path) -> String {
+    let normalized = if let Ok(canon) = std::fs::canonicalize(state_dir) {
+        canon
+    } else {
+        // Walk up to the nearest existing ancestor so relative or not-yet-created directories
+        // produce the exact same scope before and after `create_dir_all`.
+        let abs = if state_dir.is_absolute() {
+            state_dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(state_dir))
+                .unwrap_or_else(|_| state_dir.to_path_buf())
+        };
+        let mut suffix = Vec::new();
+        let mut cur = abs.as_path();
+        let base = loop {
+            if let Ok(canon) = std::fs::canonicalize(cur) {
+                break canon;
+            }
+            if let Some(name) = cur.file_name() {
+                suffix.push(name.to_os_string());
+            }
+            match cur.parent() {
+                Some(p) if p != cur => cur = p,
+                _ => break cur.to_path_buf(),
+            }
+        };
+        let mut full = base;
+        for part in suffix.into_iter().rev() {
+            full.push(part);
+        }
+        full
+    };
+    oc_crypto::sha256_digest_hex(normalized.to_string_lossy().as_bytes()).to_string()
+}
+
+async fn save_oo7(
+    mailbox_id: &MailboxId,
+    scope_short: &str,
+    attrs: &[(&'static str, String)],
+    secret: &[u8],
+) -> anyhow::Result<()> {
+    let attrs = attrs.to_vec();
+    let label = format!("OC device secrets ({} @ {})", mailbox_id.as_str(), scope_short);
     // Encode as pure ASCII base64url text so plaintext-INI Secret Service backends (e.g.,
     // GNOME Keyring's Default_keyring.keyring) never unescape JSON `\n` sequences inside PEMs.
     let encoded = format!(
@@ -320,8 +373,8 @@ async fn save_oo7(mailbox_id: &MailboxId, secret: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn load_oo7(mailbox_id: &MailboxId) -> anyhow::Result<Option<Vec<u8>>> {
-    let attrs = KeyStore::keyring_attrs(mailbox_id);
+async fn load_oo7(attrs: &[(&'static str, String)]) -> anyhow::Result<Option<Vec<u8>>> {
+    let attrs = attrs.to_vec();
     tokio::time::timeout(Duration::from_secs(2), async move {
         let keyring = oo7::Keyring::new().await?;
         let _ = keyring.unlock().await;
@@ -345,8 +398,8 @@ async fn load_oo7(mailbox_id: &MailboxId) -> anyhow::Result<Option<Vec<u8>>> {
     .map_err(|_| anyhow::anyhow!("oo7 keyring load timed out"))?
 }
 
-async fn delete_oo7(mailbox_id: &MailboxId) -> anyhow::Result<u64> {
-    let attrs = KeyStore::keyring_attrs(mailbox_id);
+async fn delete_oo7(attrs: &[(&'static str, String)]) -> anyhow::Result<u64> {
+    let attrs = attrs.to_vec();
     tokio::time::timeout(Duration::from_secs(2), async move {
         let keyring = oo7::Keyring::new().await?;
         let _ = keyring.unlock().await;
@@ -363,10 +416,25 @@ async fn delete_oo7(mailbox_id: &MailboxId) -> anyhow::Result<u64> {
 }
 
 /// Atomically writes `bytes` to `path` creating the temporary file strictly with mode `0600`
-/// and a random filename (zero `0644 -> 0600` race window).
+/// and a random filename (zero `0644 -> 0600` race window), and enforces `0700` on `dir`
+/// (appropriate for OC's own private state/downloads directories).
 pub fn write_private_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    write_file_0600_atomic(dir, path, bytes, true)
+}
+
+/// Atomically writes `bytes` to `path` strictly with mode `0600` (non-executable).
+/// When `enforce_private_dir` is `false` (user-selected `--out-dir` destinations), creates the
+/// directory if missing without altering permissions on an already-existing folder (e.g. `0755`).
+pub fn write_file_0600_atomic(
+    dir: &Path,
+    path: &Path,
+    bytes: &[u8],
+    enforce_private_dir: bool,
+) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    if enforce_private_dir {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     let rand_suffix = uuid::Uuid::new_v4().simple().to_string();
     let file_name = path
         .file_name()

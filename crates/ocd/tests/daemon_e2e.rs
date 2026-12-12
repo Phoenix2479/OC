@@ -2660,3 +2660,241 @@ async fn phase_3c_low_power_mobile_sleep_wakeup_delivers_offline_message() {
     let _ = bob_loop.await;
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[tokio::test]
+async fn maintainer_review_gates_identity_isolation_backup_ownership_revocation_and_download_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    use ocd::{KeyStore, export_encrypted_backup_with_iterations, import_encrypted_backup};
+
+    let srv = HarnessServer::start().await;
+    let work_dir = std::env::temp_dir().join(format!("oc-maint-gates-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let p_alice = ProfileName::parse("alice").unwrap();
+    let p_bob = ProfileName::parse("bob").unwrap();
+
+    // =========================================================================
+    // Gate 1: Identity isolation across separate state dirs on one Linux login
+    // =========================================================================
+    let alice = enroll_daemon(&srv, &work_dir, "alice", "alice").await;
+    let bob1 = enroll_daemon(&srv, &work_dir, "bob1", "bob").await;
+    let carol = enroll_daemon(&srv, &work_dir, "carol", "carol").await;
+
+    let ks_alice = KeyStore::new(work_dir.join("alice"), KeyStoreMode::AutoKeyring);
+    let ks_bob = KeyStore::new(work_dir.join("bob1"), KeyStoreMode::AutoKeyring);
+    assert_ne!(
+        ks_alice.state_scope(),
+        ks_bob.state_scope(),
+        "separate OC state dirs MUST map to distinct OS keyring state_scope attributes"
+    );
+    assert_ne!(
+        ks_alice.keyring_attrs(&MailboxId::primary()),
+        ks_bob.keyring_attrs(&MailboxId::primary())
+    );
+
+    let alice_fp_before = alice.own_roster_entry().await.device_id;
+    let bob_fp_before = bob1.own_roster_entry().await.device_id;
+    drop(alice);
+    drop(bob1);
+
+    let alice = DaemonEngine::open(daemon_cfg(&work_dir.join("alice")))
+        .await
+        .unwrap();
+    let bob1 = DaemonEngine::open(daemon_cfg(&work_dir.join("bob1")))
+        .await
+        .unwrap();
+    assert_eq!(alice.own_roster_entry().await.device_id, alice_fp_before);
+    assert_eq!(bob1.own_roster_entry().await.device_id, bob_fp_before);
+
+    // Defense-in-depth: if a keystore ever returned the wrong profile/device for a state dir,
+    // `DaemonEngine::open` refuses to start rather than silently signing as the wrong person!
+    let wrong_secret_dir = work_dir.join("wrong_secret_probe");
+    std::fs::create_dir_all(&wrong_secret_dir).unwrap();
+    std::fs::copy(
+        work_dir.join("alice").join("client.db"),
+        wrong_secret_dir.join("client.db"),
+    )
+    .unwrap();
+    std::fs::copy(
+        work_dir.join("bob1").join("secrets.primary.json"),
+        wrong_secret_dir.join("secrets.primary.json"),
+    )
+    .unwrap();
+    let mismatch_err = DaemonEngine::open(daemon_cfg(&wrong_secret_dir))
+        .await
+        .err()
+        .expect("mismatched keystore identity must fail DaemonEngine::open");
+    assert!(
+        mismatch_err.to_string().contains("mismatch"),
+        "expected keystore identity mismatch error, got: {mismatch_err}"
+    );
+
+    // =========================================================================
+    // Gate 2: Backup ownership check (refuse Bob->Carol, allow Bob->Bob replacement)
+    // =========================================================================
+    alice.approve_contact(&p_bob).await.unwrap();
+    bob1.approve_contact(&p_alice).await.unwrap();
+    alice.sync_once().await.unwrap();
+    bob1.sync_once().await.unwrap();
+    alice
+        .pin_trusted_device(&p_bob, bob1.own_roster_entry().await)
+        .await
+        .unwrap();
+    bob1.pin_trusted_device(&p_alice, alice.own_roster_entry().await)
+        .await
+        .unwrap();
+
+    let dm_id = alice
+        .store()
+        .list_conversation_views()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.title == "bob" && c.active)
+        .unwrap()
+        .conversation_id;
+    alice
+        .send_text(dm_id, "Bob's private message from Alice".into(), None)
+        .await
+        .unwrap();
+    bob1.sync_once().await.unwrap();
+
+    let bob_backup = work_dir.join("bob.ocbackup");
+    export_encrypted_backup_with_iterations(&work_dir.join("bob1"), &bob_backup, "strong-pass-123", false, 10_000)
+        .unwrap();
+
+    // Importing Bob's backup into enrolled Carol MUST FAIL before writing a single row!
+    let carol_err = import_encrypted_backup(&work_dir.join("carol"), &bob_backup, "strong-pass-123")
+        .expect_err("importing Bob's backup into Carol MUST fail");
+    assert!(
+        carol_err.to_string().contains("ownership mismatch"),
+        "expected ownership mismatch error, got: {carol_err}"
+    );
+    assert!(
+        carol
+            .store()
+            .get_messages(dm_id, None, 10)
+            .unwrap()
+            .is_empty(),
+        "Carol's database must remain completely untouched after refused backup import"
+    );
+
+    // Bob's replacement device (freshly enrolled as `bob` with a brand-new device_id) CAN restore!
+    let bob_replacement = enroll_daemon(&srv, &work_dir, "bob_replacement", "bob").await;
+    let rep = import_encrypted_backup(&work_dir.join("bob_replacement"), &bob_backup, "strong-pass-123")
+        .expect("Bob's replacement device must be able to restore Bob's backup");
+    assert_eq!(rep.messages_imported, 1);
+    let restored = bob_replacement
+        .store()
+        .get_messages(dm_id, None, 10)
+        .unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].body, "Bob's private message from Alice");
+
+    // =========================================================================
+    // Gate 3: Durable media revocation & replay defense across offline sibling device
+    // =========================================================================
+    let bob2 = enroll_daemon(&srv, &work_dir, "bob2", "bob").await;
+    bob1.publish_own_device_roster(vec![bob2.own_roster_entry().await], vec![])
+        .await
+        .unwrap();
+    bob2.pin_trusted_device(&p_bob, bob1.own_roster_entry().await)
+        .await
+        .unwrap();
+    bob2.pin_trusted_device(&p_alice, alice.own_roster_entry().await)
+        .await
+        .unwrap();
+    alice
+        .pin_trusted_device(&p_bob, bob2.own_roster_entry().await)
+        .await
+        .unwrap();
+    bob2.sync_once().await.unwrap();
+
+    // 3a. bob1 grants Alice file access (P1); bob2 syncs and caches P1; Alice sends a file and
+    //     bob1 downloads it into an existing 0755 shared folder (Gate 4!).
+    let p1 = bob1
+        .grant_media_permit(&p_alice, true, false, false, None)
+        .await
+        .unwrap();
+    bob2.sync_once().await.unwrap();
+    assert_eq!(
+        bob2.store()
+            .get_local_granted_permit(bob2.mailbox_id(), &p_alice)
+            .unwrap()
+            .unwrap()
+            .permit_id,
+        p1.permit_id
+    );
+
+    // Gate 4: Download into an existing 0755 directory MUST NOT chmod the directory to 0700!
+    let photo_src = work_dir.join("sample.png");
+    std::fs::write(&photo_src, b"\x89PNG\r\n\x1a\nhello-shared-dir").unwrap();
+    let file_mid = alice
+        .send_media(dm_id, MessageKind::File, &photo_src, None, None, None)
+        .await
+        .unwrap();
+    bob1.sync_once().await.unwrap();
+
+    let shared_dir = work_dir.join("shared_out");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (saved_shared, _) = bob1.download_media(file_mid, Some(&shared_dir)).await.unwrap();
+    assert_eq!(
+        std::fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "existing user download directory permissions (0755) must NOT be changed to 0700!"
+    );
+    assert_eq!(
+        std::fs::metadata(&saved_shared).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "downloaded file itself must still be non-executable 0600"
+    );
+
+    // 3b. Now bob2 is offline. bob1 revokes P1!
+    bob1.revoke_media_permit(&p_alice).await.unwrap();
+    assert!(
+        bob1.store()
+            .is_permit_revoked(bob1.mailbox_id(), p1.permit_id)
+            .unwrap(),
+        "bob1 must durably tombstone revoked permit P1"
+    );
+    // Even if a malicious server replays the exact validly-signed old P1 row, bob1 MUST refuse!
+    assert!(
+        bob1.store()
+            .save_local_granted_permit(bob1.mailbox_id(), &p1)
+            .is_err(),
+        "local store must refuse to re-accept a durably revoked permit_id"
+    );
+
+    // 3c. bob1 now grants a new voice-only permit P2 while bob2 is still offline.
+    let p2 = bob1
+        .grant_media_permit(&p_alice, false, true, false, None)
+        .await
+        .unwrap();
+    assert_ne!(p2.permit_id, p1.permit_id);
+
+    // 3d. bob2 reconnects (`sync_once`) -> MUST reconcile the signed revocation of P1 and switch
+    //     to voice-only P2! Old file permit P1 MUST stay permanently revoked on bob2!
+    bob2.sync_once().await.unwrap();
+    assert!(
+        bob2.store()
+            .is_permit_revoked(bob2.mailbox_id(), p1.permit_id)
+            .unwrap(),
+        "offline sibling device bob2 must durably tombstone revoked file permit P1 upon reconnect"
+    );
+    let bob2_active = bob2
+        .store()
+        .get_local_granted_permit(bob2.mailbox_id(), &p_alice)
+        .unwrap()
+        .expect("bob2 should have synced voice-only permit P2");
+    assert_eq!(bob2_active.permit_id, p2.permit_id);
+    assert!(!bob2_active.allow_file, "file permission must remain revoked on bob2");
+    assert!(bob2_active.allow_voice, "new voice-only permit P2 must be active on bob2");
+    assert!(
+        bob2.store()
+            .save_local_granted_permit(bob2.mailbox_id(), &p1)
+            .is_err(),
+        "bob2 must refuse any replay of revoked file permit P1"
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}

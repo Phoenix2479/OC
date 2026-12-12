@@ -12,10 +12,11 @@ use oc_proto::{
     ConversationSummaryWire, DeliveryStatus, DeviceBundlesResponse, DeviceId, DeviceRoster,
     EmailAddress, EnrollClaimRequest, EnrollClaimResponse, EpochId, GrantPermitRequest,
     GroupRoster, InboxEnvelope, IssueInviteCodeResponse, MAX_MEDIA_BLOB_BYTES, MAX_RECEIPT_BATCH,
-    MediaPermitWire, MessageId, MessageKind, OneTimePrekey, PermitId, PermitsResponse,
-    PrekeyBundle, ProfileName, ReceiptItem, RotateCertRequest, RotateCertResponse,
-    SendMessageRequest, SendMessageResponse, Sha256Hex, StaleDevicesError, SuiteId,
-    UploadBlobResponse, WrappedKeyEntry, canonical_media_permit_bytes, canonical_rotate_cert_bytes,
+    MediaPermitRevocationWire, MediaPermitWire, MessageId, MessageKind, OneTimePrekey, PermitId,
+    PermitsResponse, PrekeyBundle, ProfileName, ReceiptItem, RevokePermitRequest,
+    RotateCertRequest, RotateCertResponse, SendMessageRequest, SendMessageResponse, Sha256Hex,
+    StaleDevicesError, SuiteId, UploadBlobResponse, WrappedKeyEntry, canonical_media_permit_bytes,
+    canonical_media_permit_revocation_bytes, canonical_rotate_cert_bytes,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use subtle::ConstantTimeEq;
@@ -281,6 +282,17 @@ impl MailboxStore {
                 signature TEXT,
                 UNIQUE(grantor, sender)
             );
+
+            CREATE TABLE IF NOT EXISTS media_permit_revocations (
+                permit_id TEXT PRIMARY KEY,
+                grantor TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                epoch TEXT NOT NULL,
+                revoked_at INTEGER NOT NULL,
+                revoker_device TEXT NOT NULL,
+                signature TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_media_revocations_grantor ON media_permit_revocations(grantor);
 
             CREATE TABLE IF NOT EXISTS media_blobs (
                 blob_id TEXT PRIMARY KEY,
@@ -1693,6 +1705,20 @@ impl MailboxStore {
             })?;
         }
 
+        // Never allow replaying a previously revoked permit_id!
+        let already_revoked: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM media_permit_revocations WHERE permit_id = ?1",
+                params![permit_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if already_revoked.is_some() {
+            return Err(ServerError::Forbidden(
+                "cannot re-issue a previously revoked media permit_id".into(),
+            ));
+        }
+
         if let Some(old_permit) = tx
             .query_row(
                 "SELECT permit_id FROM media_permits WHERE grantor = ?1 AND sender = ?2",
@@ -1762,9 +1788,66 @@ impl MailboxStore {
         grantor: &ProfileName,
         sender: &ProfileName,
     ) -> Result<ContactNotifyTargets, ServerError> {
+        self.revoke_media_permit_inner(grantor, None, sender, None)
+    }
+
+    /// Device-authenticated revocation that also verifies and durably stores a signed
+    /// `MediaPermitRevocationWire` so offline sibling devices reconcile the revocation on wakeup.
+    pub fn revoke_media_permit_by_device(
+        &self,
+        auth: &AuthenticatedDevice,
+        sender: &ProfileName,
+        req: Option<&RevokePermitRequest>,
+    ) -> Result<ContactNotifyTargets, ServerError> {
+        self.revoke_media_permit_inner(&auth.profile, Some(auth), sender, req)
+    }
+
+    fn revoke_media_permit_inner(
+        &self,
+        grantor: &ProfileName,
+        auth: Option<&AuthenticatedDevice>,
+        sender: &ProfileName,
+        req: Option<&RevokePermitRequest>,
+    ) -> Result<ContactNotifyTargets, ServerError> {
         let now = now_unix();
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if let (Some(auth_dev), Some(rev)) = (auth, req)
+            && let (Some(pid), Some(epoch), Some(revoked_at), Some(sig)) = (
+                rev.permit_id,
+                rev.epoch,
+                rev.revoked_at,
+                rev.signature.as_deref(),
+            )
+        {
+            let Some(ik_sign_pub) = registered_ik_sign_pub(&tx, auth_dev.device_id)? else {
+                return Err(ServerError::Forbidden(
+                    "revoker device has no registered identity key".into(),
+                ));
+            };
+            let vk = decode_verifying_key(&ik_sign_pub)
+                .map_err(|_| ServerError::Storage("corrupt device ik_sign_pub".into()))?;
+            let signable =
+                canonical_media_permit_revocation_bytes(pid, grantor, sender, epoch, revoked_at);
+            verify_ed25519(&vk, &signable, sig).map_err(|_| {
+                ServerError::Forbidden("invalid Ed25519 signature on media permit revocation".into())
+            })?;
+            tx.execute(
+                "INSERT OR IGNORE INTO media_permit_revocations(
+                    permit_id, grantor, sender, epoch, revoked_at, revoker_device, signature
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    pid.to_string(),
+                    grantor.as_str(),
+                    sender.as_str(),
+                    epoch.to_string(),
+                    revoked_at,
+                    auth_dev.device_id.to_string(),
+                    sig,
+                ],
+            )?;
+        }
 
         if let Some(old_permit) = tx
             .query_row(
@@ -1849,9 +1932,46 @@ impl MailboxStore {
             }
             Ok(out)
         };
+        let mut revocations = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT permit_id, grantor, sender, epoch, revoked_at, revoker_device, signature
+                 FROM media_permit_revocations WHERE grantor = ?1 ORDER BY revoked_at DESC",
+            )?;
+            let rows = stmt.query_map(params![profile.as_str()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (pid, g, s, ep, ra, rd, sig) = row?;
+                revocations.push(MediaPermitRevocationWire {
+                    permit_id: pid
+                        .parse()
+                        .map_err(|_| ServerError::Storage("corrupt revoked permit_id".into()))?,
+                    grantor: ProfileName::parse(g)?,
+                    sender: ProfileName::parse(s)?,
+                    epoch: ep
+                        .parse()
+                        .map_err(|_| ServerError::Storage("corrupt revoked epoch".into()))?,
+                    revoked_at: ra,
+                    revoker_device: rd
+                        .parse()
+                        .map_err(|_| ServerError::Storage("corrupt revoker_device".into()))?,
+                    signature: sig,
+                });
+            }
+        }
         Ok(PermitsResponse {
             granted_by_me: load("grantor")?,
             granted_to_me: load("sender")?,
+            revocations,
         })
     }
 

@@ -519,11 +519,53 @@ pub fn canonical_media_permit_bytes(
     .into_bytes()
 }
 
-/// `GET /v1/permits` response listing directional permits granted by and to the caller.
+/// Signed revocation record proving a grantor device explicitly revoked `permit_id`
+/// (prevents a stale or compromised mailbox from replaying an older signed permit within the same epoch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaPermitRevocationWire {
+    pub permit_id: PermitId,
+    pub grantor: ProfileName,
+    pub sender: ProfileName,
+    pub epoch: EpochId,
+    pub revoked_at: i64,
+    pub revoker_device: DeviceId,
+    pub signature: String,
+}
+
+/// Optional signed payload for `POST /v1/permits/{sender}/revoke`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokePermitRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permit_id: Option<PermitId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<EpochId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+/// Canonical bytes signed by a grantor device's `IK_sign` to durably revoke a directional media permit
+/// across all trusted devices of the grantor's profile.
+pub fn canonical_media_permit_revocation_bytes(
+    permit_id: PermitId,
+    grantor: &ProfileName,
+    sender: &ProfileName,
+    epoch: EpochId,
+    revoked_at: i64,
+) -> Vec<u8> {
+    format!("OC-v1-MEDIA-REVOKE\n{permit_id}\n{grantor}\n{sender}\n{epoch}\n{revoked_at}")
+        .into_bytes()
+}
+
+/// `GET /v1/permits` response listing directional permits granted by and to the caller, plus
+/// signed revocation records issued by the caller's profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermitsResponse {
     pub granted_by_me: Vec<MediaPermitWire>,
     pub granted_to_me: Vec<MediaPermitWire>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revocations: Vec<MediaPermitRevocationWire>,
 }
 
 /// `PUT /v1/blobs/{blob_id}` upload acknowledgement.
