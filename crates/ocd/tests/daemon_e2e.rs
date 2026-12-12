@@ -2896,5 +2896,20 @@ async fn maintainer_review_gates_identity_isolation_backup_ownership_revocation_
         "bob2 must refuse any replay of revoked file permit P1"
     );
 
+    // 3e. Direct replacement without calling `revoke` first (P2 -> P3): P2 must ALSO get a
+    //     cryptographically signed revocation on the server and be tombstoned on bob2!
+    let p3 = bob1
+        .grant_media_permit(&p_alice, true, true, true, None)
+        .await
+        .unwrap();
+    assert_ne!(p3.permit_id, p2.permit_id);
+    bob2.sync_once().await.unwrap();
+    assert!(
+        bob2.store()
+            .is_permit_revoked(bob2.mailbox_id(), p2.permit_id)
+            .unwrap(),
+        "direct permit replacement must also durably revoke superseded permit P2 on bob2"
+    );
+
     let _ = std::fs::remove_dir_all(&work_dir);
 }
