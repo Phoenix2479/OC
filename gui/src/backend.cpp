@@ -442,21 +442,25 @@ void Backend::sendText(const QString &text) {
                     const QString queuedId = data.value("id").toString();
                     const qlonglong nowMs = QDateTime::currentMSecsSinceEpoch();
                     if (!queuedId.isEmpty()) {
-                        QVariantMap queuedMsg;
-                        queuedMsg.insert("seq", static_cast<qlonglong>(m_messages.size() + 1));
-                        queuedMsg.insert("id", queuedId);
-                        queuedMsg.insert("conversationId", targetConversation);
-                        queuedMsg.insert("sender", "you");
-                        queuedMsg.insert("outgoing", true);
-                        queuedMsg.insert("kind", "text");
-                        queuedMsg.insert("body", trimmed);
-                        queuedMsg.insert("status", "queued");
-                        queuedMsg.insert("timestampMs", nowMs);
-                        if (m_selectedMailboxId == targetMailbox
+                        const bool alreadyOpen = std::any_of(
+                            m_messages.cbegin(), m_messages.cend(),
+                            [&](const QVariant &v) { return v.toMap().value("id").toString() == queuedId; });
+                        if (!alreadyOpen && m_selectedMailboxId == targetMailbox
                             && m_selectedConversationId == targetConversation) {
+                            QVariantMap queuedMsg;
+                            queuedMsg.insert("seq", static_cast<qlonglong>(m_messages.size() + 1));
+                            queuedMsg.insert("id", queuedId);
+                            queuedMsg.insert("conversationId", targetConversation);
+                            queuedMsg.insert("sender", "you");
+                            queuedMsg.insert("outgoing", true);
+                            queuedMsg.insert("kind", "text");
+                            queuedMsg.insert("body", trimmed);
+                            queuedMsg.insert("status", "queued");
+                            queuedMsg.insert("timestampMs", nowMs);
                             upsertOpenMessage(queuedMsg);
                         }
-                        updateConversationPreview(targetMailbox, targetConversation, trimmed, nowMs, false);
+                        if (!alreadyOpen)
+                            updateConversationPreview(targetMailbox, targetConversation, trimmed, nowMs, false);
                     }
                     clearStatus();
                 });
@@ -562,19 +566,25 @@ void Backend::sendMediaFileTo(const QString &mailboxId, const QString &conversat
                     }
                     const QString queuedId = data.value("id").toString();
                     const qlonglong nowMs = QDateTime::currentMSecsSinceEpoch();
-                    if (!queuedId.isEmpty()) {
-                        QVariantMap queuedMsg;
-                        queuedMsg.insert("seq", static_cast<qlonglong>(m_messages.size() + 1));
-                        queuedMsg.insert("id", queuedId);
-                        queuedMsg.insert("conversationId", conversationId);
-                        queuedMsg.insert("sender", "you");
-                        queuedMsg.insert("outgoing", true);
-                        queuedMsg.insert("kind", kind);
-                        queuedMsg.insert("body", QString("[%1] %2").arg(kind, name));
-                        queuedMsg.insert("status", "sent");
-                        queuedMsg.insert("timestampMs", nowMs);
-                        if (m_selectedMailboxId == mailboxId && m_selectedConversationId == conversationId)
+                    if (!queuedId.isEmpty()
+                        && m_selectedMailboxId == mailboxId
+                        && m_selectedConversationId == conversationId) {
+                        const bool alreadyOpen = std::any_of(
+                            m_messages.cbegin(), m_messages.cend(),
+                            [&](const QVariant &v) { return v.toMap().value("id").toString() == queuedId; });
+                        if (!alreadyOpen) {
+                            QVariantMap queuedMsg;
+                            queuedMsg.insert("seq", static_cast<qlonglong>(m_messages.size() + 1));
+                            queuedMsg.insert("id", queuedId);
+                            queuedMsg.insert("conversationId", conversationId);
+                            queuedMsg.insert("sender", "you");
+                            queuedMsg.insert("outgoing", true);
+                            queuedMsg.insert("kind", kind);
+                            queuedMsg.insert("body", QString("[%1] %2").arg(kind, name));
+                            queuedMsg.insert("status", "sent");
+                            queuedMsg.insert("timestampMs", nowMs);
                             upsertOpenMessage(queuedMsg);
+                        }
                     }
                     setStatus(tr("Queued encrypted attachment: %1").arg(name), false);
                 });

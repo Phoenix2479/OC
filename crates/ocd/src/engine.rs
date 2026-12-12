@@ -755,6 +755,21 @@ impl DaemonEngine {
                 });
         }
 
+        // If an older permit already exists for `sender`, sign & publish its revocation FIRST so
+        // offline sibling devices receive a cryptographic revocation of the superseded permit_id
+        // even when switching directly (e.g. files -> voice-only) without calling `revoke`.
+        let has_prior_local = self
+            .store
+            .get_local_granted_permit(&self.cfg.mailbox_id, sender)?
+            .is_some();
+        if has_prior_local {
+            let _ = self.revoke_media_permit(sender).await;
+        } else if let Ok(permits) = self.client.list_permits().await
+            && permits.granted_by_me.iter().any(|p| &p.sender == sender)
+        {
+            let _ = self.revoke_media_permit(sender).await;
+        }
+
         let (permit_id, signature) = if let Some(epoch) = dm_epoch {
             let pid = PermitId::new_v4();
             let guard = self.secrets.lock().await;
@@ -2382,20 +2397,28 @@ impl DaemonEngine {
                         // Zero-server-trust consent check: for incoming media from a peer, verify
                         // THIS device actually granted `pid` for this epoch, kind, and size cap!
                         if !outgoing_self_sync {
+                            let revoked = self
+                                .store
+                                .is_permit_revoked(&self.cfg.mailbox_id, pid)?;
                             let local_grant = self
                                 .store
                                 .get_local_granted_permit(&self.cfg.mailbox_id, &sender_profile)?;
-                            let allowed = match local_grant {
-                                Some(ref g) => {
-                                    g.permit_id == pid
-                                        && g.epoch == env.epoch
-                                        && ((frame.kind == MessageKind::File && g.allow_file)
-                                            || (frame.kind == MessageKind::Voice && g.allow_voice))
-                                        && g.max_bytes
-                                            .map(|cap| meta.size_bytes + 16 <= cap)
-                                            .unwrap_or(true)
+                            let allowed = if revoked {
+                                false
+                            } else {
+                                match local_grant {
+                                    Some(ref g) => {
+                                        g.permit_id == pid
+                                            && g.epoch == env.epoch
+                                            && ((frame.kind == MessageKind::File && g.allow_file)
+                                                || (frame.kind == MessageKind::Voice
+                                                    && g.allow_voice))
+                                            && g.max_bytes
+                                                .map(|cap| meta.size_bytes + 16 <= cap)
+                                                .unwrap_or(true)
+                                    }
+                                    None => false,
                                 }
-                                None => false,
                             };
                             if !allowed {
                                 drop(_guard);
