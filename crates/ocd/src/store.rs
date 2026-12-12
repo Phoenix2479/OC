@@ -288,6 +288,14 @@ impl LocalStore {
                 max_bytes INTEGER,
                 PRIMARY KEY(mailbox_id, sender)
             );
+
+            CREATE TABLE IF NOT EXISTS revoked_media_permits (
+                mailbox_id TEXT NOT NULL,
+                permit_id TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                revoked_at INTEGER NOT NULL,
+                PRIMARY KEY(mailbox_id, permit_id)
+            );
             ",
         )?;
         migrate_composite_keys_if_needed(&conn)?;
@@ -798,6 +806,46 @@ impl LocalStore {
     ) -> anyhow::Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Durable replay defense: NEVER re-accept a permit_id that was explicitly revoked
+        // or superseded on this device (or via a verified signed revocation from a sibling device).
+        let is_revoked: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM revoked_media_permits WHERE mailbox_id = ?1 AND permit_id = ?2",
+                params![mailbox_id.as_str(), permit.permit_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if is_revoked.is_some() {
+            anyhow::bail!(
+                "refusing to accept previously revoked media permit {}",
+                permit.permit_id
+            );
+        }
+
+        // If a newer permit supersedes a different existing permit for `(mailbox_id, sender)`,
+        // tombstone the old permit_id immediately so it can never be replayed later!
+        if let Some(old_pid) = tx
+            .query_row(
+                "SELECT permit_id FROM local_granted_permits WHERE mailbox_id = ?1 AND sender = ?2",
+                params![mailbox_id.as_str(), permit.sender.as_str()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            && old_pid != permit.permit_id.to_string()
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO revoked_media_permits(mailbox_id, permit_id, sender, revoked_at)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![
+                    mailbox_id.as_str(),
+                    old_pid,
+                    permit.sender.as_str(),
+                    permit.created_at
+                ],
+            )?;
+        }
+
         tx.execute(
             "INSERT INTO local_granted_permits(
                 mailbox_id, sender, permit_id, epoch, allow_file, allow_voice, online_only, max_bytes
@@ -824,18 +872,149 @@ impl LocalStore {
         Ok(())
     }
 
-    pub fn delete_local_granted_permit(
+    /// Durably tombstones any currently granted permit for `(mailbox_id, sender)` in
+    /// `revoked_media_permits` and deletes it from `local_granted_permits`, returning the
+    /// revoked permit so the caller can sign and publish a revocation record.
+    pub fn revoke_local_granted_permit(
         &self,
         mailbox_id: &MailboxId,
         sender: &ProfileName,
-    ) -> anyhow::Result<()> {
+        revoked_at: i64,
+    ) -> anyhow::Result<Option<LocalGrantedPermit>> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, String, i64, i64, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT permit_id, epoch, allow_file, allow_voice, online_only, max_bytes
+                 FROM local_granted_permits WHERE mailbox_id = ?1 AND sender = ?2",
+                params![mailbox_id.as_str(), sender.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let parsed = existing
+            .map(|(pid, ep, af, av, oo, mb)| -> anyhow::Result<LocalGrantedPermit> {
+                Ok(LocalGrantedPermit {
+                    permit_id: pid.parse()?,
+                    epoch: ep.parse()?,
+                    allow_file: af != 0,
+                    allow_voice: av != 0,
+                    online_only: oo != 0,
+                    max_bytes: mb.map(|v| v.max(0) as u64),
+                })
+            })
+            .transpose()?;
+        if let Some(ref p) = parsed {
+            tx.execute(
+                "INSERT OR IGNORE INTO revoked_media_permits(mailbox_id, permit_id, sender, revoked_at)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![
+                    mailbox_id.as_str(),
+                    p.permit_id.to_string(),
+                    sender.as_str(),
+                    revoked_at
+                ],
+            )?;
+        }
         tx.execute(
             "DELETE FROM local_granted_permits WHERE mailbox_id = ?1 AND sender = ?2",
             params![mailbox_id.as_str(), sender.as_str()],
         )?;
         tx.commit()?;
+        Ok(parsed)
+    }
+
+    /// Durably records `permit_id` as revoked and removes it from `local_granted_permits` if cached.
+    pub fn record_revoked_permit(
+        &self,
+        mailbox_id: &MailboxId,
+        permit_id: PermitId,
+        sender: &ProfileName,
+        revoked_at: i64,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO revoked_media_permits(mailbox_id, permit_id, sender, revoked_at)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![
+                mailbox_id.as_str(),
+                permit_id.to_string(),
+                sender.as_str(),
+                revoked_at
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM local_granted_permits WHERE mailbox_id = ?1 AND permit_id = ?2",
+            params![mailbox_id.as_str(), permit_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn is_permit_revoked(
+        &self,
+        mailbox_id: &MailboxId,
+        permit_id: PermitId,
+    ) -> anyhow::Result<bool> {
+        let conn = self.connect()?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM revoked_media_permits WHERE mailbox_id = ?1 AND permit_id = ?2",
+                params![mailbox_id.as_str(), permit_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn list_local_granted_permits(
+        &self,
+        mailbox_id: &MailboxId,
+    ) -> anyhow::Result<Vec<(ProfileName, LocalGrantedPermit)>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT sender, permit_id, epoch, allow_file, allow_voice, online_only, max_bytes
+             FROM local_granted_permits WHERE mailbox_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![mailbox_id.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (sender_s, pid, ep, af, av, oo, mb) = row?;
+            out.push((
+                ProfileName::parse(sender_s)?,
+                LocalGrantedPermit {
+                    permit_id: pid.parse()?,
+                    epoch: ep.parse()?,
+                    allow_file: af != 0,
+                    allow_voice: av != 0,
+                    online_only: oo != 0,
+                    max_bytes: mb.map(|v| v.max(0) as u64),
+                },
+            ));
+        }
+        Ok(out)
+    }
+
+    pub fn delete_local_granted_permit(
+        &self,
+        mailbox_id: &MailboxId,
+        sender: &ProfileName,
+    ) -> anyhow::Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let _ = self.revoke_local_granted_permit(mailbox_id, sender, now)?;
         Ok(())
     }
 

@@ -916,7 +916,11 @@ async fn third_eye_regressions_erase_refuses_mismatched_daemon_and_panic_wipe_st
         let seed_json = serde_json::json!({
             "schema_version": 1,
             "exported_at_ms": 1000,
-            "mailboxes": [],
+            "mailboxes": [{
+                "mailbox_id": "primary",
+                "profile": prof,
+                "mailbox_url": "https://127.0.0.1:8443"
+            }],
             "contacts": [],
             "conversations": [],
             "messages": [{

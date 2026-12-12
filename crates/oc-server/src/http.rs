@@ -818,16 +818,26 @@ async fn revoke_permit(
     headers: HeaderMap,
     extensions: Extensions,
     Path(sender_raw): Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, ServerError> {
     let auth = authenticate(&state, &headers, &extensions).await?;
     let sender = ProfileName::parse(sender_raw)?;
-    let grantor = auth.profile.clone();
+    let parsed_req: Option<oc_proto::RevokePermitRequest> = if body.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::from_slice(&body)
+                .map_err(|e| ServerError::BadRequest(format!("invalid revoke payload: {e}")))?,
+        )
+    };
+    let auth_clone = auth.clone();
     let sender_clone = sender.clone();
     let store = Arc::clone(&state.store);
-    let targets =
-        tokio::task::spawn_blocking(move || store.revoke_media_permit(&grantor, &sender_clone))
-            .await
-            .map_err(|e| ServerError::Storage(e.to_string()))??;
+    let targets = tokio::task::spawn_blocking(move || {
+        store.revoke_media_permit_by_device(&auth_clone, &sender_clone, parsed_req.as_ref())
+    })
+    .await
+    .map_err(|e| ServerError::Storage(e.to_string()))??;
 
     let ev = ServerStreamEvent::PermitUpdated {
         grantor: auth.profile,

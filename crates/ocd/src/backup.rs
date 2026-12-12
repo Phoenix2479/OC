@@ -496,15 +496,27 @@ pub fn inspect_encrypted_backup(src: &Path, passphrase: &str) -> anyhow::Result<
 
 /// Decrypts an `.ocbackup` file and idempotently merges contacts, conversations, message history,
 /// and any bundled `0600` downloads into `<state_dir>/client.db` (never touching private keys).
+///
+/// Ownership safety: when `<state_dir>/client.db` already contains enrolled accounts, refuses
+/// BEFORE writing any rows or files if the backup belongs to a different profile.
 pub fn import_encrypted_backup(
     state_dir: &Path,
     src: &Path,
     passphrase: &str,
 ) -> anyhow::Result<BackupImportReport> {
     let (payload, _) = read_and_decrypt_backup(src, passphrase)?;
+
+    let db_path = state_dir.join("client.db");
+    if db_path.is_file() {
+        let existing_store = LocalStore::open(&db_path)?;
+        let existing_accounts = existing_store.list_accounts()?;
+        if !existing_accounts.is_empty() {
+            validate_backup_ownership(&payload, &existing_accounts)?;
+        }
+    }
+
     std::fs::create_dir_all(state_dir)?;
     let _ = std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700));
-    let db_path = state_dir.join("client.db");
     let _store = LocalStore::open(&db_path)?;
 
     let mut conn = Connection::open(&db_path)?;
@@ -629,6 +641,99 @@ pub fn import_encrypted_backup(
         messages_imported,
         downloads_restored,
     })
+}
+
+/// Ensures an encrypted backup matches the already-enrolled account(s) in `state_dir` BEFORE any
+/// database row or downloaded file is written (prevents restoring Bob's backup into Carol).
+fn validate_backup_ownership(
+    payload: &BackupPayload,
+    existing_accounts: &[crate::store::AccountRow],
+) -> anyhow::Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let enrolled_by_mb: BTreeMap<&MailboxId, &ProfileName> = existing_accounts
+        .iter()
+        .map(|a| (&a.mailbox_id, &a.profile))
+        .collect();
+    let enrolled_profiles: BTreeSet<&ProfileName> =
+        existing_accounts.iter().map(|a| &a.profile).collect();
+
+    let has_records = !payload.contacts.is_empty()
+        || !payload.conversations.is_empty()
+        || !payload.messages.is_empty()
+        || !payload.downloads.is_empty();
+
+    if payload.mailboxes.is_empty() {
+        if has_records {
+            anyhow::bail!(
+                "backup is missing mailbox ownership metadata; refusing to import into an already-enrolled profile"
+            );
+        }
+        return Ok(());
+    }
+
+    let mut backup_owners: BTreeMap<&MailboxId, &ProfileName> = BTreeMap::new();
+    let mut matched_any = false;
+    for bm in &payload.mailboxes {
+        if let Some(prev) = backup_owners.insert(&bm.mailbox_id, &bm.profile)
+            && prev != &bm.profile
+        {
+            anyhow::bail!(
+                "corrupt backup: conflicting owners ('{}' vs '{}') for mailbox '{}'",
+                prev,
+                bm.profile,
+                bm.mailbox_id
+            );
+        }
+        if let Some(&enrolled_prof) = enrolled_by_mb.get(&bm.mailbox_id) {
+            if enrolled_prof != &bm.profile {
+                anyhow::bail!(
+                    "backup ownership mismatch: backup mailbox '{}' belongs to '{}', but this device is enrolled as '{}' — refusing to import",
+                    bm.mailbox_id,
+                    bm.profile,
+                    enrolled_prof
+                );
+            }
+            matched_any = true;
+        } else if enrolled_profiles.contains(&bm.profile) {
+            matched_any = true;
+        }
+    }
+
+    if !matched_any {
+        let backup_list: Vec<String> = payload
+            .mailboxes
+            .iter()
+            .map(|m| format!("{} ({})", m.profile, m.mailbox_id))
+            .collect();
+        let local_list: Vec<String> = existing_accounts
+            .iter()
+            .map(|a| format!("{} ({})", a.profile, a.mailbox_id))
+            .collect();
+        anyhow::bail!(
+            "backup ownership mismatch: backup belongs to [{}], but this device is enrolled as [{}] — refusing to import",
+            backup_list.join(", "),
+            local_list.join(", ")
+        );
+    }
+
+    // Also reject any undeclared mailbox_id inside records so a backup cannot smuggle records
+    // into an enrolled mailbox that wasn't listed in `payload.mailboxes`.
+    for mb in payload
+        .contacts
+        .iter()
+        .map(|c| &c.mailbox_id)
+        .chain(payload.conversations.iter().map(|c| &c.mailbox_id))
+        .chain(payload.messages.iter().map(|m| &m.mailbox_id))
+    {
+        if !backup_owners.contains_key(mb) {
+            anyhow::bail!(
+                "backup contains records for undeclared mailbox '{mb}'; refusing to import"
+            );
+        }
+    }
+
+    Ok(())
 }
 
 fn unique_nonclobber_path(dir: &Path, filename: &str) -> PathBuf {
